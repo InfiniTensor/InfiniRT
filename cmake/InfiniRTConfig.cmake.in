@@ -186,6 +186,30 @@ elseif(_InfiniRT_VENDOR_BACKEND STREQUAL "ASCEND")
     _infinirt_define_backend_runtime(
         "${_InfiniRT_ASCEND_INCLUDE_DIRS}"
         "${_InfiniRT_BACKEND_RUNTIME_LIBRARY};${_InfiniRT_BACKEND_DRIVER_LIBRARY};${CMAKE_DL_LIBS}")
+elseif(_InfiniRT_VENDOR_BACKEND STREQUAL "KUNLUN")
+    set(_InfiniRT_ROOT_HINTS "${InfiniRT_KUNLUN_ROOT}")
+    if(DEFINED ENV{KUNLUN_HOME})
+        list(APPEND _InfiniRT_ROOT_HINTS "$ENV{KUNLUN_HOME}")
+    endif()
+    list(APPEND _InfiniRT_ROOT_HINTS /usr/local/xpu)
+    find_path(_InfiniRT_BACKEND_INCLUDE_DIR
+        NAMES xpu/runtime.h
+        HINTS ${_InfiniRT_ROOT_HINTS}
+        PATH_SUFFIXES xre/include include)
+    find_library(_InfiniRT_BACKEND_RUNTIME_LIBRARY
+        NAMES xpurt
+        HINTS ${_InfiniRT_ROOT_HINTS}
+        PATH_SUFFIXES so xre/so lib lib64)
+    if(NOT _InfiniRT_BACKEND_INCLUDE_DIR OR
+       NOT _InfiniRT_BACKEND_RUNTIME_LIBRARY)
+        set(InfiniRT_FOUND FALSE)
+        set(InfiniRT_NOT_FOUND_MESSAGE
+            "Kunlun XRE SDK not found. Set InfiniRT_KUNLUN_ROOT or KUNLUN_HOME.")
+        return()
+    endif()
+    _infinirt_define_backend_runtime(
+        "${_InfiniRT_BACKEND_INCLUDE_DIR}"
+        "${_InfiniRT_BACKEND_RUNTIME_LIBRARY}")
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/InfiniRTTargets.cmake")

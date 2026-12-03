@@ -355,7 +355,24 @@ if(WITH_KUNLUN)
         if(DEFINED ENV{KUNLUN_HOME} AND NOT "$ENV{KUNLUN_HOME}" STREQUAL "")
             set(KUNLUN_HOME "$ENV{KUNLUN_HOME}" CACHE PATH "Kunlun XPU SDK root")
         else()
-            set(KUNLUN_HOME "/usr/local/xpu" CACHE PATH "Kunlun XPU SDK root")
+            # /usr/local/xpu is the XRE runtime only on standard installs and
+            # carries no XTDK device compiler; probe the torch_xmlir package
+            # (full SDK root: xre/ + xtdk/) through the interpreter instead.
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(Python3_EXECUTABLE)
+                execute_process(
+                    COMMAND ${Python3_EXECUTABLE} -c
+                            "import os,torch_xmlir;print(os.path.dirname(torch_xmlir.__file__))"
+                    OUTPUT_VARIABLE _kln_xmlir
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET RESULT_VARIABLE _kln_rc)
+                if(_kln_rc EQUAL 0 AND EXISTS "${_kln_xmlir}/xtdk/bin/clang++")
+                    set(KUNLUN_HOME "${_kln_xmlir}" CACHE PATH "Kunlun XPU SDK root")
+                endif()
+            endif()
+            if(NOT DEFINED KUNLUN_HOME)
+                set(KUNLUN_HOME "/usr/local/xpu" CACHE PATH "Kunlun XPU SDK root")
+            endif()
         endif()
     endif()
     # The SDK root must contain an XRE runtime tree: either directly
@@ -436,7 +453,7 @@ if(WITH_NVIDIA OR WITH_ILUVATAR OR WITH_HYGON OR WITH_THEAD)
 endif()
 
 set(INFINI_RT_PACKAGE_VENDOR_BACKEND "")
-foreach(_backend METAX MARS MOORE CAMBRICON ASCEND)
+foreach(_backend METAX MARS MOORE CAMBRICON ASCEND KUNLUN)
     if(WITH_${_backend})
         set(INFINI_RT_PACKAGE_VENDOR_BACKEND "${_backend}")
     endif()

@@ -20,10 +20,11 @@ namespace infini::rt::runtime {
 /// Kunlun XPU runtime (XRE `libxpurt`).
 ///
 /// Wraps the `xpu_*` C API in the CRTP `Runtime` interface. XRE exposes no
-/// graph capture, no event query/elapsed-time, and no memset: memset is
-/// emulated with chunked H2D copies from a host staging buffer, and the
-/// unsupported graph entry points are simply absent from this specialization
-/// so the generated dispatch omits them for this device.
+/// graph capture and no elapsed-time measurement: event query IS available
+/// (EventQuery forwards to `xpu_event_query`), memset is emulated with
+/// chunked H2D copies from a host staging buffer, and the unsupported graph
+/// entry points are simply absent from this specialization so the generated
+/// dispatch omits them for this device.
 template <>
 struct Runtime<Device::Type::kKunlun>
     : DeviceRuntime<Runtime<Device::Type::kKunlun>> {
@@ -37,6 +38,12 @@ struct Runtime<Device::Type::kKunlun>
 
   static constexpr Error kSuccess = XPU_SUCCESS;
 
+  // xpu_event_query reports this while the recorded work is still in
+  // flight (measured on the P800; success is 0). Callers must treat it
+  // as "not ready yet", not as a hard error. Not part of the public
+  // XPUERR_* enum — the driver returns it raw.
+  static constexpr Error kEventNotReady = -600;
+
   static constexpr auto SetDevice = xpu_set_device;
 
   static constexpr auto GetDevice = xpu_current_device;
@@ -44,8 +51,12 @@ struct Runtime<Device::Type::kKunlun>
   static constexpr auto GetDeviceCount = xpu_device_count;
 
   static Error DeviceSynchronize() {
-    // XRE has no whole-device synchronize; `xpu_wait()` waits on the
-    // default stream, which matches the legacy kunlun backend behavior.
+    // There is no whole-device synchronize in XRE: `xpu_wait()` waits ONLY
+    // on the default stream — verified on the P800 with a backlog of async
+    // copies queued on a side stream (the wait returned immediately while
+    // the side-stream work was still running), despite third-party code
+    // (KsanaLLM) documenting it as a whole-device sync. Callers that must
+    // fence a specific stream use StreamSynchronize on that stream.
     return xpu_wait();
   }
 
@@ -69,12 +80,13 @@ struct Runtime<Device::Type::kKunlun>
   static constexpr auto FreeHost = xpu_host_free;
 
   // XRE has no stream-ordered free; fall back to sync free. Unlike
-  // cudaFreeAsync the reclamation is a synchronous driver round-trip that
-  // fences in-flight work, so a buffer freed while its producing kernel is
-  // still queued cannot be handed back to an allocator mid-kernel (the
-  // blocking serialization is the cost). Callers relying on stream-ordered
-  // delayed reuse would need an explicit stream sync before the next
-  // allocation — none do today.
+  // cudaFreeAsync, xpu_free reclaims WITHOUT fencing — measured on the
+  // P800: with a 512MB backlog queued on a side stream, the freed block
+  // returned in 0.0 ms while the backlog was still running, so a buffer
+  // freed while its producing kernel is still queued CAN be handed back
+  // mid-kernel. Callers must drain the producing stream (xpu_wait) before
+  // freeing — the InfiniOps kunlun kernels do exactly that around their
+  // scratch frees.
   static constexpr auto FreeAsync = [](void* ptr, Stream) -> Error {
     return xpu_free(ptr);
   };
@@ -191,15 +203,17 @@ struct Runtime<Device::Type::kKunlun>
     return xpu_event_create(event);
   };
 
-  static Error EventCreateWithFlags(Event*, unsigned int) {
-    return XPUERR_NOSUPPORT;
+  // XRE exposes no flag variants; ignore flags and create a plain event
+  // (the flags the other backends accept only tune timing/busy-wait).
+  static Error EventCreateWithFlags(Event* event, unsigned int /*flags*/) {
+    return xpu_event_create(event);
   }
 
   static constexpr auto EventRecord = [](Event event, Stream stream) -> Error {
     return xpu_event_record(event, stream);
   };
 
-  static Error EventQuery(Event) { return XPUERR_NOSUPPORT; }
+  static Error EventQuery(Event event) { return xpu_event_query(event); }
 
   static constexpr auto EventSynchronize = [](Event event) -> Error {
     return xpu_event_wait(event);
@@ -209,7 +223,11 @@ struct Runtime<Device::Type::kKunlun>
     return xpu_event_destroy(event);
   };
 
-  static Error EventElapsedTime(float*, Event, Event) {
+  // XRE cannot measure elapsed time between events; zero-init the output
+  // so a caller that ignores the return value never reads uninitialized
+  // memory, then report unsupported.
+  static Error EventElapsedTime(float* ms, Event, Event) {
+    if (ms != nullptr) *ms = 0.0f;
     return XPUERR_NOSUPPORT;
   }
 
