@@ -348,10 +348,11 @@ if(WITH_ASCEND)
     message(STATUS "Using Ascend from `${ASCEND_HOME}`.")
 endif()
 
-# If all other platforms are not enabled, CPU is enabled by default.
+if(WITH_CPU)
+    add_compile_definitions(WITH_CPU=1)
+endif()
 if(NOT WITH_NVIDIA AND NOT WITH_ILUVATAR AND NOT WITH_HYGON AND NOT WITH_THEAD AND NOT WITH_METAX AND NOT WITH_MARS AND NOT WITH_MOORE AND NOT WITH_CAMBRICON AND NOT WITH_ASCEND)
     set(WITH_CPU ON)
-    add_compile_definitions(WITH_CPU=1)
 endif()
 
 set(INFINI_RT_PUBLIC_HEADER_DEVICES "")
