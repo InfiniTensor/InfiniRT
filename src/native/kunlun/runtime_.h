@@ -51,13 +51,17 @@ struct Runtime<Device::Type::kKunlun>
   static constexpr auto GetDeviceCount = xpu_device_count;
 
   static Error DeviceSynchronize() {
-    // There is no whole-device synchronize in XRE: `xpu_wait()` waits ONLY
-    // on the default stream — verified on the P800 with a backlog of async
-    // copies queued on a side stream (the wait returned immediately while
-    // the side-stream work was still running), despite third-party code
-    // (KsanaLLM) documenting it as a whole-device sync. Callers that must
-    // fence a specific stream use StreamSynchronize on that stream.
-    return xpu_wait();
+    // XRE has no whole-device synchronize: `xpu_wait()` waits ONLY on the
+    // default stream — verified on the P800 with a backlog of async copies
+    // queued on a side stream (the wait returned immediately while the
+    // side-stream work was still running), despite third-party code
+    // (KsanaLLM) documenting it as a whole-device sync. Streams created
+    // directly through the vendor API are invisible to this wrapper, so no
+    // implementation here can honor the device-wide contract; return
+    // unsupported rather than a success that reads as "every stream
+    // drained". Callers that must fence one stream use StreamSynchronize
+    // on it.
+    return XPUERR_NOSUPPORT;
   }
 
   static constexpr auto Malloc = [](void** ptr, std::size_t size) -> Error {
@@ -79,17 +83,21 @@ struct Runtime<Device::Type::kKunlun>
 
   static constexpr auto FreeHost = xpu_host_free;
 
-  // XRE has no stream-ordered free; fall back to sync free. Unlike
-  // cudaFreeAsync, xpu_free reclaims WITHOUT fencing — measured on the
-  // P800: with a 512MB backlog queued on a side stream, the freed block
-  // returned in 0.0 ms while the backlog was still running, so a buffer
-  // freed while its producing kernel is still queued CAN be handed back
-  // mid-kernel. Callers must drain the producing stream (xpu_wait) before
-  // freeing — the InfiniOps kunlun kernels do exactly that around their
-  // scratch frees.
-  static constexpr auto FreeAsync = [](void* ptr, Stream) -> Error {
+  // XRE has no stream-ordered free. Unlike cudaFreeAsync, xpu_free
+  // reclaims WITHOUT fencing — measured on the P800: with a 512MB backlog
+  // queued on a side stream, the freed block returned in 0.0 ms while the
+  // backlog was still running, so a plain xpu_free here could hand the
+  // block back while a kernel on `stream` is still writing it. Drain the
+  // stream first, then free synchronously: this blocks on any unrelated
+  // backlog already queued on `stream` (the honest cost of a synchronous
+  // allocator), but memory is never recycled under an in-flight producer.
+  // On wait failure the block is kept alive and the error is returned.
+  // Note the fence covers only `stream` itself: cross-stream producers
+  // must be ordered by the caller, as with cudaFreeAsync.
+  static Error FreeAsync(void* ptr, Stream stream) {
+    if (Error err = xpu_wait(stream); err != kSuccess) return err;
     return xpu_free(ptr);
-  };
+  }
 
   static Error MemGetInfo(std::size_t* free, std::size_t* total) {
     // Zero-init before returning NOSUPPORT: a caller that ignores the return
