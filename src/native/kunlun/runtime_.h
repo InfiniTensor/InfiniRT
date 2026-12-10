@@ -50,6 +50,10 @@ struct Runtime<Device::Type::kKunlun>
 
   static constexpr auto GetDeviceCount = xpu_device_count;
 
+  // `xpu_wait()` fences the default stream only (verified on the P800,
+  // PR #57), so no whole-device contract can be honored here.
+  static constexpr bool kDeviceSynchronizeSupported = false;
+
   static Error DeviceSynchronize() {
     // XRE has no whole-device synchronize: `xpu_wait()` waits ONLY on the
     // default stream — verified on the P800 with a backlog of async copies
