@@ -235,6 +235,10 @@ enum class StreamCaptureMode {
         )
     if any(function.name == "EventQuery" for function in public_runtime_functions):
         runtime_declarations += "\n\nbool IsEventNotReady(Error status);"
+    if any(
+        function.name == "DeviceSynchronize" for function in public_runtime_functions
+    ):
+        runtime_declarations += "\n\nbool IsDeviceSynchronizeSupported();"
 
     path = include_root / "infini" / "rt" / "generated.h"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -619,6 +623,32 @@ bool IsEventNotReady(Error status) {{
   }}
 }}
 """
+    device_sync_dispatch = ""
+    device_sync = next(
+        (function for function in functions if function.name == "DeviceSynchronize"),
+        None,
+    )
+    if device_sync is not None:
+        device_sync_cases = "\n".join(
+            f"    case {_DEVICE_TYPES[device]}:\n"
+            f"      return Runtime<{_DEVICE_TYPES[device]}>::kDeviceSynchronizeSupported;"
+            for device in _devices_for_function(device_sync, devices, source_root)
+            if re.search(
+                r"\bkDeviceSynchronizeSupported\b",
+                _runtime_header_for_device(source_root, device).read_text(
+                    encoding="utf-8"
+                ),
+            )
+        )
+        device_sync_dispatch = f"""
+bool IsDeviceSynchronizeSupported() {{
+  switch (infini::rt::runtime_device_type()) {{
+{device_sync_cases}
+    default:
+      return true;
+  }}
+}}
+"""
     stream_capture_mode_helper = (
         """
 template <Device::Type device_type>
@@ -742,6 +772,7 @@ auto RuntimeMemcpyKind(MemcpyKind kind) {{
 {dispatch_functions}
 {explicit_device_count_query}
 {event_not_ready_dispatch}
+{device_sync_dispatch}
 }}  // namespace infini::rt::runtime
 """
     )
