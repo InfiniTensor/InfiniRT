@@ -26,6 +26,9 @@ class DeviceGuard {
     if (restore_index_ && previous_type_ == target_type &&
         previous_index_ == target_index) {
       active_ = true;
+      // Already on the target device: the destructor has nothing to restore,
+      // so skip its redundant SetDevice on every operator submission.
+      restored_ = true;
       return;
     }
     set_runtime_device_type(target_type);
