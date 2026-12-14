@@ -235,6 +235,10 @@ enum class StreamCaptureMode {
         )
     if any(function.name == "EventQuery" for function in public_runtime_functions):
         runtime_declarations += "\n\nbool IsEventNotReady(Error status);"
+    if any(
+        function.name == "DeviceSynchronize" for function in public_runtime_functions
+    ):
+        runtime_declarations += "\n\nbool IsDeviceSynchronizeSupported();"
 
     path = include_root / "infini" / "rt" / "generated.h"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -585,6 +589,18 @@ def _devices_for_function(function, devices, source_root):
     )
 
 
+def _device_sync_return(source_root, device):
+    """Backends declaring DeviceSynchronize report their marker value, or
+    true when they define no kDeviceSynchronizeSupported marker."""
+    if re.search(
+        r"\bkDeviceSynchronizeSupported\b",
+        _runtime_header_for_device(source_root, device).read_text(encoding="utf-8"),
+    ):
+        return f"Runtime<{_DEVICE_TYPES[device]}>::kDeviceSynchronizeSupported"
+
+    return "true"
+
+
 def _public_runtime_functions_for_devices(devices, source_root):
     return tuple(
         function
@@ -614,6 +630,31 @@ bool IsEventNotReady(Error status) {{
   if (status == kSuccess) return false;
   switch (infini::rt::runtime_device_type()) {{
 {event_not_ready_cases}
+    default:
+      return false;
+  }}
+}}
+"""
+    device_sync_dispatch = ""
+    device_sync = next(
+        (function for function in functions if function.name == "DeviceSynchronize"),
+        None,
+    )
+    if device_sync is not None:
+        # Keep the capability query aligned with the actual dispatch: every
+        # backend that declares DeviceSynchronize gets a case (the marker
+        # value when it defines kDeviceSynchronizeSupported, true when it
+        # does not), and backends without the function report unsupported
+        # instead of optimistically defaulting to true.
+        device_sync_cases = "\n".join(
+            f"    case {_DEVICE_TYPES[device]}:\n"
+            f"      return {_device_sync_return(source_root, device)};"
+            for device in _devices_for_function(device_sync, devices, source_root)
+        )
+        device_sync_dispatch = f"""
+bool IsDeviceSynchronizeSupported() {{
+  switch (infini::rt::runtime_device_type()) {{
+{device_sync_cases}
     default:
       return false;
   }}
@@ -742,6 +783,7 @@ auto RuntimeMemcpyKind(MemcpyKind kind) {{
 {dispatch_functions}
 {explicit_device_count_query}
 {event_not_ready_dispatch}
+{device_sync_dispatch}
 }}  // namespace infini::rt::runtime
 """
     )
