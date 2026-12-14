@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -139,14 +140,29 @@ struct ReusableMemoryPool::State {
         pinned_mode_ && pin_owner_ == std::this_thread::get_id()
             ? capture_generation_
             : 0;
+    const char* isolation_env =
+        std::getenv("INFINICORE_EXPERIMENTAL_GRAPH_ALLOCATOR_ISOLATION");
+    const bool isolate_graph_blocks =
+        isolation_env != nullptr && isolation_env[0] != '\0' &&
+        !(isolation_env[0] == '0' && isolation_env[1] == '\0');
+    auto is_reusable = [isolate_graph_blocks,
+                        generation](const std::shared_ptr<Block>& candidate) {
+      if (candidate->in_use) {
+        return false;
+      }
+      if (!isolate_graph_blocks || candidate->pin_count == 0) {
+        return true;
+      }
+      return generation != 0 &&
+             candidate->allocation_capture_generation == generation;
+    };
     std::shared_ptr<Block> block;
     for (std::size_t class_index = 0;
          !exact && class_index < size_classes_.size(); ++class_index) {
       auto& cls = size_classes_[class_index];
       if (size <= cls.block_size) {
         const auto free_block = std::find_if(
-            cls.free_blocks.begin(), cls.free_blocks.end(),
-            [](const auto& candidate) { return !candidate->in_use; });
+            cls.free_blocks.begin(), cls.free_blocks.end(), is_reusable);
         if (free_block != cls.free_blocks.end()) {
           block = *free_block;
           freeze_for_capture_(block);
@@ -182,8 +198,8 @@ struct ReusableMemoryPool::State {
     // them: pinning preserves the address, not exclusive graph ownership.
     auto it = std::find_if(
         large_blocks_.begin(), large_blocks_.end(),
-        [size, exact](const std::shared_ptr<Block>& candidate) {
-          return !candidate->in_use &&
+        [size, exact, &is_reusable](const std::shared_ptr<Block>& candidate) {
+          return is_reusable(candidate) &&
                  candidate->kind ==
                      (exact ? Block::Kind::Exact : Block::Kind::Large) &&
                  (exact ? candidate->size == size : candidate->size >= size);
