@@ -10,6 +10,10 @@ namespace infini::rt {
 template <class Derived>
 class TensorBase {
  public:
+  std::size_t numel() const {
+    return tensor_view_detail::Numel(static_cast<const Derived&>(*this).shape());
+  }
+
   TensorView as_tensor_view() const& {
     return TensorView{static_cast<const Derived&>(*this)};
   }

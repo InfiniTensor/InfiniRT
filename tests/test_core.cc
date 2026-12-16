@@ -1,3 +1,4 @@
+#include <infini/rt/tensor_base.h>
 #include <infini/rt.h>
 
 #include <array>
@@ -67,6 +68,25 @@ static_assert(noexcept(std::declval<const TensorView&>().ndim()),
               "Rank access should be `noexcept`.");
 static_assert(noexcept(std::declval<const TensorView&>().numel()),
               "Element-count access should be `noexcept`.");
+
+struct ShapeOnlyTensor : infini::rt::TensorBase<ShapeOnlyTensor> {
+  std::vector<std::size_t> extents;
+  const auto& shape() const { return extents; }
+};
+
+void TestBaseNumel(infini::rt::test::TestContext* context) {
+  ShapeOnlyTensor tensor;
+  auto check = [&](std::vector<std::size_t> shape, std::size_t expected) {
+    tensor.extents = std::move(shape);
+    context->ExpectEqual(tensor.numel(), expected, "Framework tensor numel");
+    context->ExpectEqual(TensorView{nullptr, tensor.extents}.numel(), expected,
+                         "RT view numel");
+  };
+  check({}, 1);
+  check({0}, 0);
+  check({2, 0, 4}, 0);
+  check({2, 3, 4}, 24);
+}
 
 struct VectorTensorLike {
   void* data_value;
@@ -423,6 +443,7 @@ int main() {
   TestDevice(&context);
   TestDataType(&context);
   TestTensorViewRanks(&context);
+  TestBaseNumel(&context);
   TestTensorLikeValueAccessors(&context);
   TestTensorViewOperations(&context);
   TestTensorViewHeapRepresentations(&context);

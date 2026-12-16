@@ -17,6 +17,16 @@ namespace infini::rt {
 
 namespace tensor_view_detail {
 
+// A rank-zero tensor has one element (the empty product).
+template <class Shape>
+constexpr std::size_t Numel(const Shape& shape) {
+  std::size_t count = 1;
+  for (const auto extent : shape) {
+    count *= extent;
+  }
+  return count;
+}
+
 inline constexpr std::size_t kInlineMetadataCapacity = 8;
 
 template <typename T, typename = void>
@@ -226,15 +236,7 @@ class TensorView {
   Size element_size() const;
 
   Size numel() const noexcept {
-    const Size rank = shape_strides_storage_.shape_size();
-    const Size* const shape_data = shape_strides_storage_.shape_data();
-    Size result = 1;
-
-    for (Size axis = 0; axis < rank; ++axis) {
-      result *= shape_data[axis];
-    }
-
-    return result;
+    return tensor_view_detail::Numel(shape());
   }
 
   TensorView T() const;
