@@ -1,9 +1,12 @@
 #include <infini/rt.h>
+#include <infini/rt/tensor_base.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -67,6 +70,62 @@ static_assert(noexcept(std::declval<const TensorView&>().ndim()),
               "Rank access should be `noexcept`.");
 static_assert(noexcept(std::declval<const TensorView&>().numel()),
               "Element-count access should be `noexcept`.");
+
+struct ShapeOnlyTensor : infini::rt::TensorBase<ShapeOnlyTensor> {
+  std::vector<std::size_t> extents;
+  const auto& shape() const { return extents; }
+};
+
+void TestBaseNumel(infini::rt::test::TestContext* context) {
+  ShapeOnlyTensor tensor;
+  auto check = [&](std::vector<std::size_t> shape, std::size_t expected) {
+    tensor.extents = std::move(shape);
+    context->ExpectEqual(tensor.numel(), expected, "Framework tensor numel");
+    context->ExpectEqual(TensorView{nullptr, tensor.extents}.numel(), expected,
+                         "RT view numel");
+  };
+  check({}, 1);
+  check({0}, 0);
+  check({2, 0, 4}, 0);
+  check({2, 3, 4}, 24);
+
+  constexpr auto limit = std::numeric_limits<std::size_t>::max();
+  check({limit, 1}, limit);
+  check({limit, 2, 0}, 0);
+  check({0, limit, 2}, 0);
+
+  auto expect_overflow = [&](auto make, const char* message) {
+    try {
+      make();
+      context->Expect(false, message);
+    } catch (const std::length_error&) {
+    }
+  };
+  tensor.extents = {limit / 2 + 1, 2};
+  expect_overflow([&] { (void)tensor.numel(); },
+                  "The framework count must reject overflow.");
+  expect_overflow([&] { (void)TensorView{nullptr, tensor.extents}; },
+                  "Default strides must reject an overflowing shape.");
+
+  const Device cpu{Device::Type::kCpu};
+  for (std::size_t rank : {8, 9}) {
+    TensorView::Shape shape(rank, 1);
+    shape[0] = limit;
+    shape[rank - 1] = 2;
+    TensorView::Strides strides(rank, 0);
+    expect_overflow(
+        [&] {
+          (void)TensorView{nullptr, shape, DataType::kFloat32, cpu, strides};
+        },
+        "Zero strides must not hide an overflowing logical count.");
+    expect_overflow(
+        [&] {
+          (void)TensorView{nullptr, std::move(shape), DataType::kFloat32, cpu,
+                           std::move(strides)};
+        },
+        "Moved metadata must be validated before transfer.");
+  }
+}
 
 struct VectorTensorLike {
   void* data_value;
@@ -423,6 +482,7 @@ int main() {
   TestDevice(&context);
   TestDataType(&context);
   TestTensorViewRanks(&context);
+  TestBaseNumel(&context);
   TestTensorLikeValueAccessors(&context);
   TestTensorViewOperations(&context);
   TestTensorViewHeapRepresentations(&context);
