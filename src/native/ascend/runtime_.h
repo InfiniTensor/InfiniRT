@@ -37,6 +37,7 @@ struct Runtime<Device::Type::kAscend>
   static constexpr Device::Type kDeviceType = Device::Type::kAscend;
 
   static constexpr Error kSuccess = ACL_SUCCESS;
+  static constexpr Error kEventNotReady = ACL_ERROR_RT_EVENT_NOT_COMPLETE;
 
   static Error SetDevice(int device) {
     const auto status = EnsureInitialized();
@@ -61,7 +62,7 @@ struct Runtime<Device::Type::kAscend>
     return aclrtMalloc(ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
   };
 
-  static Error MallocHost(void**, std::size_t) { return Unsupported(); }
+  static constexpr auto MallocHost = aclrtMallocHost;
 
   static Error MallocAsync(void**, std::size_t, Stream) {
     return Unsupported();
@@ -69,7 +70,7 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto Free = aclrtFree;
 
-  static Error FreeHost(void*) { return Unsupported(); }
+  static constexpr auto FreeHost = aclrtFreeHost;
 
   static Error FreeAsync(void*, Stream) { return Unsupported(); }
 
@@ -109,23 +110,34 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto StreamSynchronize = aclrtSynchronizeStream;
 
-  static Error StreamWaitEvent(Stream, Event, unsigned int) {
-    return Unsupported();
+  static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
+    return flags == 0 ? aclrtStreamWaitEvent(stream, event) : Unsupported();
   }
 
-  static Error EventCreate(Event*) { return Unsupported(); }
+  static Error EventCreate(Event* event) { return aclrtCreateEvent(event); }
 
-  static Error EventCreateWithFlags(Event*, unsigned int) {
-    return Unsupported();
+  static Error EventCreateWithFlags(Event* event, unsigned int flags) {
+    return flags == 0 ? EventCreate(event)
+                      : aclrtCreateEventExWithFlag(event, flags);
   }
 
-  static Error EventRecord(Event, Stream) { return Unsupported(); }
+  static Error EventRecord(Event event, Stream stream) {
+    return aclrtRecordEvent(event, stream);
+  }
 
-  static Error EventQuery(Event) { return Unsupported(); }
+  static Error EventQuery(Event event) {
+    aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+    const auto result = aclrtQueryEventStatus(event, &status);
+    if (result != kSuccess) return result;
+    return status == ACL_EVENT_RECORDED_STATUS_COMPLETE ? kSuccess
+                                                        : kEventNotReady;
+  }
 
-  static Error EventSynchronize(Event) { return Unsupported(); }
+  static Error EventSynchronize(Event event) {
+    return aclrtSynchronizeEvent(event);
+  }
 
-  static Error EventDestroy(Event) { return Unsupported(); }
+  static Error EventDestroy(Event event) { return aclrtDestroyEvent(event); }
 
   static Error EventElapsedTime(float*, Event, Event) { return Unsupported(); }
 
