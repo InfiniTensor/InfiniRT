@@ -117,7 +117,8 @@ class ShapeStridesStorage {
   }
 
   ShapeStridesStorage(const ShapeStridesStorage& other) {
-    InitializeRanges(other.shape(), other.strides());
+    // The source already owns validated, immutable metadata.
+    InitializeRanges<false>(other.shape(), other.strides());
   }
 
   ShapeStridesStorage(ShapeStridesStorage&& other) noexcept {
@@ -292,7 +293,7 @@ class ShapeStridesStorage {
     }
   }
 
-  template <typename ShapeRange, typename StridesRange>
+  template <bool validate = true, typename ShapeRange, typename StridesRange>
   void InitializeRanges(const ShapeRange& shape, const StridesRange& strides) {
     if constexpr (IsForwardRange<ShapeRange>::value &&
                   IsForwardRange<StridesRange>::value) {
@@ -301,7 +302,9 @@ class ShapeStridesStorage {
       Initialize(shape_size, strides_size,
                  [&](Size* shape_destination, Stride* strides_destination) {
                    CopyRange(shape, shape_destination);
-                   Numel<true>(ShapeView{shape_destination, shape_size});
+                   if constexpr (validate) {
+                     Numel<true>(ShapeView{shape_destination, shape_size});
+                   }
                    CopyRange(strides, strides_destination);
                  });
     } else {
