@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,7 +37,16 @@ std::size_t align_up(std::size_t size, std::size_t alignment) {
 }  // namespace
 
 struct ReusableMemoryPool::State {
+  struct Slab {
+    void* base = nullptr;
+    std::size_t cursor = 0;
+  };
+  // Slabs are used only for small Ascend size classes. A block owns a
+  // slice until trim, even when the graph reuses its logical address.
+  std::weak_ptr<Slab> current_slab_;
+  bool use_slabs_ = false;
   struct Block {
+    std::shared_ptr<Slab> slab;
     enum class Kind { SizeClass, Large, Exact };
     void* ptr = nullptr;
     std::size_t size = 0;
@@ -64,6 +75,10 @@ struct ReusableMemoryPool::State {
   std::mutex mutex_;
 
   explicit State(Device device) : device_(device) {
+    if (device_.type() == Device::Type::kAscend) {
+      const char* option = std::getenv("INFINIRT_ASCEND_POOL_SLABS");
+      use_slabs_ = option && std::string_view(option) == "1";
+    }
     size_classes_ = {
         {32 * 1024, {}},         {256 * 1024, {}},       {1 * 1024 * 1024, {}},
         {2 * 1024 * 1024, {}},   {4 * 1024 * 1024, {}},  {8 * 1024 * 1024, {}},
@@ -104,6 +119,40 @@ struct ReusableMemoryPool::State {
     return allocation_stream_ != nullptr
                ? runtime::FreeAsync(ptr, allocation_stream_)
                : runtime::Free(ptr);
+  }
+  void allocate_class_(Block& block) {
+    constexpr std::size_t capacity = 32u << 20;
+    constexpr std::size_t guard = 512;
+    if (!use_slabs_ || block.size > (1u << 20)) {
+      check(allocate_block_(&block.ptr, block.size),
+            "allocate size-class block");
+      return;
+    }
+    auto slab = current_slab_.lock();
+    if (!slab || capacity - slab->cursor < block.size + guard) {
+      slab = std::make_shared<Slab>();
+      if (allocate_block_(&slab->base, capacity) != runtime::kSuccess) {
+        check(allocate_block_(&block.ptr, block.size),
+              "allocate individual block");
+        return;
+      }
+      current_slab_ = slab;
+    }
+    block.ptr = static_cast<std::byte*>(slab->base) + slab->cursor;
+    slab->cursor += block.size + guard;
+    block.slab = std::move(slab);
+  }
+
+  // Called under the pool mutex after capture and use counts allow trim,
+  // or after the final synchronization. Keep explicit driver error handling.
+  runtime::Error release_storage_(Block& block) {
+    if (!block.slab) return free_block_(block.ptr);
+    if (block.slab.use_count() == 1) {
+      const auto status = free_block_(block.slab->base);
+      if (status != runtime::kSuccess) return status;
+    }
+    block.slab.reset();
+    return runtime::kSuccess;
   }
   void freeze_for_capture_(const std::shared_ptr<Block>& block) {
     if (pinned_mode_ && pin_owner_ == std::this_thread::get_id() &&
@@ -163,15 +212,14 @@ struct ReusableMemoryPool::State {
         block->in_use = true;
         block->use_count = 1;
         try {
-          check(allocate_block_(&block->ptr, block->size),
-                "allocate size-class block");
+          allocate_class_(*block);
           all_blocks_.emplace(block->ptr, block);
           freeze_for_capture_(block);
           block->allocation_capture_generation = generation;
         } catch (...) {
           if (block->ptr) {
             all_blocks_.erase(block->ptr);
-            (void)free_block_(block->ptr);
+            (void)release_storage_(*block);
           }
           throw;
         }
@@ -269,7 +317,7 @@ struct ReusableMemoryPool::State {
       std::lock_guard<std::mutex> lock(mutex_);
       for (auto& entry : all_blocks_)
         if (entry.second->ptr)
-          warn(free_block_(entry.second->ptr), "free block");
+          warn(release_storage_(*entry.second), "free block");
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
@@ -404,7 +452,7 @@ void ReusableMemoryPool::trim() {
   for (auto& cls : state_->size_classes_) {
     for (auto it = cls.free_blocks.begin(); it != cls.free_blocks.end();) {
       if ((*it)->pin_count == 0) {
-        check(state_->free_block_((*it)->ptr), "trim size-class block");
+        check(state_->release_storage_(**it), "trim size-class block");
         state_->all_blocks_.erase((*it)->ptr);
         it = cls.free_blocks.erase(it);
       } else
