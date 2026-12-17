@@ -23,6 +23,9 @@ class ReusableMemoryPool {
     ~PinLease() noexcept;
     PinLease(const PinLease&) = delete;
     PinLease& operator=(const PinLease&) = delete;
+    // Keep intermediates exclusive when device graphs interleave with eager
+    // work.
+    void retain_allocations();
 
    private:
     friend class ReusableMemoryPool;
