@@ -235,9 +235,7 @@ class TensorView {
 
   Size element_size() const;
 
-  Size numel() const noexcept {
-    return tensor_view_detail::Numel(shape());
-  }
+  Size numel() const noexcept { return tensor_view_detail::Numel(shape()); }
 
   TensorView T() const;
 

@@ -1,5 +1,5 @@
-#include <infini/rt/tensor_base.h>
 #include <infini/rt.h>
+#include <infini/rt/tensor_base.h>
 
 #include <array>
 #include <cstddef>
