@@ -294,14 +294,25 @@ struct ReusableMemoryPool::State {
 struct ReusableMemoryPool::PinState {
   std::shared_ptr<State> owner;
   std::vector<std::shared_ptr<State::Block>> blocks;
+  std::size_t retained_allocations{0};
   PinState(std::shared_ptr<State> state,
            std::vector<std::shared_ptr<State::Block>> retained) noexcept
       : owner(std::move(state)), blocks(std::move(retained)) {}
-  ~PinState() noexcept { owner->release_frozen_blocks_(blocks); }
+  ~PinState() noexcept {
+    for (std::size_t i = 0; i < retained_allocations; ++i)
+      owner->deallocate(static_cast<std::byte*>(blocks[i]->ptr));
+    owner->release_frozen_blocks_(blocks);
+  }
 };
 ReusableMemoryPool::PinLease::PinLease(std::shared_ptr<PinState> state) noexcept
     : state_(std::move(state)) {}
 ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
+void ReusableMemoryPool::PinLease::retain_allocations() {
+  for (; state_->retained_allocations < state_->blocks.size();
+       ++state_->retained_allocations)
+    state_->owner->retain_allocation(
+        state_->blocks[state_->retained_allocations]->ptr);
+}
 ReusableMemoryPool::ReusableMemoryPool(Device device)
     : state_(std::make_shared<State>(device)) {}
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
