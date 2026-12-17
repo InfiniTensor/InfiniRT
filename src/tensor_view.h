@@ -15,17 +15,13 @@
 
 namespace infini::rt {
 
-namespace tensor_view_detail {
-
-// A rank-zero tensor has one element (the empty product).
-template <class Shape>
-constexpr std::size_t Numel(const Shape& shape) {
-  std::size_t count = 1;
-  for (const auto extent : shape) {
-    count *= extent;
-  }
-  return count;
+// Throws `std::length_error` when the logical count exceeds `size_t`.
+template <typename Shape>
+constexpr std::size_t CheckedNumel(const Shape& shape) {
+  return detail::Numel<true>(shape);
 }
+
+namespace tensor_view_detail {
 
 inline constexpr std::size_t kInlineMetadataCapacity = 8;
 
@@ -235,7 +231,8 @@ class TensorView {
 
   Size element_size() const;
 
-  Size numel() const noexcept { return tensor_view_detail::Numel(shape()); }
+  // Shape metadata is immutable and checked at construction.
+  Size numel() const noexcept { return detail::Numel<false>(shape()); }
 
   TensorView T() const;
 
