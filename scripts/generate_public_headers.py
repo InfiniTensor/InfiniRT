@@ -204,6 +204,8 @@ enum class StreamCaptureMode {
         if has_graph_api
         else ""
     )
+    if any(f.name == "StreamGetCaptureDependencies" for f in public_runtime_functions):
+        graph_declarations += "\n#define INFINIRT_HAS_CAPTURE_DEPENDENCIES 1\n"
     includes = [
         "#include <cstddef>",
         "#include <cstdint>",
@@ -436,6 +438,25 @@ _PUBLIC_RUNTIME_FUNCTIONS = (
         "Error",
         "StreamEndCapture",
         (_Param("Stream", "stream"), _Param("Graph*", "graph")),
+    ),
+    _Function(
+        "Error",
+        "StreamGetCaptureDependencies",
+        (
+            _Param("Stream", "stream"),
+            _Param("void**", "nodes"),
+            _Param("std::size_t*", "count"),
+        ),
+    ),
+    _Function(
+        "Error",
+        "StreamUpdateCaptureDependencies",
+        (
+            _Param("Stream", "stream"),
+            _Param("void* const*", "nodes"),
+            _Param("std::size_t", "count"),
+            _Param("bool", "replace"),
+        ),
     ),
     _Function("Error", "GraphDestroy", (_Param("Graph", "graph"),)),
     _Function(

@@ -182,3 +182,25 @@ for example:
 
 These headers are useful for backend tests and low-level integrations, but
 ordinary consumers should prefer the dispatching API from `<infini/rt.h>`.
+
+
+### Branches during stream capture
+
+Iluvatar builds define `INFINIRT_HAS_CAPTURE_DEPENDENCIES` and expose two
+operations for an active capture on the selected Iluvatar device.
+
+```cpp
+runtime::Error StreamGetCaptureDependencies(runtime::Stream stream,
+                                             void** nodes, std::size_t* count);
+runtime::Error StreamUpdateCaptureDependencies(runtime::Stream stream,
+                                                void* const* nodes,
+                                                std::size_t count, bool replace);
+```
+
+Query with a null node array to obtain the required count. Supply storage
+and its capacity on the second call. The array contains borrowed node
+handles valid only within the same capture. To fork, save the incoming
+dependencies, record the first branch, save its outgoing dependencies,
+and restore the incoming set with `replace=true`. After recording the
+second branch, add the first branch's outgoing dependencies with
+`replace=false`. Reserve disjoint scratch buffers for concurrent branches.
