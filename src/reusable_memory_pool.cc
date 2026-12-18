@@ -105,6 +105,41 @@ struct ReusableMemoryPool::State {
                ? runtime::FreeAsync(ptr, allocation_stream_)
                : runtime::Free(ptr);
   }
+  void trim_locked_() {
+    for (auto& cls : size_classes_) {
+      for (auto it = cls.free_blocks.begin(); it != cls.free_blocks.end();) {
+        if ((*it)->pin_count == 0) {
+          (void)free_block_((*it)->ptr);
+          all_blocks_.erase((*it)->ptr);
+          it = cls.free_blocks.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto it = large_blocks_.begin(); it != large_blocks_.end();) {
+      if ((*it)->pin_count == 0 && !(*it)->in_use) {
+        (void)free_block_((*it)->ptr);
+        all_blocks_.erase((*it)->ptr);
+        it = large_blocks_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (allocation_stream_ != nullptr) {
+      (void)runtime::StreamSynchronize(allocation_stream_);
+    } else {
+      (void)runtime::DeviceSynchronize();
+    }
+  }
+  runtime::Error allocate_with_oom_retry_(void** ptr, std::size_t bytes) {
+    auto status = allocate_block_(ptr, bytes);
+    if (status != runtime::kSuccess && !pinned_mode_) {
+      trim_locked_();
+      status = allocate_block_(ptr, bytes);
+    }
+    return status;
+  }
   void freeze_for_capture_(const std::shared_ptr<Block>& block) {
     if (pinned_mode_ && pin_owner_ == std::this_thread::get_id() &&
         !capture_frozen_block_set_.count(block.get())) {
@@ -162,9 +197,15 @@ struct ReusableMemoryPool::State {
         block->class_index = class_index;
         block->in_use = true;
         block->use_count = 1;
+        const auto alloc_status =
+            allocate_with_oom_retry_(&block->ptr, block->size);
+        if (alloc_status != runtime::kSuccess) {
+          if (!pinned_mode_ && size < cls.block_size) {
+            break;
+          }
+          check(alloc_status, "allocate size-class block");
+        }
         try {
-          check(allocate_block_(&block->ptr, block->size),
-                "allocate size-class block");
           all_blocks_.emplace(block->ptr, block);
           freeze_for_capture_(block);
           block->allocation_capture_generation = generation;
@@ -202,7 +243,7 @@ struct ReusableMemoryPool::State {
     block->in_use = true;
     block->use_count = 1;
     try {
-      check(allocate_block_(&block->ptr, block->size),
+      check(allocate_with_oom_retry_(&block->ptr, block->size),
             "allocate large/exact block");
       all_blocks_.emplace(block->ptr, block);
       large_blocks_.push_back(block);
