@@ -51,7 +51,7 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto Malloc = cnrtMalloc;
 
-  static Error MallocHost(void**, std::size_t) { return Unsupported(); }
+  static constexpr auto MallocHost = cnrtHostMalloc;
 
   static Error MallocAsync(void**, std::size_t, Stream) {
     return Unsupported();
@@ -59,7 +59,7 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto Free = cnrtFree;
 
-  static Error FreeHost(void*) { return Unsupported(); }
+  static constexpr auto FreeHost = cnrtFreeHost;
 
   static Error FreeAsync(void*, Stream) { return Unsupported(); }
 
@@ -95,25 +95,48 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto StreamSynchronize = cnrtQueueSync;
 
-  static Error StreamWaitEvent(Stream, Event, unsigned int) {
-    return Unsupported();
+  static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
+    if (flags != 0) return Unsupported();
+    return cnrtQueueWaitNotifier(static_cast<cnrtNotifier_t>(event), stream, 0);
   }
 
-  static Error EventCreate(Event*) { return Unsupported(); }
-
-  static Error EventCreateWithFlags(Event*, unsigned int) {
-    return Unsupported();
+  static Error EventCreate(Event* event) {
+    return EventCreateWithFlags(event, 0);
   }
 
-  static Error EventRecord(Event, Stream) { return Unsupported(); }
+  static Error EventCreateWithFlags(Event* event, unsigned int flags) {
+    if (!event) return Unsupported();
+    cnrtNotifier_t notifier{};
+    const auto status = cnrtNotifierCreateWithFlags(&notifier, flags);
+    if (status == kSuccess) *event = notifier;
+    return status;
+  }
 
-  static Error EventQuery(Event) { return Unsupported(); }
+  static Error EventRecord(Event event, Stream stream) {
+    return cnrtPlaceNotifier(static_cast<cnrtNotifier_t>(event), stream);
+  }
 
-  static Error EventSynchronize(Event) { return Unsupported(); }
+  static Error EventQuery(Event event) {
+    return cnrtQueryNotifier(static_cast<cnrtNotifier_t>(event));
+  }
 
-  static Error EventDestroy(Event) { return Unsupported(); }
+  static Error EventSynchronize(Event event) {
+    return cnrtWaitNotifier(static_cast<cnrtNotifier_t>(event));
+  }
 
-  static Error EventElapsedTime(float*, Event, Event) { return Unsupported(); }
+  static Error EventDestroy(Event event) {
+    return cnrtNotifierDestroy(static_cast<cnrtNotifier_t>(event));
+  }
+
+  static Error EventElapsedTime(float* ms, Event start, Event end) {
+    if (!ms) return Unsupported();
+    float us = 0;
+    const auto status =
+        cnrtNotifierDuration(static_cast<cnrtNotifier_t>(start),
+                             static_cast<cnrtNotifier_t>(end), &us);
+    if (status == kSuccess) *ms = us / 1000.0f;
+    return status;
+  }
 
   static constexpr auto kStreamCaptureModeGlobal = cnrtQueueCaptureModeGlobal;
 
