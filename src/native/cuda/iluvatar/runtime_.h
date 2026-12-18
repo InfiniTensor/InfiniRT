@@ -2,6 +2,7 @@
 #define INFINI_RT_ILUVATAR_RUNTIME__H_
 
 #include <utility>
+#include <vector>
 
 // clang-format off
 #include <cuda_runtime.h>
@@ -145,6 +146,39 @@ struct Runtime<Device::Type::kIluvatar>
   static constexpr auto StreamEndCapture = [](auto&&... args) {
     return cudaStreamEndCapture(std::forward<decltype(args)>(args)...);
   };
+
+  // The SDK owns the dependency list and may invalidate it on the next
+  // capture operation. Copy opaque node handles into caller-owned storage.
+  static Error StreamGetCaptureDependencies(Stream stream, void** nodes,
+                                            std::size_t* count) {
+    if (!count) return cudaErrorInvalidValue;
+    cudaStreamCaptureStatus status{};
+    const cudaGraphNode_t* edges = nullptr;
+    std::size_t size = 0;
+    auto error = cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, nullptr,
+                                             &edges, &size);
+    if (error != cudaSuccess) return error;
+    if (status != cudaStreamCaptureStatusActive) return cudaErrorInvalidValue;
+    if (nodes && *count < size) {
+      *count = size;
+      return cudaErrorInvalidValue;
+    }
+    if (nodes)
+      for (std::size_t i = 0; i < size; ++i) nodes[i] = edges[i];
+    *count = size;
+    return cudaSuccess;
+  }
+
+  static Error StreamUpdateCaptureDependencies(Stream stream, void* const* nodes,
+                                               std::size_t count, bool replace) {
+    if (!nodes && count) return cudaErrorInvalidValue;
+    std::vector<cudaGraphNode_t> edges(count);
+    for (std::size_t i = 0; i < count; ++i)
+      edges[i] = static_cast<cudaGraphNode_t>(nodes[i]);
+    return cudaStreamUpdateCaptureDependencies(
+        stream, edges.data(), nullptr, count,
+        replace ? cudaStreamSetCaptureDependencies : cudaStreamAddCaptureDependencies);
+  }
 
   static constexpr auto GraphDestroy = [](auto&&... args) {
     return cudaGraphDestroy(std::forward<decltype(args)>(args)...);

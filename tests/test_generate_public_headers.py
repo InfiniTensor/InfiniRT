@@ -165,5 +165,26 @@ class DeviceSynchronizeSupportTest(unittest.TestCase):
         self.assertEqual(dispatch.count("case Device::Type::"), declared)
 
 
+class CaptureDependencyTest(unittest.TestCase):
+    def test_dependency_api_only_with_supporting_backend(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            _write_runtime_header(root, "cpu", "static Error StreamBeginCapture();")
+            _write_runtime_header(
+                root, "iluvatar",
+                "static Error StreamBeginCapture();\n"
+                "static Error StreamGetCaptureDependencies();\n"
+                "static Error StreamUpdateCaptureDependencies();",
+            )
+            path = root / "include" / "infini" / "rt" / "generated.h"
+            for devices in (["cpu"], ["cpu", "iluvatar"]):
+                gen._write_generated_header(root / "include", root, devices)
+                text = path.read_text(encoding="utf-8")
+                for symbol in ("INFINIRT_HAS_CAPTURE_DEPENDENCIES",
+                               "StreamGetCaptureDependencies",
+                               "StreamUpdateCaptureDependencies"):
+                    self.assertEqual(symbol in text, "iluvatar" in devices)
+
+
 if __name__ == "__main__":
     unittest.main()
