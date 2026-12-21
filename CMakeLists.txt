@@ -39,6 +39,7 @@ option(WITH_MARS "Enable Mars backend" OFF)
 option(WITH_CAMBRICON "Enable Cambricon backend" OFF)
 option(WITH_MOORE "Enable Moore backend" OFF)
 option(WITH_ASCEND "Enable Ascend backend" OFF)
+option(WITH_KUNLUN "Enable Kunlun XPU backend" OFF)
 
 option(AUTO_DETECT_DEVICES "Automatically detect available devices" OFF)
 option(INFINI_RT_BUILD_TESTING "Build InfiniRT tests" OFF)
@@ -123,7 +124,7 @@ if(AUTO_DETECT_DEVICES)
 
     if(WITH_NVIDIA)
         set(_non_nvidia_gpu_detected FALSE)
-        foreach(_gpu_backend WITH_ILUVATAR WITH_HYGON WITH_THEAD WITH_METAX WITH_MARS WITH_CAMBRICON WITH_MOORE WITH_ASCEND)
+        foreach(_gpu_backend WITH_ILUVATAR WITH_HYGON WITH_THEAD WITH_METAX WITH_MARS WITH_CAMBRICON WITH_MOORE WITH_ASCEND WITH_KUNLUN)
             if(${_gpu_backend})
                 set(_non_nvidia_gpu_detected TRUE)
             endif()
@@ -140,7 +141,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Only one CUDA-like GPU backend can be enabled at a time.
 set(_gpu_backend_count 0)
-foreach(_gpu_backend WITH_NVIDIA WITH_ILUVATAR WITH_HYGON WITH_THEAD WITH_METAX WITH_MARS WITH_MOORE WITH_CAMBRICON WITH_ASCEND)
+foreach(_gpu_backend WITH_NVIDIA WITH_ILUVATAR WITH_HYGON WITH_THEAD WITH_METAX WITH_MARS WITH_MOORE WITH_CAMBRICON WITH_ASCEND WITH_KUNLUN)
     if(${_gpu_backend})
         math(EXPR _gpu_backend_count "${_gpu_backend_count} + 1")
     endif()
@@ -348,8 +349,49 @@ if(WITH_ASCEND)
     message(STATUS "Using Ascend from `${ASCEND_HOME}`.")
 endif()
 
+if(WITH_KUNLUN)
+    add_compile_definitions(WITH_KUNLUN=1)
+    if(NOT DEFINED KUNLUN_HOME)
+        if(DEFINED ENV{KUNLUN_HOME} AND NOT "$ENV{KUNLUN_HOME}" STREQUAL "")
+            set(KUNLUN_HOME "$ENV{KUNLUN_HOME}" CACHE PATH "Kunlun XPU SDK root")
+        else()
+            # /usr/local/xpu is the XRE runtime only on standard installs and
+            # carries no XTDK device compiler; probe the torch_xmlir package
+            # (full SDK root: xre/ + xtdk/) through the interpreter instead.
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(Python3_EXECUTABLE)
+                execute_process(
+                    COMMAND ${Python3_EXECUTABLE} -c
+                            "import os,torch_xmlir;print(os.path.dirname(torch_xmlir.__file__))"
+                    OUTPUT_VARIABLE _kln_xmlir
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET RESULT_VARIABLE _kln_rc)
+                if(_kln_rc EQUAL 0 AND EXISTS "${_kln_xmlir}/xtdk/bin/clang++")
+                    set(KUNLUN_HOME "${_kln_xmlir}" CACHE PATH "Kunlun XPU SDK root")
+                endif()
+            endif()
+            if(NOT DEFINED KUNLUN_HOME)
+                set(KUNLUN_HOME "/usr/local/xpu" CACHE PATH "Kunlun XPU SDK root")
+            endif()
+        endif()
+    endif()
+    # The SDK root must contain an XRE runtime tree: either directly
+    # (`<root>/include/xpu/runtime.h`, `<root>/so/libxpurt.so` as in
+    # `/usr/local/xpu`) or under an `xre/` subdirectory (as in a
+    # `torch_xmlir` package root).
+    if(NOT EXISTS "${KUNLUN_HOME}/include/xpu/runtime.h" AND EXISTS "${KUNLUN_HOME}/xre/include/xpu/runtime.h")
+        set(KUNLUN_XRE_ROOT "${KUNLUN_HOME}/xre")
+    else()
+        set(KUNLUN_XRE_ROOT "${KUNLUN_HOME}")
+    endif()
+    if(NOT EXISTS "${KUNLUN_XRE_ROOT}/include/xpu/runtime.h")
+        message(FATAL_ERROR "WITH_KUNLUN is ON but XRE runtime headers were not found under `${KUNLUN_XRE_ROOT}`. Set KUNLUN_HOME to the Kunlun XPU SDK root.")
+    endif()
+    message(STATUS "Using Kunlun XRE from `${KUNLUN_XRE_ROOT}`.")
+endif()
+
 # If all other platforms are not enabled, CPU is enabled by default.
-if(NOT WITH_NVIDIA AND NOT WITH_ILUVATAR AND NOT WITH_HYGON AND NOT WITH_THEAD AND NOT WITH_METAX AND NOT WITH_MARS AND NOT WITH_MOORE AND NOT WITH_CAMBRICON AND NOT WITH_ASCEND)
+if(NOT WITH_NVIDIA AND NOT WITH_ILUVATAR AND NOT WITH_HYGON AND NOT WITH_THEAD AND NOT WITH_METAX AND NOT WITH_MARS AND NOT WITH_MOORE AND NOT WITH_CAMBRICON AND NOT WITH_ASCEND AND NOT WITH_KUNLUN)
     set(WITH_CPU ON)
     add_compile_definitions(WITH_CPU=1)
 endif()
@@ -385,6 +427,9 @@ endif()
 if(WITH_ASCEND)
     list(APPEND INFINI_RT_PUBLIC_HEADER_DEVICES ascend)
 endif()
+if(WITH_KUNLUN)
+    list(APPEND INFINI_RT_PUBLIC_HEADER_DEVICES kunlun)
+endif()
 
 find_package(Python COMPONENTS Interpreter REQUIRED)
 execute_process(
@@ -408,7 +453,7 @@ if(WITH_NVIDIA OR WITH_ILUVATAR OR WITH_HYGON OR WITH_THEAD)
 endif()
 
 set(INFINI_RT_PACKAGE_VENDOR_BACKEND "")
-foreach(_backend METAX MARS MOORE CAMBRICON ASCEND)
+foreach(_backend METAX MARS MOORE CAMBRICON ASCEND KUNLUN)
     if(WITH_${_backend})
         set(INFINI_RT_PACKAGE_VENDOR_BACKEND "${_backend}")
     endif()

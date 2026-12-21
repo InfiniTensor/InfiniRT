@@ -3,8 +3,11 @@ add_library(InfiniRT::infinirt ALIAS infinirt)
 
 function(_infinirt_use_backend_runtime include_dirs link_libraries)
     add_library(InfiniRT::BackendRuntime INTERFACE IMPORTED GLOBAL)
+    if(include_dirs)
+        set_target_properties(InfiniRT::BackendRuntime PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${include_dirs}")
+    endif()
     set_target_properties(InfiniRT::BackendRuntime PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${include_dirs}"
         INTERFACE_LINK_LIBRARIES "${link_libraries}")
     target_link_libraries(infinirt PUBLIC InfiniRT::BackendRuntime)
 endfunction()
@@ -57,6 +60,24 @@ if(WITH_HYGON)
     find_package(CUDAToolkit REQUIRED)
     target_link_libraries(infinirt PUBLIC CUDA::cudart)
 
+    # The public Hygon driver header exposes cuModuleLoadData, cuLaunchKernel
+    # and the other driver entry points, which live in the CUDA driver
+    # library, not in cudart. FindCUDAToolkit does not provide CUDA::cuda for
+    # every DTK layout, so locate the library here and carry it through
+    # InfiniRT::BackendRuntime: the package config re-finds it on the
+    # consumer's machine, and the install-consumer test links it by
+    # referencing the driver entry points.
+    find_library(HYGON_CUDA_DRIVER_LIBRARY
+        NAMES cuda
+        HINTS "${HYGON_CUDA_ROOT}/lib64/stubs" "${HYGON_CUDA_ROOT}/lib64")
+    if(NOT HYGON_CUDA_DRIVER_LIBRARY)
+        message(FATAL_ERROR
+                "The Hygon CUDA driver library (libcuda) was not found under "
+                "'${HYGON_CUDA_ROOT}'. It provides the driver entry points of "
+                "the public Hygon driver header.")
+    endif()
+    _infinirt_use_backend_runtime("" "${HYGON_CUDA_DRIVER_LIBRARY}")
+
     set_target_properties(infinirt PROPERTIES
         CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON
@@ -103,6 +124,30 @@ if(WITH_CAMBRICON)
     _infinirt_use_backend_runtime(
         "${NEUWARE_HOME}/include"
         "${CAMBRICON_RUNTIME_LIB}")
+endif()
+
+if(WITH_KUNLUN)
+    # KUNLUN_XRE_ROOT is set by the top-level CMakeLists.txt.
+    target_compile_definitions(infinirt PUBLIC WITH_KUNLUN=1)
+
+    find_library(KUNLUN_RUNTIME_LIB NAMES xpurt
+        HINTS "${KUNLUN_XRE_ROOT}/so" "${KUNLUN_XRE_ROOT}/lib" "${KUNLUN_XRE_ROOT}/lib64"
+        REQUIRED)
+    # `data_type_.h` pulls XTDK builtin device headers (`xpu/kernel/xtdk_*.h`),
+    # which live under the XTDK clang resource include dir.
+    file(GLOB KUNLUN_XTDK_CLANG_RES "${KUNLUN_XRE_ROOT}/../xtdk/lib/clang/*/include")
+    find_path(KUNLUN_XTDK_INC NAMES xpu/kernel/xtdk_bf16.h
+        HINTS ${KUNLUN_XTDK_CLANG_RES}
+              "${KUNLUN_XRE_ROOT}/../xtdk/include"
+        NO_DEFAULT_PATH
+        REQUIRED)
+    # Only the `xpu/kernel` subtree may leak into host compilation: the XTDK
+    # clang resource root also carries `stddef.h` etc. with clang-only syntax
+    # that breaks the host compiler.
+    set(KUNLUN_XTDK_DEVICE_INC "${KUNLUN_XTDK_INC}/xpu/kernel")
+    _infinirt_use_backend_runtime(
+        "${KUNLUN_XRE_ROOT}/include;${KUNLUN_XTDK_DEVICE_INC}"
+        "${KUNLUN_RUNTIME_LIB}")
 endif()
 
 if(WITH_ASCEND)

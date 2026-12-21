@@ -40,6 +40,12 @@ function(add_infini_rt_backend_graph_test backend device_type supports_graph_cap
 endfunction()
 
 add_infini_rt_test(test_smoke test_smoke.cc)
+
+# The public-header generator runs at configure time (root CMakeLists.txt);
+# this test exercises its output without a device backend.
+add_test(NAME test_generate_public_headers
+         COMMAND ${Python_EXECUTABLE}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/test_generate_public_headers.py)
 add_infini_rt_test(test_core test_core.cc)
 add_infini_rt_test(test_device_guard test_device_guard.cc)
 add_infini_rt_test(test_small_vector test_small_vector.cc)

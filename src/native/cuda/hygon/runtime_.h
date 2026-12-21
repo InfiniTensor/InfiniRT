@@ -44,6 +44,19 @@ struct Runtime<Device::Type::kHygon>
     return cudaGetDeviceCount(std::forward<decltype(args)>(args)...);
   };
 
+  static constexpr auto DeviceGetAttribute = cudaDeviceGetAttribute;
+
+  static constexpr auto kDevAttrWarpSize = cudaDevAttrWarpSize;
+
+  static constexpr auto kDevAttrComputeCapabilityMajor =
+      cudaDevAttrComputeCapabilityMajor;
+
+  static constexpr auto kDevAttrComputeCapabilityMinor =
+      cudaDevAttrComputeCapabilityMinor;
+
+  static constexpr auto kDevAttrMaxSharedMemoryPerBlockOptin =
+      cudaDevAttrMaxSharedMemoryPerBlockOptin;
+
   static constexpr auto DeviceSynchronize = [](auto&&... args) {
     return cudaDeviceSynchronize(std::forward<decltype(args)>(args)...);
   };
