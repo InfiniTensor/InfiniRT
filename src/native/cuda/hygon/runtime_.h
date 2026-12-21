@@ -44,7 +44,9 @@ struct Runtime<Device::Type::kHygon>
     return cudaGetDeviceCount(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto DeviceGetAttribute = cudaDeviceGetAttribute;
+  static constexpr auto DeviceGetAttribute = [](auto&&... args) {
+    return cudaDeviceGetAttribute(std::forward<decltype(args)>(args)...);
+  };
 
   static constexpr auto kDevAttrWarpSize = cudaDevAttrWarpSize;
 
