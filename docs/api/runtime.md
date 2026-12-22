@@ -1,6 +1,6 @@
 # Runtime API
 
-See [Physical tensors and execution](managed.md) for optional ownership, async retention, graph capture and legacy C entry points.
+See [Physical tensors and execution](managed.md) for optional ownership, async retention and graph capture.
 
 The runtime API is exposed through:
 

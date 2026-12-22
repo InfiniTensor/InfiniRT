@@ -41,9 +41,6 @@ endfunction()
 
 add_infini_rt_test(test_smoke test_smoke.cc)
 if(WITH_CPU)
-    enable_language(C)
-    add_infini_rt_test(test_legacy test_legacy.c)
-    set_target_properties(test_legacy PROPERTIES LINKER_LANGUAGE CXX C_STANDARD 11)
     add_infini_rt_test(test_managed test_managed.cc)
 endif()
 

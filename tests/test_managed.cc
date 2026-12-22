@@ -1,7 +1,6 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/reusable_memory_pool.h>
-#include <infinirt.h>
 
 #include <array>
 #include <cstring>
@@ -92,9 +91,7 @@ int main() {
   DeviceGuard guard(gpu.type(), 0, true);
   auto cap = capabilities(gpu);
   CHECK(cap.graph && cap.events && cap.memory_info);
-  infiniDevice_t legacy;
-  CHECK(infinirtGetDevice(&legacy, nullptr) == INFINI_STATUS_SUCCESS &&
-        legacy == INFINI_DEVICE_NVIDIA);
+  CHECK(runtime_device_type() == gpu.type());
   ReusableMemoryPool pool(gpu);
   auto s = pool.stream();
   auto current = r::CurrentGraphContext(s);

@@ -217,7 +217,3 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/generated/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
-
-if(WITH_NVIDIA OR WITH_ILUVATAR)
-    target_link_libraries(infinirt PRIVATE ${CMAKE_DL_LIBS})
-endif()

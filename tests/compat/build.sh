@@ -7,7 +7,7 @@ export NCCL_HOME=${NCCL_HOME:-/usr/local/nccl_cuda_12.8}
 export PATH=$HOME/.local/bin:$CUDA_HOME/bin:$PATH
 export INFINILM_CXX11_ABI=1
 mods=LM/third_party/InfiniCore/submodules
-for source in ref Core LM IT "$mods"/{InfiniOps,InfiniCCL,InfiniRT} IT/3rd-party/{InfiniOps,InfiniRT}; do
+for source in ref LM IT "$mods"/{InfiniOps,InfiniCCL,InfiniRT} IT/3rd-party/{InfiniOps,InfiniRT}; do
   test -d "$source"
 done
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release)
@@ -24,14 +24,7 @@ install_project "$mods/InfiniRT" rt-lm -DWITH_CPU=ON -DINFINI_RT_BUILD_TESTING=O
 install_project IT/3rd-party/InfiniRT rt-it -DWITH_CPU=ON -DINFINI_RT_BUILD_TESTING=OFF
 install_project ref final -DWITH_CPU=ON -DINFINI_RT_BUILD_TESTING=ON
 ctest --test-dir final-bld --output-on-failure
-mkdir -p rt-c/lib
-g++ -std=c++17 -O3 -fPIC -shared -ICore/include -I"$CUDA_HOME/include" \
-  -DENABLE_NVIDIA_API -DENABLE_CPU_API Core/src/infinirt/infinirt.cc \
-  Core/src/infinirt/cpu/infinirt_cpu.cc -x c++ Core/src/infinirt/cuda/infinirt_cuda.cu \
-  -L"$CUDA_HOME/lib64" -lcudart -ldl -o rt-c/lib/libinfinirt.so
-g++ -std=c++17 -O3 -ICore/include ref/tests/compat/legacy_bench.cc \
-  -Lrt-c/lib -linfinirt -Wl,-rpath-link,"$CUDA_HOME/lib64" -o c-A-bench
-bash ref/tests/compat/audit_legacy.sh
+bash ref/tests/compat/check_exports.sh rt-lm final
 install_project "$mods/InfiniOps" ops-lm -DWITH_CPU=ON -DINFINI_RT_ROOT="$root/rt-lm" \
   -DWITH_TORCH=OFF -DBUILD_NVIDIA_FLASH_INFERENCE=OFF -DBUILD_NVIDIA_W4_MARLIN=OFF
 install_project IT/3rd-party/InfiniOps ops-it -DWITH_CPU=ON -DINFINI_RT_ROOT="$root/rt-it" -DWITH_TORCH=OFF

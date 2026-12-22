@@ -50,7 +50,7 @@ def sample(case, group, index, item):
             p.check_returncode()
             return p.stdout
         run([python,"-ISB",str(ROOT/"check_env.py")])
-        if case in ("it","lm","c"):
+        if case in ("it","lm"):
             deps=run(["ldd",command[0]])
             if str(rt/"libinfinirt.so") not in deps or deps.count("libinfinirt.so =>")!=1:
                 raise RuntimeError(deps)

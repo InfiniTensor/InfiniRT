@@ -76,16 +76,11 @@ plan change. There is no automatic pointer patching or eager retry. An
 unconfirmed end of capture requires retiring the affected stream. Graph
 destruction waits for outstanding launches before releasing their owners.
 
-## Legacy consumers
+## Existing consumers
 
-Existing C++ code can keep `<infini/rt.h>` and its original `TensorView`.
-The C entry point is `<infinirt.h>` with its companion `<infinicore.h>`.
-Both interfaces link to the same runtime library. The C interface keeps its
-historical CPU-first thread default and explicit device mapping. Select the
-device explicitly on each mixed C/C++ worker before using either API.
-Check both the return status and output state of `infinirtEventQuery`.
-Only read resource fields indicated by the snapshot mask. The legacy graph
-launch symbol is spelled `infinirtGraphLuanch`.
+Code using `<infini/rt.h>` can continue to use the original `TensorView`
+and `infini::rt::runtime::GraphLaunch` on graph-capable builds. The owning
+tensor and execution queue are opt-in.
 
-See [consumer checks](../../tests/compat/README.md) for a Linux ABI comparison
-and isolated runtime replacement tests.
+See [consumer checks](../../tests/compat/README.md) for a Linux C++ export
+comparison and isolated runtime replacement tests.
