@@ -172,10 +172,12 @@ struct Runtime<Device::Type::kAscend>
   static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
     if (!least || !greatest) return Unsupported();
     const auto& api = Extensions();
-    if (!api.PriorityRange || !api.CreateStreamWithConfig ||
-        !api.StreamGetPriority)
-      return Unsupported();
+    if (!api.PriorityRange || !api.CreateStreamWithConfig) return Unsupported();
     return api.PriorityRange(least, greatest);
+  }
+
+  static bool SupportsPriorityReadback() {
+    return Extensions().StreamGetPriority != nullptr;
   }
 
   static Error StreamGetPriority(Stream stream, int* priority) {
@@ -188,8 +190,8 @@ struct Runtime<Device::Type::kAscend>
   }
 
   static Error StreamCreateWithPriority(Stream* out, int priority) {
-    // The common entry point validates the device range before creation and
-    // checks the resulting priority. ACL silently clamps out-of-range values.
+    // ACL silently clamps priorities. Validate the range before creation
+    // even on CANN releases without aclrtStreamGetPriority.
     const auto create = Extensions().CreateStreamWithConfig;
     if (!create || !out || priority < 0) return Unsupported();
     return create(out, static_cast<std::uint32_t>(priority), 0);

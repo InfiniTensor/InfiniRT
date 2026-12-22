@@ -12,7 +12,8 @@ struct ExtensionCapabilities {
   bool stream_context = false;
   bool stream_id = false;
   bool stream_query = false;
-  bool stream_priority = false;
+  bool stream_priority = false;  // Range and explicit creation.
+  bool stream_priority_readback = false;
   bool event_create_flags = false;
   bool event_record_flags = false;
   bool event_wait_flags = false;

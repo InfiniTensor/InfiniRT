@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <infini/rt/extensions.h>
 
 #include <algorithm>
@@ -6,9 +7,10 @@
 #include <cstdlib>
 #include <vector>
 
-#if __has_include(<aclnnop/aclnn_neg.h>)
+#if defined(INFINI_RT_TEST_ASCENDC_NEG)
+extern "C" void submit_test_neg(void*, void*, void*);
+#elif __has_include(<aclnnop/aclnn_neg.h>)
 #include <aclnnop/aclnn_neg.h>
-#include <dlfcn.h>
 #endif
 
 namespace {
@@ -33,6 +35,10 @@ constexpr auto kMode = rt::StreamCaptureMode::kStreamCaptureModeThreadLocal;
 void TestStreams(rt::Stream first, rt::Stream second,
                  const rt::ExtensionCapabilities& caps) {
   REQUIRE(caps.current_context && !caps.stream_context);
+  REQUIRE(caps.stream_priority_readback ==
+          (dlsym(RTLD_DEFAULT, "aclrtStreamGetPriority") != nullptr));
+  std::printf("priority readback %s\n",
+              caps.stream_priority_readback ? "available" : "unavailable");
   const auto original = rt::CurrentGraphContext(first);
   REQUIRE(original.valid() &&
           original.scope == rt::GraphContext::Scope::Current);
@@ -161,7 +167,8 @@ void TestMemoryAndEvents(rt::Stream s, rt::Stream t, int count,
 // SDMA copies are legal in a captured model but are not updatable tasks on
 // 910B2C. Use a real device kernel and change only its input address.
 void TestTaskUpdate(rt::Stream stream) {
-#if __has_include(<aclnnop/aclnn_neg.h>)
+#if defined(INFINI_RT_TEST_ASCENDC_NEG) || __has_include(<aclnnop/aclnn_neg.h>)
+#ifndef INFINI_RT_TEST_ASCENDC_NEG
   void* ops = dlopen("libopapi.so", RTLD_NOW | RTLD_LOCAL);
   if (!ops) {
     std::printf("task update skipped (%s)\n", dlerror());
@@ -175,13 +182,20 @@ void TestTaskUpdate(rt::Stream stream) {
       dlsym(ops, "aclnnNegGetWorkspaceSize"));
   auto neg = reinterpret_cast<decltype(&aclnnNeg)>(dlsym(ops, "aclnnNeg"));
   REQUIRE(tensor && destroy && plan && neg);
-  constexpr int64_t n = 4096, stride = 1;
+#endif
+  constexpr int64_t n = 4096;
   constexpr size_t bytes = n * sizeof(float);
   void *a{}, *b{}, *out{};
   for (auto ptr : {&a, &b, &out}) OK(rt::Malloc(ptr, bytes));
   std::vector<float> x(n, 2), y(n, 3), result(n);
   OK(rt::Memcpy(a, x.data(), bytes, rt::kMemcpyHostToDevice));
   OK(rt::Memcpy(b, y.data(), bytes, rt::kMemcpyHostToDevice));
+#ifdef INFINI_RT_TEST_ASCENDC_NEG
+  auto submit = [&](void* input) { submit_test_neg(stream, input, out); };
+  void *left = a, *right = b;
+  submit(left);
+#else
+  constexpr int64_t stride = 1;
   auto make = [&](void* p) {
     return tensor(&n, 1, ACL_FLOAT, &stride, 0, ACL_FORMAT_ND, &n, 1, p);
   };
@@ -201,6 +215,7 @@ void TestTaskUpdate(rt::Stream stream) {
     OK(neg(workspace, size, executor, stream));
   };
   submit(left, true);
+#endif
   OK(rt::StreamSynchronize(stream));
   rt::GraphTaskGroup group{};
   OK(rt::StreamBeginCapture(stream, kMode));
@@ -230,10 +245,14 @@ void TestTaskUpdate(rt::Stream stream) {
   replay(-3);
   OK(rt::GraphExecDestroy(exec));
   OK(rt::GraphDestroy(end.graph));
+#ifdef INFINI_RT_TEST_ASCENDC_NEG
+  std::puts("AscendC graph task update PASS");
+#else
   for (auto t : {left, right, output}) OK(destroy(t));
-  for (auto ptr : {a, b, out, workspace})
-    if (ptr) OK(rt::Free(ptr));
+  if (workspace) OK(rt::Free(workspace));
   std::puts("ACLNN graph task update PASS");
+#endif
+  for (auto ptr : {a, b, out}) OK(rt::Free(ptr));
 #else
   (void)stream;
   std::puts("task update skipped (no ACLNN Neg header)");

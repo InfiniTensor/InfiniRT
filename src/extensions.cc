@@ -93,6 +93,11 @@ ExtensionCapabilities GetExtensionCapabilities() {
   int lo = 0, hi = 0;
   out.stream_priority =
       DeviceGetStreamPriorityRange(&lo, &hi) == kSuccess && lo != hi;
+#ifdef WITH_ASCEND
+  out.stream_priority_readback = Native::SupportsPriorityReadback();
+#else
+  out.stream_priority_readback = out.stream_priority;
+#endif
   return out;
 }
 
@@ -173,6 +178,14 @@ Error StreamCreateWithPriority(Stream* out, int priority) {
     e = cudaStreamCreateWithPriority(&s, cudaStreamDefault, priority);
 #endif
     if (e != kSuccess) return e;
+#ifdef WITH_ASCEND
+    // CANN 8.2 provides the range and creation APIs without the getter.
+    // Do not discard a valid stream or invent a readback on that SDK.
+    if (!Native::SupportsPriorityReadback()) {
+      *out = s;
+      return kSuccess;
+    }
+#endif
     int actual;
     e = StreamGetPriority(s, &actual);
     if (e != kSuccess || actual != priority) {

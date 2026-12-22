@@ -30,7 +30,11 @@ which have different semantics from updating a group of captured tasks.
 
 - Priority values are native. `DeviceGetStreamPriorityRange` returns least
   and greatest priority in that order. `StreamCreateWithPriority` checks
-  the requested value and verifies the actual value via `StreamGetPriority`.
+  the requested value against that range before calling the SDK. When
+  `stream_priority_readback` is true it also checks the actual value via
+  `StreamGetPriority`. On 910B2C with CANN 8.2.RC1, range and creation work
+  but the SDK lacks the getter. The readback flag is false and the query
+  fails without modifying the output. CANN 9.1 supports all three calls.
   Use `StreamCreate` for a vendor's default. For example, CNRT's ordinary
   queue has priority 4 and explicit 0 selects its highest priority.
 - Use `IsEventNotReady` to distinguish an incomplete `StreamQuery` or
@@ -89,4 +93,10 @@ Configure one backend with `INFINI_RT_BUILD_TESTING=ON`. Run
 `test_extensions` and per-backend extension tests supplement the native
 runtime, graph, dispatch and installed-consumer suites. Use two visible
 devices for peer tests and install ACLNN headers and libraries for the
-Ascend task-update test. The tests report when these prerequisites are absent.
+Ascend task-update test. The tests report when the headers or library
+are missing. If the ACLNN library is installed but its Neg kernel package
+is absent, configure a 910B build with
+`-DINFINI_RT_TEST_ASCENDC_ARCH=dav-c220` and the CANN compiler environment
+loaded. This compiles a single-block AscendC Neg kernel for the test only.
+Both paths check all 4,096 outputs before and after replacing the input.
+Neither path falls back to the other after a failed launch.

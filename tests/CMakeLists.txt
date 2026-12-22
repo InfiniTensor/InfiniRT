@@ -182,6 +182,14 @@ foreach(backend HYGON METAX CAMBRICON ASCEND)
     endif()
 endforeach()
 
+if(WITH_ASCEND)
+    set(INFINI_RT_TEST_ASCENDC_ARCH "" CACHE STRING
+        "Compile a test kernel instead of using ACLNN Neg (e.g. dav-c220)")
+    if(INFINI_RT_TEST_ASCENDC_ARCH)
+        include(ascend_task_neg.cmake)
+    endif()
+endif()
+
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
 

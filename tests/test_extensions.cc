@@ -26,16 +26,25 @@ namespace r = infini::rt::runtime;
     }                                                                     \
   } while (0)
 
-void Priorities() {
+void Priorities(bool readback) {
+#ifndef WITH_ASCEND
+  CHECK(readback);
+#endif
   int least = 0, greatest = 0;
   OK(r::DeviceGetStreamPriorityRange(&least, &greatest));
   CHECK(least != greatest);
   for (int p : {least, greatest}) {
     r::Stream s{};
     OK(r::StreamCreateWithPriority(&s, p));
-    int got = 0;
-    OK(r::StreamGetPriority(s, &got));
-    CHECK(got == p);
+    int got = -42;
+    if (readback) {
+      OK(r::StreamGetPriority(s, &got));
+      CHECK(got == p);
+    } else {
+      CHECK(r::StreamGetPriority(s, &got) != r::kSuccess);
+      CHECK(got == -42);
+      OK(r::StreamSynchronize(s));
+    }
     OK(r::StreamDestroy(s));
   }
   int high = std::max(least, greatest);
@@ -158,7 +167,7 @@ int main() {
   CHECK(features.event_record_flags == (type != Device::Type::kAscend));
   CHECK(features.event_wait_flags == (type != Device::Type::kAscend));
   CHECK(caps.graph_task_update == features.graph_task_update);
-  Priorities();
+  Priorities(features.stream_priority_readback);
   r::Stream a{}, b{};
   OK(r::StreamCreate(&a));
   OK(r::StreamCreate(&b));
