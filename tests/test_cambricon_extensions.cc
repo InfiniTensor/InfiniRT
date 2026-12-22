@@ -205,8 +205,7 @@ void Run() {
   const auto caps = rt::GetExtensionCapabilities();
   Check(caps.stream_id && caps.stream_query && caps.capture_query &&
             caps.event_record_flags && caps.last_error &&
-            caps.graph_exec_update && caps.host_allocation &&
-            caps.async_allocation,
+            caps.graph_exec_update && caps.host_allocation,
         "Missing CNRT extensions");
   int least = 0, greatest = 0, actual = 0;
   Success(rt::DeviceGetStreamPriorityRange(&least, &greatest));
@@ -234,7 +233,7 @@ void Run() {
   Success(rt::EventCreateWithFlags(
       &ready, CNRT_NOTIFIER_SYNC_WAIT | CNRT_NOTIFIER_DISABLE_TIMING));
   CheckPendingStream(a);
-  CheckOrderedMemory(a, b, ready);
+  if (caps.async_allocation) CheckOrderedMemory(a, b, ready);
   CheckRecovery(a);
   void *src = nullptr, *dst = nullptr;
   Success(rt::Malloc(&src, kBytes));

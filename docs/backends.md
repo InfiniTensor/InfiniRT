@@ -39,9 +39,14 @@ Current backend capabilities are:
 | Mars | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Moore | Yes | Yes | No | Yes | Yes | Yes | Yes |
 | Hygon | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Cambricon | Yes | No | No | Yes | Yes | Yes | Yes |
-| Ascend | Yes | No | No | Yes | Yes | Yes | Yes* |
+| Cambricon | Yes | Yes | Yes (device pool) | Yes | Yes | Yes | Yes |
+| Ascend | Yes | Yes | No | Yes | Yes | Yes | Yes* |
 | T-Head | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| Kunlun | Yes | Yes | No | No | No | Yes (no timing) | No |
+
+CPU memory information requires Linux procfs. CPU events complete inline.
+Kunlun falls back to synchronous allocation and fill, and its free operation
+waits on the supplied stream. It does not provide a device-wide fence.
 
 Treat a non-`kSuccess` status as the portable way to detect unsupported
 operations.

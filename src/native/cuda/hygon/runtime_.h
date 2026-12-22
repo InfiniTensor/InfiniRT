@@ -1,10 +1,10 @@
 #ifndef INFINI_RT_HYGON_RUNTIME__H_
 #define INFINI_RT_HYGON_RUNTIME__H_
 
-#include <atomic>
+#include <algorithm>
 #include <mutex>
 #include <new>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 
 // clang-format off
@@ -64,17 +64,20 @@ struct Runtime<Device::Type::kHygon>
   static constexpr auto kDevAttrMaxSharedMemoryPerBlockOptin =
       cudaDevAttrMaxSharedMemoryPerBlockOptin;
 
-  static constexpr auto DeviceSynchronize = [](auto&&... args) {
-    return cudaDeviceSynchronize(std::forward<decltype(args)>(args)...);
-  };
+  static Error DeviceSynchronize() {
+    const auto status = SealGraphs(nullptr);
+    return status == kSuccess ? cudaDeviceSynchronize() : status;
+  }
 
   static bool SupportsHostAllocation() { return true; }
-  static bool SupportsAsyncAllocation() {
+  static bool SupportsAsyncAllocation(Error* status = nullptr) {
     int device = 0, pools = 0;
-    return cudaGetDevice(&device) == kSuccess &&
-           cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported,
-                                  device) == kSuccess &&
-           pools;
+    auto result = cudaGetDevice(&device);
+    if (result == kSuccess)
+      result = cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported,
+                                      device);
+    if (status) *status = result;
+    return result == kSuccess && pools != 0;
   }
   static bool SupportsCaptureQuery() { return true; }
   static bool SupportsStreamContext() { return true; }
@@ -94,7 +97,10 @@ struct Runtime<Device::Type::kHygon>
   static Error StreamGetPriority(Stream stream, int* priority) {
     return cudaStreamGetPriority(stream, priority);
   }
-  static Error StreamQuery(Stream stream) { return cudaStreamQuery(stream); }
+  static Error StreamQuery(Stream stream) {
+    const auto status = SealGraphs(stream);
+    return status == kSuccess ? cudaStreamQuery(stream) : status;
+  }
   static Error StreamGetId(Stream stream, unsigned long long* id) {
     return cudaStreamGetId(stream, id);
   }
@@ -186,7 +192,14 @@ struct Runtime<Device::Type::kHygon>
     return cudaMemGetInfo(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto Memcpy = cudaMemcpy;
+  static Error Memcpy(void* dst, const void* src, std::size_t bytes,
+                      cudaMemcpyKind kind) {
+    if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDefault) {
+      const auto status = SealGraphs(nullptr);
+      if (status != kSuccess) return status;
+    }
+    return cudaMemcpy(dst, src, bytes, kind);
+  }
 
   static constexpr auto MemcpyAsync = [](auto&&... args) {
     return cudaMemcpyAsync(std::forward<decltype(args)>(args)...);
@@ -211,66 +224,79 @@ struct Runtime<Device::Type::kHygon>
   };
 
  private:
-  // A stream can be handed to another host thread between wait and launch.
-  // Remember its use until destruction, including waits before capture.
-  struct WaitedStreams {
-    std::atomic<bool> any{false};
-    std::mutex mutex;
-    std::unordered_set<Stream> streams;
-    bool all = false;
+  // DTK 26.04 can report a completed graph while its final D2D copy still
+  // contains stale data, even without a preceding wait. Close each batch
+  // with a device marker before observing completion. No host wait is added.
+  static Error RecordTail(Stream stream) {
+    Event tail = nullptr;
+    auto status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
+    if (status != kSuccess) return status;
+    status = cudaEventRecord(tail, stream);
+    const auto cleanup = cudaEventDestroy(tail);
+    return status == kSuccess ? cleanup : status;
+  }
 
-    void remember(Stream stream) {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (!all) {
-        try {
-          streams.insert(stream);
-        } catch (const std::bad_alloc&) {
-          // A successful device wait must never lose its ordering guarantee.
-          all = true;
-        }
-      }
-      any.store(true);
-    }
-    bool needed(Stream stream) {
-      if (!any.load()) return false;
-      std::lock_guard<std::mutex> lock(mutex);
-      return all || streams.count(stream);
-    }
-    void forget(Stream stream) {
-      if (!any.load()) return;
-      std::lock_guard<std::mutex> lock(mutex);
-      streams.erase(stream);
-      any.store(all || !streams.empty());
-    }
+  struct PendingGraphs {
+    std::mutex mutex;
+    struct Batch {
+      int device;
+      bool needs_default_tail;
+    };
+    std::unordered_map<Stream, Batch> streams;
   };
 
-  static WaitedStreams* Waits() {
-    // Other static owners may destroy streams during process teardown.
-    static auto* waited = new (std::nothrow) WaitedStreams;
-    return waited;
+  static PendingGraphs* Pending() {
+    // Runtime objects can outlive other static destructors.
+    static auto* pending = new (std::nothrow) PendingGraphs;
+    return pending;
+  }
+
+  static Error SealGraphs(Stream stream) {
+    auto* pending = Pending();
+    if (!pending) return kSuccess;
+    std::lock_guard<std::mutex> lock(pending->mutex);
+    if (pending->streams.empty()) return kSuccess;
+    // Legacy default-stream ordering covers the current device's blocking
+    // streams only. Leave explicit markers pending for other contexts.
+    if (!stream || stream == cudaStreamLegacy) {
+      int device = 0;
+      auto status = cudaGetDevice(&device);
+      if (status != kSuccess) return status;
+      const auto needs_tail = [device](const auto& entry) {
+        return entry.second.device == device && entry.second.needs_default_tail;
+      };
+      auto& streams = pending->streams;
+      if (std::none_of(streams.begin(), streams.end(), needs_tail))
+        return kSuccess;
+      status = RecordTail(nullptr);
+      // Repeated default-stream queries must not enqueue a fresh marker
+      // every time while waiting for the previous one.
+      if (status == kSuccess)
+        for (auto& entry : streams)
+          if (needs_tail(entry)) entry.second.needs_default_tail = false;
+      return status;
+    }
+    auto it = pending->streams.find(stream);
+    if (it == pending->streams.end()) return kSuccess;
+    const auto status = RecordTail(stream);
+    if (status == kSuccess) pending->streams.erase(it);
+    return status;
   }
 
  public:
-  static constexpr auto StreamDestroy = [](Stream stream) {
-    auto* waits = Waits();
-    if (waits) waits->forget(stream);
-    const auto status = cudaStreamDestroy(stream);
-    if (status != kSuccess && waits) waits->remember(stream);
-    return status;
-  };
+  static Error StreamDestroy(Stream stream) {
+    const auto status = SealGraphs(stream);
+    return status == kSuccess ? cudaStreamDestroy(stream) : status;
+  }
 
-  static constexpr auto StreamSynchronize = [](auto&&... args) {
-    return cudaStreamSynchronize(std::forward<decltype(args)>(args)...);
-  };
+  static Error StreamSynchronize(Stream stream) {
+    const auto status = SealGraphs(stream);
+    return status == kSuccess ? cudaStreamSynchronize(stream) : status;
+  }
 
-  static constexpr auto StreamWaitEvent = [](Stream stream, Event event,
-                                             unsigned flags = 0) {
-    const auto e = cudaStreamWaitEvent(stream, event, flags);
-    if (e == kSuccess) {
-      if (auto* waits = Waits()) waits->remember(stream);
-    }
-    return e;
-  };
+  static Error StreamWaitEvent(Stream stream, Event event, unsigned flags = 0) {
+    return cudaStreamWaitEvent(stream, event, flags);
+  }
 
   static constexpr auto EventCreate = [](auto&&... args) {
     return cudaEventCreate(std::forward<decltype(args)>(args)...);
@@ -308,9 +334,10 @@ struct Runtime<Device::Type::kHygon>
   static constexpr auto kStreamCaptureModeRelaxed =
       cudaStreamCaptureModeRelaxed;
 
-  static constexpr auto StreamBeginCapture = [](auto&&... args) {
-    return cudaStreamBeginCapture(std::forward<decltype(args)>(args)...);
-  };
+  static Error StreamBeginCapture(Stream stream, StreamCaptureMode mode) {
+    const auto status = SealGraphs(stream);
+    return status == kSuccess ? cudaStreamBeginCapture(stream, mode) : status;
+  }
 
   static constexpr auto StreamEndCapture = [](auto&&... args) {
     return cudaStreamEndCapture(std::forward<decltype(args)>(args)...);
@@ -329,21 +356,38 @@ struct Runtime<Device::Type::kHygon>
     return cudaGraphExecDestroy(std::forward<decltype(args)>(args)...);
   };
 
-  // DTK 26.04 can complete StreamSynchronize with stale graph output
-  // after an event wait on a blocking stream. Recording a trailing device
-  // event closes that dependency without a host wait or a change to the
-  // default stream semantics. Graph-only replay stays on the direct path.
-  static constexpr auto GraphLaunch = [](GraphExec exec, Stream stream) {
-    auto* waits = Waits();
-    if (waits && !waits->needed(stream)) return cudaGraphLaunch(exec, stream);
-    Event tail = nullptr;
-    auto status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
+  static Error GraphLaunch(GraphExec exec, Stream stream) {
+    const auto status = cudaGraphLaunch(exec, stream);
     if (status != kSuccess) return status;
-    status = cudaGraphLaunch(exec, stream);
-    if (status == kSuccess) status = cudaEventRecord(tail, stream);
-    const auto cleanup = cudaEventDestroy(tail);
-    return status == kSuccess ? cleanup : status;
-  };
+    auto* pending = Pending();
+    if (pending && stream && stream != cudaStreamPerThread &&
+        stream != cudaStreamLegacy) {
+      try {
+        std::lock_guard<std::mutex> lock(pending->mutex);
+        auto it = pending->streams.find(stream);
+        if (it != pending->streams.end()) {
+          it->second.needs_default_tail = true;
+          return kSuccess;
+        }
+        // Nonblocking streams do not join the legacy default stream.
+        // Give them their own marker, including for device-wide sync.
+        unsigned flags = 0;
+        int device = 0;
+        auto result = cudaStreamGetFlags(stream, &flags);
+        if (result == kSuccess) result = cudaGetDevice(&device);
+        if (result != kSuccess) {
+          (void)RecordTail(stream);
+          return result;
+        }
+        if (flags & cudaStreamNonBlocking) return RecordTail(stream);
+        pending->streams.emplace(stream, PendingGraphs::Batch{device, true});
+        return kSuccess;
+      } catch (const std::bad_alloc&) {
+        // Submission has already happened. Preserve ordering on host OOM.
+      }
+    }
+    return RecordTail(stream);
+  }
 };
 
 static_assert(Runtime<Device::Type::kHygon>::Validate());

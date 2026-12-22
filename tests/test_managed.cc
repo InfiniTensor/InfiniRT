@@ -22,6 +22,89 @@ void reject(F f) {
   }
   throw std::logic_error("expected rejection");
 }
+namespace {
+void CheckMixedBackend(Device gpu, ExecutionContext host,
+                       CompletionQueue& cpu) {
+  DeviceGuard select(gpu.type(), gpu.index(), true);
+  r::Stream stream{};
+  CHECK(r::StreamCreate(&stream) == r::kSuccess);
+  {
+    ExecutionContext consumer{gpu, stream, 1};
+    r::Event done{};
+    CHECK(r::EventCreate(&done) == r::kSuccess);
+#ifdef WITH_NVIDIA
+    CHECK(cudaLaunchHostFunc(
+              stream,
+              [](void*) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+              },
+              nullptr) == cudaSuccess);
+#endif
+    CHECK(r::EventRecord(done, stream) == r::kSuccess);
+    consumer.wait(gpu, done);
+    host.wait(gpu, done);
+    CHECK(r::EventQuery(done) == r::kSuccess);
+    CHECK(runtime_device_type() == gpu.type());
+    CHECK(r::EventDestroy(done) == r::kSuccess);
+    {
+      DeviceGuard source(Device::Type::kCpu, 0, true);
+      CHECK(r::EventCreate(&done) == r::kSuccess);
+      CHECK(r::EventRecord(done, nullptr) == r::kSuccess);
+      consumer.wait(Device{}, done);
+      CHECK(runtime_device_type() == Device::Type::kCpu);
+      CHECK(r::EventDestroy(done) == r::kSuccess);
+    }
+
+    // Owners released inline, on exception or before admission can select
+    // another backend. The caller must still see its original selection.
+    for (int path = 0; path < 3; ++path) {
+      Resources resources;
+      bool released = false, called = false;
+      resources.hold(std::shared_ptr<void>(nullptr, [&](void*) {
+        released = true;
+        set_runtime_device_type(Device::Type::kCpu);
+      }));
+      if (path == 2) resources.hold(Storage::allocate(gpu, 64));
+      auto submit = [&] {
+        cpu.submit(std::move(resources), [&] {
+          called = true;
+          if (path == 1) throw std::runtime_error("partial");
+        });
+      };
+      if (path) {
+        reject(submit);
+      } else {
+        submit();
+      }
+      CHECK(released && called == (path != 2));
+      CHECK(runtime_device_type() == gpu.type());
+    }
+
+    // Holding one byte of a pinned allocation charges its full size.
+    CompletionQueue queue(consumer, 16, 4096);
+    std::weak_ptr<void> previous;
+    for (int i = 0; i < 2; ++i) {
+      void* ptr = nullptr;
+      CHECK(r::MallocHost(&ptr, 4096) == r::kSuccess);
+      auto owner = std::shared_ptr<void>(ptr, [](void* p) { r::FreeHost(p); });
+      if (!i) previous = owner;
+      auto pinned =
+          Storage::import(Device{}, ptr, 4096, owner, MemoryKind::PinnedHost);
+      Resources resources;
+      resources.hold(pinned.region(0, 1));
+      resources.hold(pinned.region(1, 1));
+      queue.submit(std::move(resources), [] {});
+    }
+    CHECK(previous.expired());
+    queue.drain();
+    Resources ordinary;
+    ordinary.hold(Storage::allocate(Device{}, 32));
+    reject([&] { queue.submit(std::move(ordinary), [] {}); });
+  }
+  CHECK(r::StreamDestroy(stream) == r::kSuccess);
+}
+}  // namespace
+
 int main() {
   CHECK(header_abi == library_abi());
   Device cpu;
@@ -107,6 +190,11 @@ int main() {
   CHECK(released == 2);
   ExecutionContext ctx{cpu, nullptr, 1};
   CompletionQueue q(ctx);
+  reject([&] { ctx.wait(cpu, nullptr); });
+  const auto accelerator = r::generated_detail::kDefaultDeviceType;
+  if (accelerator != Device::Type::kCpu &&
+      capabilities({accelerator, 0}).device_available)
+    CheckMixedBackend({accelerator, 0}, ctx, q);
   Resources owners;
   owners.hold(x, Access::ReadOnly);
   owners.hold(ctx.workspace(512));

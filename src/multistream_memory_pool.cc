@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "capture_scope.h"
 #include "completion_queue.h"
 #include "event_ops.h"
 
@@ -20,6 +21,11 @@ using detail::EventOps;
 void RequireStream(Device device, runtime::Stream stream) {
   if (!stream && device.type() != Device::Type::kCpu)
     throw std::invalid_argument("explicit stream required");
+}
+
+void RequireEager(Device device) {
+  if (device.type() != Device::Type::kCpu && detail::managed_capture_active())
+    throw std::logic_error("eager pool operation during managed capture");
 }
 
 }  // namespace
@@ -46,15 +52,32 @@ struct MultiStreamMemoryPool::State {
   };
 
   explicit State(Device device)
-      : pool(device, ReusableMemoryPool::Growth::Synchronous) {}
+      : pool(device, ReusableMemoryPool::Growth::Synchronous) {
+    if (device.type() != Device::Type::kCpu) {
+      DeviceGuard guard(device.type(), device.index(), true);
+      query_capture = runtime::GetExtensionCapabilities().capture_query;
+    }
+  }
 
-  void collect(bool wait = false) {
+  void require_eager(runtime::Stream stream) const {
+    if (!query_capture) return;
+    runtime::CaptureState capture;
+    detail::Check(runtime::StreamGetCaptureState(stream, &capture),
+                  "query pool consumer capture");
+    if (capture != runtime::CaptureState::Detached)
+      throw std::logic_error("eager pool stream is being captured");
+  }
+
+  void collect(bool wait = false, bool force = false) {
+    RequireEager(pool.device());
     if (recycle_failure) std::rethrow_exception(recycle_failure);
-    completion.collect(wait);
+    completion.collect(wait, force,
+                       [this](runtime::Stream s) { require_eager(s); });
     if (recycle_failure) std::rethrow_exception(recycle_failure);
   }
 
   ReusableMemoryPool pool;
+  bool query_capture = false;
 
   std::mutex mutex;
 
@@ -96,17 +119,26 @@ std::byte* MultiStreamMemoryPool::allocate(std::size_t bytes,
   RequireStream(device, stream);
   DeviceGuard guard(device.type(), device.index(), true);
   std::lock_guard<std::mutex> lock(state_->mutex);
-  state_->collect();
   auto block = std::make_shared<State::Block>(*state_);
   block->streams.insert(stream);
-  block->data = state_->pool.allocate_on_stream(bytes, stream,
-                                                [&] { state_->collect(true); });
+  state_->collect();
+  if (!state_->completion.empty()) {
+    state_->require_eager(stream);
+    block->data = state_->pool.try_allocate_cached_(bytes);
+    // Poll on a cache miss, even between periodic collections. Never wait
+    // here: an incomplete consumer must keep its block until completion.
+    if (!block->data) state_->collect(false, true);
+  }
+  if (!block->data)
+    block->data = state_->pool.allocate_on_stream(
+        bytes, stream, [&] { state_->collect(true); });
   state_->live.emplace(block->data, block);
   return block->data;
 }
 
 void MultiStreamMemoryPool::record_use(std::byte* ptr, runtime::Stream stream) {
   if (!ptr) return;
+  RequireEager(state_->pool.device());
   RequireStream(state_->pool.device(), stream);
   std::lock_guard<std::mutex> lock(state_->mutex);
   auto it = state_->live.find(ptr);
@@ -117,11 +149,19 @@ void MultiStreamMemoryPool::record_use(std::byte* ptr, runtime::Stream stream) {
 
 void MultiStreamMemoryPool::release(std::byte* ptr) {
   if (!ptr) return;
+  RequireEager(state_->pool.device());
   std::lock_guard<std::mutex> lock(state_->mutex);
   auto it = state_->live.find(ptr);
   if (it == state_->live.end())
     throw std::invalid_argument("allocation is not live in this pool");
   const auto& block = it->second;
+  if (state_->pool.device().type() == Device::Type::kCpu) {
+    // CPU work is synchronous. Recycling needs neither a fence nor a tick.
+    state_->pool.deallocate(ptr);
+    block->data = nullptr;
+    state_->live.erase(it);
+    return;
+  }
   // Retain the live owner if inserting a retirement fails partway through.
   // Repeating a successful insertion only adds another reference to the block.
   for (auto stream : block->streams) state_->completion.retire(stream, block);

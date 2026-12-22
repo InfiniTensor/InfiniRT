@@ -80,11 +80,13 @@ struct Runtime<Device::Type::kCambricon>
     return cnrtHostMalloc(ptr, bytes);
   }
 
-  static bool SupportsAsyncAllocation() {
+  static bool SupportsAsyncAllocation(Error* status = nullptr) {
     int device = 0;
     cnrtMemPool_t pool = nullptr;
-    return GetDevice(&device) == kSuccess &&
-           cnrtDeviceGetMemPool(&pool, device) == kSuccess && pool;
+    auto result = GetDevice(&device);
+    if (result == kSuccess) result = cnrtDeviceGetMemPool(&pool, device);
+    if (status) *status = result;
+    return result == kSuccess && pool;
   }
 
   static Error MallocAsync(void** ptr, std::size_t bytes, Stream stream) {

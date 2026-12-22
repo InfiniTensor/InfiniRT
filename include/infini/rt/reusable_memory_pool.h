@@ -75,6 +75,8 @@ class ReusableMemoryPool {
   // Multi-stream callers need new blocks to be ready on the calling stream.
   enum class Growth { PoolStream, Synchronous };
   ReusableMemoryPool(Device device, Growth growth);
+  // The eager multi-stream pool holds its device guard and checks capture.
+  std::byte* try_allocate_cached_(std::size_t size);
   std::shared_ptr<State> state_;
 };
 

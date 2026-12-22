@@ -60,6 +60,37 @@ int main(int argc, char** argv) {
 #endif
   run();
   sync();
+  if (count == 0) {
+    // Audit in a separate process. Changing input makes missing and stale
+    // replays visible even on a graph whose addresses never change.
+    for (int round = 1; round <= 16; ++round) {
+#ifdef BENCH_LM
+      rt->setDeviceMemory(x->data(), round, bytes);
+      sync();
+      run();
+      sync();
+      std::vector<unsigned char> result(bytes);
+      rt->memcpyD2H(result.data(), y->data(), bytes);
+      sync();
+      for (auto v : result)
+        if (v != round) return 4;
+#else
+      for (auto& v : values) v = -v;
+      x->copyin(values);
+      sync();
+      run();
+      sync();
+      if (rt->getGraphCaptureCount() != 1) return 5;
+      auto result = y->copyout<float>();
+      for (size_t i = 0; i < values.size(); ++i)
+        if (!(std::abs(result[i] - values[i] / std::sqrt(25.5f + 1.e-6f)) <
+              1.e-5f))
+          return 6;
+#endif
+    }
+    std::puts("16 changing-input replays passed");
+    return 0;
+  }
   auto warm = Clock::now();
   for (int i = 0; i < 1000; ++i) run();
   sync();

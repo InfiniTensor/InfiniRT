@@ -41,7 +41,12 @@ void run(int id, int cards) {
   r::Stream a{}, b{};
   r::Event event{};
   THREAD_OK(r::StreamCreate(&a));
-  THREAD_OK(r::StreamCreate(&b));
+  const bool nonblocking = id >= num_threads / 2;
+  if (nonblocking) {
+    THREAD_OK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
+  } else {
+    THREAD_OK(r::StreamCreate(&b));
+  }
   THREAD_OK(r::EventCreate(&event));
   void *src = nullptr, *dst = nullptr;
   std::array<unsigned char, 65536> out{};
@@ -61,14 +66,70 @@ void run(int id, int cards) {
     if (failed.load()) return;
     std::this_thread::yield();
   }
-  for (int j = 0; j < repeats; ++j) {
+  // Also cover launches with no wait history and a single old wait.
+  for (int j = 0; j < 3 * repeats; ++j) {
     unsigned char value = static_cast<unsigned char>(id * 47 + j + 1);
-    THREAD_OK(r::MemsetAsync(src, value, out.size(), a));
-    THREAD_OK(r::EventRecord(event, a));
-    THREAD_OK(r::StreamWaitEvent(b, event, 0));
+    const bool wait = j == repeats || j >= 2 * repeats;
+    THREAD_OK(r::MemsetAsync(src, value, out.size(), wait ? a : b));
+    if (wait) {
+      THREAD_OK(r::EventRecord(event, a));
+      THREAD_OK(r::StreamWaitEvent(b, event, 0));
+    }
     THREAD_OK(r::GraphLaunch(exec, b));
-    THREAD_OK(r::StreamSynchronize(b));
-    THREAD_OK(r::Memcpy(out.data(), dst, out.size(), r::kMemcpyDeviceToHost));
+    // Exercise each completion path with all three wait histories.
+    // Nonblocking streams do not participate in default-stream ordering.
+    const int boundary = (j / 32) % (nonblocking ? 6 : 10);
+    void *result = dst;
+    switch (boundary) {
+      case 0:
+        THREAD_OK(r::StreamSynchronize(b));
+        break;
+      case 1:
+        THREAD_OK(r::DeviceSynchronize());
+        break;
+      case 2:
+      case 6:
+      case 8: {
+        auto stream = boundary == 2 ? b : nullptr;
+        if (boundary == 8) stream = cudaStreamLegacy;
+        auto status = r::StreamQuery(stream);
+        while (r::IsEventNotReady(status)) {
+          std::this_thread::yield();
+          status = r::StreamQuery(stream);
+        }
+        THREAD_OK(status);
+        break;
+      }
+      case 3:
+        THREAD_OK(r::EventRecord(event, b));
+        THREAD_OK(r::EventSynchronize(event));
+        break;
+      case 4:
+        THREAD_OK(r::EventRecord(event, b));
+        THREAD_OK(r::StreamWaitEvent(a, event, 0));
+        THREAD_OK(r::StreamSynchronize(a));
+        break;
+      case 5:
+        THREAD_OK(
+            r::MemcpyAsync(src, dst, out.size(), r::kMemcpyDeviceToDevice, b));
+        THREAD_OK(r::StreamSynchronize(b));
+        result = src;
+        break;
+      case 7:
+        break;  // Only the synchronous D2H below orders the read.
+      case 9:
+        THREAD_OK(r::StreamSynchronize(cudaStreamLegacy));
+        break;
+    }
+    // For explicit boundaries bypass the wrapper's D2H marker so it
+    // cannot hide a stale result from the operation under test.
+    if (boundary == 7) {
+      THREAD_OK(
+          r::Memcpy(out.data(), result, out.size(), r::kMemcpyDeviceToHost));
+    } else {
+      THREAD_OK(
+          cudaMemcpy(out.data(), result, out.size(), cudaMemcpyDeviceToHost));
+    }
     for (auto c : out)
       if (c != value) {
         std::fprintf(stderr, "thread %d iteration %d mismatch\n", id, j);
@@ -95,7 +156,7 @@ bool stress(int cards) {
   for (int i = 0; i < num_threads; ++i) threads.emplace_back(run, i, cards);
   for (auto &t : threads) t.join();
   std::printf("devices=%d threads=%d rounds=%d passed_threads=%d\n", cards,
-              num_threads, repeats, done.load());
+              num_threads, 3 * repeats, done.load());
   return done == num_threads;
 }
 }  // namespace

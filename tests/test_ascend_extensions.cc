@@ -156,7 +156,7 @@ void TestMemoryAndEvents(rt::Stream s, rt::Stream t, int count,
   } else {
     std::puts("cross-device event wait skipped (one visible device)");
   }
-  if (caps.capture_query)
+  if (rt::Runtime<infini::rt::Device::Type::kAscend>::SupportsGraphCapture())
     TestCapture(s, t, start, done, device, bytes, caps.last_error);
   OK(rt::EventDestroy(start));
   OK(rt::EventDestroy(done));

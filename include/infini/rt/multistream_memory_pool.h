@@ -12,6 +12,9 @@ namespace infini::rt {
 // that device (null for synchronous CPU). Keep them alive until all allocations
 // using them are released and trim() or pool destruction completes.
 // The caller orders producer/consumer work and submits all uses before release.
+// Serialize capture transitions with pool operations on all recorded streams.
+// Collection may reject a captured historical stream. Retry after capture.
+// On backends without capture queries, keep native captures outside pool use.
 class MultiStreamMemoryPool {
  public:
   explicit MultiStreamMemoryPool(Device device);

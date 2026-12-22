@@ -73,8 +73,21 @@ CPU work completes inline. Destruction can quarantine resources if completion
 cannot be established. Log and handle errors from an explicit drain.
 
 For cross-stream access, record a producer event, call the consumer context's
-`wait(event)` and retain the allocation through the final use on **each**
-stream. A shared pointer by itself supplies no execution ordering.
+`wait(producer_device, event)` and retain the allocation through the final
+use on **each** stream. The caller supplies the actual recording device since
+the SDK event handle is untyped. A CPU consumer synchronizes the producing
+device's event. CPU work is synchronous. Peer waits stay on the consumer
+stream. Host dependencies are rejected during managed capture.
+
+Import pinned buffers as `MemoryKind::PinnedHost` on CPU. A device queue can
+retain them and charges the full allocation once per submission. The caller
+must provide a compatible pinned allocation and a correctly scoped deleter.
+Ordinary pageable host storage remains local to CPU queues.
+
+Managed capture blocks eager queue operations on the recording thread,
+including on SDKs without native capture queries. Do not share the borrowed
+stream with another thread during recording. For direct SDK capture on such
+backends the caller must keep queues and memory pools out of capture.
 
 For a `ReusableMemoryPool`, `allocate(size)` continues to use the pool stream.
 Use `allocate_on_stream(size, consumer)` to order a different stream after

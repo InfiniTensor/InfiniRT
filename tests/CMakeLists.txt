@@ -63,9 +63,14 @@ set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND OFF)
 
 if(WITH_CPU)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
+    if(WIN32)
+        set(_cpu_mem_info 0)
+    else()
+        set(_cpu_mem_info 1)
+    endif()
     add_infini_rt_backend_runtime_test(
         CPU infini::rt::Device::Type::kCpu infini/rt/cpu/runtime_.h
-        0 1 0 1 0 1 1 1)
+        0 1 0 ${_cpu_mem_info} 0 1 1 1)
 endif()
 
 if(WITH_NVIDIA)
@@ -192,6 +197,7 @@ endif()
 
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
+    add_infini_rt_test(test_multistream_safety test_multistream_safety.cc)
 
     if(WITH_CPU)
         target_compile_definitions(test_runtime_dispatch

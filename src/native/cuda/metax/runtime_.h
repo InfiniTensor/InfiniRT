@@ -41,13 +41,14 @@ struct Runtime<Device::Type::kMetax>
   static constexpr auto DeviceSynchronize = mcDeviceSynchronize;
 
   static constexpr bool SupportsHostAllocation() { return true; }
-  static bool SupportsAsyncAllocation() {
+  static bool SupportsAsyncAllocation(Error* status = nullptr) {
     int device = 0, supported = 0;
-    return mcGetDevice(&device) == mcSuccess &&
-           mcDeviceGetAttribute(&supported,
-                                mcDeviceAttributeMemoryPoolsSupported,
-                                device) == mcSuccess &&
-           supported != 0;
+    auto result = mcGetDevice(&device);
+    if (result == mcSuccess)
+      result = mcDeviceGetAttribute(
+          &supported, mcDeviceAttributeMemoryPoolsSupported, device);
+    if (status) *status = result;
+    return result == mcSuccess && supported != 0;
   }
 
   static constexpr bool SupportsLastError() { return true; }

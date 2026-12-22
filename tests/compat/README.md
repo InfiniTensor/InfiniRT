@@ -59,3 +59,30 @@ alone cannot rule out fallback. The memory field is device usage after
 warmup, not peak allocation.
 For rollback, restart with the original SDK and binary search paths. Never
 hot-swap a runtime underneath existing streams, graphs or allocations.
+
+## Hygon graph replay after a wait
+
+Build once with the master SDK and run the identical executable against both
+libraries. Keep the DTK library paths in the environment. Use an idle device.
+
+~~~bash
+set -e
+g++ -std=c++17 -O3 tests/compat/hygon_replay.cc -o replay \
+    -I"$BASE/include" -I"$CUDA_HOME/include" \
+    -L"$BASE/lib" -L"$CUDA_HOME/lib64" -linfinirt -lcudart -lcuda -pthread
+order=("$BASE" "$NEXT")
+for i in audit 0 1 2 0 1 2; do
+    for sdk in "${order[@]}"; do
+        echo "$i $sdk"
+        LD_LIBRARY_PATH="$sdk/lib:$LD_LIBRARY_PATH" ./replay "$i"
+    done
+    order=("${order[1]}" "${order[0]}")
+done
+~~~
+
+The audit checks every byte after 64 input changes. Timing rotates three
+fresh-stream cases with no waits (0), a single wait before warmup (1), and
+a wait before every launch (2). Compare paired total_us values for each
+shape and wait pattern. Each measurement includes the final synchronization
+after 5,000 launches. submit_us excludes that synchronization. Use the Hygon
+CTest for concurrent correctness and polling coverage.

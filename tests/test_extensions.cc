@@ -156,30 +156,42 @@ int main() {
   DeviceGuard guard(type, 0, true);
   const auto caps = capabilities(device);
   const auto features = r::GetExtensionCapabilities();
-  CHECK(caps.device_available && caps.device_synchronize && caps.events &&
-        caps.graph);
-  CHECK(features.host_allocation && features.capture_query &&
-        features.current_context);
-  CHECK(caps.stream_priority && features.stream_priority);
+  CHECK(caps.device_available && caps.device_synchronize && caps.events);
+  CHECK(features.host_allocation);
+  CHECK(!caps.graph || features.capture_query);
+  CHECK(!features.stream_context || features.current_context);
+  CHECK(caps.stream_priority == features.stream_priority);
   CHECK(caps.async_allocation == features.async_allocation);
+#ifndef WITH_ASCEND
+  CHECK(caps.graph && caps.stream_priority);
   CHECK(features.stream_id && features.stream_query && features.last_error);
+#endif
   CHECK(features.event_create_flags);
   CHECK(features.event_record_flags == (type != Device::Type::kAscend));
   CHECK(features.event_wait_flags == (type != Device::Type::kAscend));
   CHECK(caps.graph_task_update == features.graph_task_update);
-  Priorities(features.stream_priority_readback);
+  if (features.stream_priority) Priorities(features.stream_priority_readback);
   r::Stream a{}, b{};
   OK(r::StreamCreate(&a));
   OK(r::StreamCreate(&b));
   unsigned long long first = 0, second = 0;
-  OK(r::StreamGetId(a, &first));
-  OK(r::StreamGetId(b, &second));
-  CHECK(first != second);
+  if (features.stream_id) {
+    OK(r::StreamGetId(a, &first));
+    OK(r::StreamGetId(b, &second));
+    CHECK(first != second);
+  } else {
+    CHECK(r::StreamGetId(a, &first) != r::kSuccess);
+  }
   const auto context = r::CurrentGraphContext(a);
-  CHECK(context.valid() && context.matches(r::CurrentGraphContext(b)));
+  CHECK(context.valid() == features.current_context);
+  if (context.valid()) CHECK(context.matches(r::CurrentGraphContext(b)));
   CHECK((context.scope == r::GraphContext::Scope::Native) ==
         features.stream_context);
-  OK(r::StreamQuery(a));
+  if (features.stream_query) {
+    OK(r::StreamQuery(a));
+  } else {
+    CHECK(r::StreamQuery(a) != r::kSuccess);
+  }
   CHECK(r::StreamGetCaptureState(a, nullptr) != r::kSuccess);
   if (!features.graph_task_update)
     CHECK(r::GraphTaskGroupBegin(a) != r::kSuccess);
@@ -189,13 +201,13 @@ int main() {
   OK(r::Malloc(&dst, bytes));
   OK(r::Malloc(&other, bytes));
   Events(a, b, src, dst, bytes);
-  Replay(device, a, src, dst, other, bytes);
+  if (caps.graph) Replay(device, a, src, dst, other, bytes);
   OK(r::Free(src));
   OK(r::Free(dst));
   OK(r::Free(other));
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
-  {
+  if (caps.graph) {
     ReusableMemoryPool pool(device);
     auto s = pool.stream();
     auto* p = pool.allocate(256);

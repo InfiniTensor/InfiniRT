@@ -19,16 +19,29 @@ class CompletionQueue {
   void retire(Stream stream, const Resource& resource) {
     check();
     lanes_[stream].open.push_back(resource);
+    pending_ = true;
   }
 
   void check() const {
     if (failure_) std::rethrow_exception(failure_);
   }
 
+  bool empty() const { return !pending_; }
+
   void collect(bool wait = false, bool force = false) {
+    collect(wait, force, [](Stream) {});
+  }
+
+  template <class Validate>
+  void collect(bool wait, bool force, Validate validate) {
     check();
     if (!wait && !force && ++ticks_ % 16 != 0) return;
+    // Preflight every affected lane before recording or querying any event.
+    // A temporarily captured stream can be retried after capture ends.
+    for (const auto& [stream, lane] : lanes_)
+      if (!lane.open.empty() || !lane.sealed.empty()) validate(stream);
     try {
+      pending_ = false;
       for (auto& [stream, lane] : lanes_) {
         if (!lane.open.empty()) {
           auto& batch = lane.sealed.emplace_back();
@@ -51,6 +64,7 @@ class CompletionQueue {
           reusable_.push_back(event);
           lane.sealed.pop_front();
         }
+        if (!lane.sealed.empty()) pending_ = true;
       }
       if (wait) {
         while (!reusable_.empty()) {
@@ -82,6 +96,7 @@ class CompletionQueue {
   std::vector<Event> reusable_;
 
   unsigned ticks_ = 0;
+  bool pending_ = false;
 
   Ops ops_;
 

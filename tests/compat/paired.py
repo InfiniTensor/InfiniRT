@@ -54,6 +54,9 @@ def sample(case, group, index, item):
             deps=run(["ldd",command[0]])
             if str(rt/"libinfinirt.so") not in deps or deps.count("libinfinirt.so =>")!=1:
                 raise RuntimeError(deps)
+            audit=run([command[0],"0"])
+            if "16 changing-input replays passed" not in audit:
+                raise RuntimeError("replay audit missing")
         result=run(command)
     for line in result.splitlines():
         if line.startswith("JSON "):

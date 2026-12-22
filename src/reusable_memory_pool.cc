@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "capture_scope.h"
+
 namespace infini::rt {
 namespace {
 void check(runtime::Error status, const char* operation) {
@@ -170,6 +172,9 @@ struct ReusableMemoryPool::State {
   }
 
   runtime::Error allocate_block_(void** ptr, std::size_t size) {
+    if (device_.type() != Device::Type::kCpu &&
+        detail::managed_capture_active())
+      throw std::runtime_error("pool cannot grow during managed capture");
     if (query_capture_) {
       runtime::CaptureState status;
       check(runtime::StreamGetCaptureState(stream_, &status),
@@ -223,7 +228,8 @@ struct ReusableMemoryPool::State {
     } catch (...) {
     }
   }
-  std::byte* allocate_impl_(std::size_t size, bool exact) {
+  std::byte* allocate_impl_(std::size_t size, bool exact,
+                            bool cache_only = false) {
     if (size == 0) {
       if (exact)
         throw std::invalid_argument("exact allocator request must be nonzero");
@@ -252,6 +258,7 @@ struct ReusableMemoryPool::State {
           block->use_count = 1;
           return reinterpret_cast<std::byte*>(block->ptr);
         }
+        if (cache_only) return nullptr;
         block = std::make_shared<Block>();
         block->size = cls.block_size;
         block->kind = Block::Kind::SizeClass;
@@ -292,6 +299,7 @@ struct ReusableMemoryPool::State {
       block->use_count = 1;
       return reinterpret_cast<std::byte*>(block->ptr);
     }
+    if (cache_only) return nullptr;
     block = std::make_shared<Block>();
     block->size = size;
     block->kind = exact ? Block::Kind::Exact : Block::Kind::Large;
@@ -405,6 +413,9 @@ ReusableMemoryPool::ReusableMemoryPool(Device device, Growth growth)
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
+std::byte* ReusableMemoryPool::try_allocate_cached_(std::size_t size) {
+  return state_->allocate_impl_(size, false, true);
+}
 std::byte* ReusableMemoryPool::allocate(std::size_t size) {
   DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
   return state_->allocate_impl_(size, false);
@@ -422,6 +433,9 @@ std::byte* ReusableMemoryPool::allocate_on_stream(
     const MemoryPressureHandler& reclaim) {
   DeviceGuard guard(device().type(), device().index(), true);
   auto check_detached = [&] {
+    if (device().type() != Device::Type::kCpu &&
+        detail::managed_capture_active())
+      throw std::logic_error("consumer allocation during managed capture");
     if (!state_->query_capture_) return;
     for (auto s : {stream(), consumer}) {
       if (!s) continue;
@@ -572,7 +586,15 @@ std::size_t ReusableMemoryPool::pinned_bytes() {
   return bytes;
 }
 void ReusableMemoryPool::trim() {
+  if (device().type() != Device::Type::kCpu && detail::managed_capture_active())
+    throw std::logic_error("pool trim during managed capture");
   DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
+  if (state_->query_capture_) {
+    runtime::CaptureState capture;
+    check(runtime::StreamGetCaptureState(stream(), &capture), "query capture");
+    if (capture != runtime::CaptureState::Detached)
+      throw std::logic_error("pool trim during capture");
+  }
   std::lock_guard<std::mutex> lock(state_->mutex_);
   for (auto& cls : state_->size_classes_) {
     for (auto it = cls.free_blocks.begin(); it != cls.free_blocks.end();) {

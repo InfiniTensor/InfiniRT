@@ -7,6 +7,14 @@ of the existing public capability and graph-context structures. Check the
 actual return status on every call. Device selection, SDK version, operation
 type and stream capture mode all affect availability.
 
+On Iluvatar, Mars, Moore and T-Head the extension query reports host
+allocation and native event creation flags. Iluvatar, Mars and T-Head
+also expose stream-ordered allocation. These four backends implement the
+raw graph API without a capture-state query. CPU and Kunlun support host
+allocation but ignore event creation flags. A false flag means that the
+corresponding feature is unavailable through this wrapper. Check the
+device-level `status` for errors when probing device attributes.
+
 | Operation | MetaX C500 MACA 3.5 | MLU590 CNRT 7.7 | Ascend 910B2C CANN 9.1 | Hygon DTK 26.04 |
 | --- | --- | --- | --- | --- |
 | Priority range, explicit creation and readback | +1 to -1 | 7 to 0 | 7 to 0 | +1 to -1 |
@@ -51,13 +59,19 @@ which have different semantics from updating a group of captured tasks.
   another device's memory. Pair all producer and consumer dependencies
   explicitly before ending a multi-stream capture.
 
-On DTK 26.04, concurrent graph replay on a blocking stream after an event
-wait can read the prior iteration's data, including through the native API.
-InfiniRT records a trailing device event for graph launches on streams that
-have used `StreamWaitEvent`. This adds event work on those streams, without
-waiting on the host. Keep waits, graph launches and stream destruction on
-the InfiniRT API so it can track the dependency. An external wait submitted
-directly to the SDK is invisible to this tracking.
+On DTK 26.04, concurrent graph replay can expose the previous iteration's
+data even on a stream with no prior event wait. For explicit blocking
+streams, InfiniRT records a trailing device event at the first stream
+completion check, synchronization, destruction or new capture after a batch
+of launches. A device synchronization, legacy default-stream check or
+synchronous copy to the host also closes pending work on the current
+device's blocking streams. Polling again without another launch does not
+record another event on the same path. Special and nonblocking streams get
+a marker at launch. None of these markers requires a host wait.
+
+Use InfiniRT for launch, completion observation and stream destruction.
+Direct SDK synchronization bypasses these safeguards. Serialize access to
+a stream when submitting and observing its work from different threads.
 
 ## Capture, updates and recovery
 
@@ -74,7 +88,9 @@ directly to the SDK is invisible to this tracking.
   when safe release cannot be established.
 - `CurrentGraphContext` reports Native only after matching the stream
   owner to the active context. Ascend reports Current because it exposes
-  the active context without a reliable owner query. Keep the stream and
+  the active context without a reliable owner query. On Cambricon the
+  optional CNDrv header and driver symbols determine whether both, only
+  the active context, or neither can be queried. Keep the stream and
   context alive. Increment the execution generation on replacement, even
   when the SDK returns the same handle and ID. The managed graph also
   checks the recorded stream ID and context when available.

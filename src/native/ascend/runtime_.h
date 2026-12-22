@@ -123,7 +123,7 @@ struct Runtime<Device::Type::kAscend>
 
   // The experimental aclrtMemPool* API needs a separate pool lifetime and
   // may return ACL_ERROR_RT_FEATURE_NOT_SUPPORT even with all symbols present.
-  static bool SupportsAsyncAllocation() { return false; }
+  static bool SupportsAsyncAllocation(Error* = nullptr) { return false; }
 
   static Error MallocAsync(void**, std::size_t, Stream) {
     return Unsupported();
@@ -169,10 +169,14 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto StreamCreate = aclrtCreateStream;
 
+  static bool SupportsPriorityRange() {
+    return Extensions().PriorityRange && Extensions().CreateStreamWithConfig;
+  }
+
   static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
     if (!least || !greatest) return Unsupported();
     const auto& api = Extensions();
-    if (!api.PriorityRange || !api.CreateStreamWithConfig) return Unsupported();
+    if (!SupportsPriorityRange()) return Unsupported();
     return api.PriorityRange(least, greatest);
   }
 
@@ -376,26 +380,26 @@ struct Runtime<Device::Type::kAscend>
 
   static Error GraphTaskGroupBegin(Stream stream) {
     const auto& api = Extensions();
-    return api.TaskUpdateAvailable() ? api.TaskGroupBegin(stream)
+    return SupportsGraphTaskUpdate() ? api.TaskGroupBegin(stream)
                                      : UnsupportedGraphApi();
   }
 
   static Error GraphTaskGroupEnd(Stream stream, GraphTaskGroup* group) {
     assert(group != nullptr);
     const auto& api = Extensions();
-    return api.TaskUpdateAvailable() ? api.TaskGroupEnd(stream, group)
+    return SupportsGraphTaskUpdate() ? api.TaskGroupEnd(stream, group)
                                      : UnsupportedGraphApi();
   }
 
   static Error GraphTaskUpdateBegin(Stream stream, GraphTaskGroup group) {
     const auto& api = Extensions();
-    return api.TaskUpdateAvailable() ? api.TaskUpdateBegin(stream, group)
+    return SupportsGraphTaskUpdate() ? api.TaskUpdateBegin(stream, group)
                                      : UnsupportedGraphApi();
   }
 
   static Error GraphTaskUpdateEnd(Stream stream) {
     const auto& api = Extensions();
-    return api.TaskUpdateAvailable() ? api.TaskUpdateEnd(stream)
+    return SupportsGraphTaskUpdate() ? api.TaskUpdateEnd(stream)
                                      : UnsupportedGraphApi();
   }
 

@@ -1,6 +1,8 @@
 #include <infini/rt.h>
 
 #include <algorithm>
+
+#include "extension_capabilities.h"
 #ifdef WITH_NVIDIA
 #ifdef _WIN32
 #include <windows.h>
@@ -48,15 +50,24 @@ auto stream_context() {
 }  // namespace
 
 ExtensionCapabilities GetExtensionCapabilities() {
+  Error status;
+  return QueryExtensionCapabilities(&status);
+}
+
+ExtensionCapabilities QueryExtensionCapabilities(Error* status) {
+  *status = kSuccess;
   ExtensionCapabilities out;
   if (runtime_device_type() == Type::kCpu) {
     out.host_allocation = true;
     return out;
   }
-  if (!selected()) return out;
+  if (!selected()) {
+    *status = unavailable;
+    return out;
+  }
 #ifdef INFINI_RT_NATIVE_EXTENSIONS
   out.host_allocation = Native::SupportsHostAllocation();
-  out.async_allocation = Native::SupportsAsyncAllocation();
+  out.async_allocation = Native::SupportsAsyncAllocation(status);
   out.capture_query = Native::SupportsCaptureQuery();
   out.current_context = Native::SupportsCurrentContext();
   out.stream_context = Native::SupportsStreamContext();
@@ -68,8 +79,7 @@ ExtensionCapabilities GetExtensionCapabilities() {
   out.last_error = Native::SupportsLastError();
   out.graph_exec_update = Native::SupportsGraphExecUpdate();
 #ifdef WITH_ASCEND
-  out.graph_task_update =
-      Native::SupportsGraphCapture() && Native::SupportsGraphTaskUpdate();
+  out.graph_task_update = Native::SupportsGraphTaskUpdate();
 #endif
 #elif defined(WITH_NVIDIA)
   out.capture_query = out.stream_query = out.host_allocation = out.last_error =
@@ -78,27 +88,41 @@ ExtensionCapabilities GetExtensionCapabilities() {
   out.current_context = current_context() != nullptr;
   out.stream_context = out.current_context && stream_context();
   int pools = 0, index = 0;
-  out.async_allocation =
-      cudaGetDevice(&index) == cudaSuccess &&
-      cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, index) ==
-          cudaSuccess &&
-      pools;
+  *status = cudaGetDevice(&index);
+  if (*status == kSuccess)
+    *status =
+        cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, index);
+  out.async_allocation = *status == kSuccess && pools;
 #if CUDART_VERSION >= 12000
   out.stream_id = out.graph_exec_update = true;
 #endif
 #if CUDART_VERSION >= 11010
   out.event_record_flags = out.event_wait_flags = true;
 #endif
+#elif defined(WITH_ILUVATAR) || defined(WITH_MARS) || defined(WITH_THEAD) || \
+    defined(WITH_MOORE)
+  out.host_allocation = out.event_create_flags = true;
+  out.async_allocation = runtime_device_type() != Type::kMoore;
+#elif defined(WITH_KUNLUN)
+  // XRE implements MallocAsync synchronously and ignores event flags.
+  out.host_allocation = true;
 #endif
-  int lo = 0, hi = 0;
-  out.stream_priority =
-      DeviceGetStreamPriorityRange(&lo, &hi) == kSuccess && lo != hi;
+#if !defined(INFINI_RT_NATIVE_EXTENSIONS) && !defined(WITH_NVIDIA)
+  return out;
+#else
 #ifdef WITH_ASCEND
   out.stream_priority_readback = Native::SupportsPriorityReadback();
-#else
+  if (!Native::SupportsPriorityRange()) return out;
+#endif
+  int lo = 0, hi = 0;
+  const auto range = DeviceGetStreamPriorityRange(&lo, &hi);
+  if (*status == kSuccess) *status = range;
+  out.stream_priority = range == kSuccess && lo != hi;
+#ifndef WITH_ASCEND
   out.stream_priority_readback = out.stream_priority;
 #endif
   return out;
+#endif
 }
 
 GraphContext CurrentGraphContext(Stream stream) {
@@ -149,6 +173,7 @@ Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
 #elif defined(WITH_NVIDIA)
   if (selected()) return cudaDeviceGetStreamPriorityRange(least, greatest);
 #endif
+  if (runtime_device_type() != Type::kCpu) return unavailable;
   *least = *greatest = 0;
   return kSuccess;
 }
@@ -169,7 +194,7 @@ Error StreamCreateWithPriority(Stream* out, int priority) {
     int lo, hi;
     auto e = DeviceGetStreamPriorityRange(&lo, &hi);
     if (e != kSuccess) return e;
-    if (priority < std::min(lo, hi) || priority > std::max(lo, hi))
+    if (priority < (std::min)(lo, hi) || priority > (std::max)(lo, hi))
       return unavailable;
     Stream s = nullptr;
 #ifdef INFINI_RT_NATIVE_EXTENSIONS
@@ -197,7 +222,8 @@ Error StreamCreateWithPriority(Stream* out, int priority) {
     return kSuccess;
   }
 #endif
-  return priority ? unavailable : StreamCreate(out);
+  if (runtime_device_type() != Type::kCpu || priority) return unavailable;
+  return StreamCreate(out);
 }
 
 Error StreamQuery(Stream s) {

@@ -40,7 +40,9 @@ struct ExecutionContext {
       generation;  // changed by the owner on stream/context replacement
   Allocator* allocator = nullptr;
   Storage workspace(std::size_t bytes, std::size_t alignment = 1) const;
-  void wait(runtime::Event producer) const;
+  // The raw event handle is backend-specific. Supply its recording device.
+  // A host consumer blocks until completion on the producer device.
+  void wait(Device source, runtime::Event producer) const;
 };
 
 class Resources {
@@ -53,8 +55,12 @@ class Resources {
   friend class CompletionQueue;
   friend class CapturedGraph;
   std::vector<std::shared_ptr<void>> owners_;
-  std::vector<Device> devices_;
-  std::vector<std::uint64_t> storage_ids_;
+  struct Binding {
+    std::uint64_t id;
+    Device device;
+    MemoryKind kind;
+  };
+  std::vector<Binding> bindings_;
   std::size_t bytes_ = 0;
   void validate(Device) const;
 };

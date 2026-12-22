@@ -1,4 +1,5 @@
 #include <infini/rt.h>
+#include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
 #include <infini/rt/reusable_memory_pool.h>
 
@@ -458,6 +459,14 @@ void TestPool(infini::rt::test::TestContext* context,
     infini::rt::MultiStreamMemoryPool pool({type, 0});
     constexpr std::size_t bytes = 256;
     auto* input = pool.allocate(bytes, producer);
+    if (type == infini::rt::Device::Type::kCpu) {
+      pool.release(input);
+      auto* next = pool.allocate(bytes, producer);
+      context->Expect(next == input, "CPU reuse should be immediate.");
+      pool.release(next);
+      pool.trim();
+      return;  // CPU streams are null and require no destruction.
+    }
     auto* output = pool.allocate(bytes, consumer);
     pool.record_use(input, consumer);
     expect(runtime::EventCreate(&ready), "create a producer event");
@@ -470,7 +479,9 @@ void TestPool(infini::rt::test::TestContext* context,
            "copy on consumer");
     pool.release(input);
     auto* next = pool.allocate(bytes, producer);
-    context->Expect(next != input, "A pending retirement cannot be reused.");
+    // A GPU retirement may already have completed. Overwrite the new block
+    // so the readback below catches reuse before the consumer copy.
+    expect(runtime::MemsetAsync(next, 0, bytes, producer), "write next block");
     pool.release(next);
     pool.trim();
     std::array<unsigned char, bytes> result{}, expected{};
@@ -522,6 +533,31 @@ void TestDispatch(infini::rt::test::TestContext* context,
     return;
   }
 
+  const auto caps = infini::rt::capabilities({device_type, 0});
+  const auto features = runtime::GetExtensionCapabilities();
+  context->Expect(caps.status == runtime::kSuccess && caps.device_available &&
+                      caps.events == expectations.event &&
+                      caps.memory_info == expectations.mem_get_info &&
+                      caps.async_allocation == features.async_allocation &&
+                      caps.stream_priority == features.stream_priority &&
+                      features.host_allocation == expectations.host_memory,
+                  Message(backend_name, "agree on device capabilities"));
+  if (device_type == infini::rt::Device::Type::kCpu) {
+    context->Expect(
+        !caps.graph && !features.capture_query && !features.event_create_flags,
+        "CPU has synchronous events and no graph support.");
+    TestPool(context, device_type, backend_name);
+  } else if (device_type != infini::rt::Device::Type::kKunlun) {
+    context->Expect(features.event_create_flags,
+                    Message(backend_name, "expose native event flags"));
+    if (!features.capture_query) {
+      runtime::CaptureState state{};
+      context->Expect(runtime::StreamGetCaptureState(nullptr, &state) !=
+                              runtime::kSuccess &&
+                          state == runtime::CaptureState::Unknown,
+                      "Missing capture queries must fail closed.");
+    }
+  }
   TestCoreDispatch(context, backend_name, expectations);
   TestHostMemory(context, backend_name, expectations);
   TestAsyncMemory(context, backend_name, expectations);
@@ -543,8 +579,13 @@ int main() {
   TestCompletion(context);
 
 #if defined(INFINI_RT_TEST_WITH_CPU)
+#ifdef _WIN32
+  constexpr bool cpu_memory_info = false;
+#else
+  constexpr bool cpu_memory_info = true;
+#endif
   TestDispatch(&context, infini::rt::Device::Type::kCpu, "CPU",
-               {false, true, false, true, false, true, true, true});
+               {false, true, false, cpu_memory_info, false, true, true, true});
 #endif
 
 #if defined(INFINI_RT_TEST_WITH_NVIDIA)
