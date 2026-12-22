@@ -13,15 +13,12 @@
 #include "capture_scope.h"
 #include "completion_queue.h"
 #include "event_ops.h"
+#include "explicit_stream.h"
 
 namespace infini::rt {
 namespace {
 
 using detail::EventOps;
-void RequireStream(Device device, runtime::Stream stream) {
-  if (!stream && device.type() != Device::Type::kCpu)
-    throw std::invalid_argument("explicit stream required");
-}
 
 void RequireEager(Device device) {
   if (device.type() != Device::Type::kCpu && detail::managed_capture_active())
@@ -116,7 +113,7 @@ std::byte* MultiStreamMemoryPool::allocate(std::size_t bytes,
                                            runtime::Stream stream) {
   if (bytes == 0) return nullptr;
   auto device = state_->pool.device();
-  RequireStream(device, stream);
+  detail::RequireExplicitStream(device, stream);
   DeviceGuard guard(device.type(), device.index(), true);
   std::lock_guard<std::mutex> lock(state_->mutex);
   auto block = std::make_shared<State::Block>(*state_);
@@ -139,7 +136,7 @@ std::byte* MultiStreamMemoryPool::allocate(std::size_t bytes,
 void MultiStreamMemoryPool::record_use(std::byte* ptr, runtime::Stream stream) {
   if (!ptr) return;
   RequireEager(state_->pool.device());
-  RequireStream(state_->pool.device(), stream);
+  detail::RequireExplicitStream(state_->pool.device(), stream);
   std::lock_guard<std::mutex> lock(state_->mutex);
   auto it = state_->live.find(ptr);
   if (it == state_->live.end())

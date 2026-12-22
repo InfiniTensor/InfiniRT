@@ -69,9 +69,9 @@ void run(int id, int cards) {
   // Keep a separate D2D snapshot after each launch. Checking only dst
   // after synchronization would miss stale intermediate results.
   constexpr int batch = 32;
-  void *storage = nullptr;
+  void* storage = nullptr;
   THREAD_OK(r::Malloc(&storage, batch * out.size()));
-  auto *snapshots = static_cast<unsigned char *>(storage);
+  auto* snapshots = static_cast<unsigned char*>(storage);
   for (int round = 0; round < 8; ++round) {
     const int base = id * 47 + round * batch;
     for (int i = 0; i < batch; ++i) {
@@ -110,7 +110,7 @@ void run(int id, int cards) {
     // Exercise each completion path with all three wait histories.
     // Nonblocking streams do not participate in default-stream ordering.
     const int boundary = (j / 32) % (nonblocking ? 6 : 10);
-    void *result = dst;
+    void* result = dst;
     switch (boundary) {
       case 0:
         THREAD_OK(r::StreamSynchronize(b));
@@ -190,10 +190,79 @@ void run(int id, int cards) {
 }
 
 #undef THREAD_OK
+int cross_device_completion() {
+  std::array<unsigned char, 65536> out{};
+  void *src = nullptr, *dst = nullptr;
+  OK(r::Malloc(&src, out.size()));
+  OK(r::Malloc(&dst, out.size()));
+  r::Event event{};
+  OK(r::EventCreate(&event));
+  for (bool nonblocking : {false, true}) {
+    for (int mode = 0; mode < 7; ++mode) {
+      r::Stream stream{};
+      if (nonblocking) {
+        OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+      } else {
+        OK(r::StreamCreate(&stream));
+      }
+      OK(r::StreamBeginCapture(
+          stream, r::StreamCaptureMode::kStreamCaptureModeThreadLocal));
+      OK(r::MemcpyAsync(dst, src, out.size(), r::kMemcpyDeviceToDevice,
+                        stream));
+      auto end = r::StreamEndCaptureChecked(stream);
+      OK(end.status);
+      r::GraphExec exec{};
+      OK(r::GraphInstantiate(&exec, end.graph));
+      const auto value =
+          static_cast<unsigned char>(mode + (nonblocking ? 9 : 1));
+      OK(r::MemsetAsync(src, value, out.size(), stream));
+      OK(r::GraphLaunch(exec, stream));
+      if (mode == 4) OK(r::DeviceSynchronize());
+      if (mode == 5) OK(r::StreamSynchronize(stream));
+      if (mode == 6) {
+        OK(r::EventRecord(event, stream));
+        OK(r::EventSynchronize(event));
+      }
+      const int caller = mode == 3 ? 0 : 1;
+      OK(r::SetDevice(caller));
+      const bool destroy = mode == 0 || mode == 3;
+      if (destroy) {
+        OK(r::StreamDestroy(stream));
+      } else if (mode == 2) {
+        auto status = r::StreamQuery(stream);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (r::IsEventNotReady(status)) {
+          CHECK(std::chrono::steady_clock::now() < deadline);
+          std::this_thread::yield();
+          status = r::StreamQuery(stream);
+        }
+        OK(status);
+      } else {
+        OK(r::StreamSynchronize(stream));
+      }
+      int actual = -1;
+      OK(r::GetDevice(&actual));
+      CHECK(actual == caller);
+      OK(r::SetDevice(0));
+      if (destroy) OK(r::DeviceSynchronize());
+      OK(cudaMemcpy(out.data(), dst, out.size(), cudaMemcpyDeviceToHost));
+      for (auto byte : out) CHECK(byte == value);
+      if (!destroy) OK(r::StreamDestroy(stream));
+      OK(r::GraphExecDestroy(exec));
+      OK(r::GraphDestroy(end.graph));
+    }
+  }
+  OK(r::EventDestroy(event));
+  OK(r::Free(src));
+  OK(r::Free(dst));
+  return 0;
+}
+
 bool stress(int cards) {
   std::vector<std::thread> threads;
   for (int i = 0; i < num_threads; ++i) threads.emplace_back(run, i, cards);
-  for (auto &t : threads) t.join();
+  for (auto& t : threads) t.join();
   std::printf("devices=%d threads=%d rounds=%d passed_threads=%d\n", cards,
               num_threads, 3 * repeats, done.load());
   return done == num_threads;
@@ -227,9 +296,7 @@ int main() {
   OK(r::EventCreateWithFlags(&done, cudaEventBlockingSync));
   OK(cudaLaunchHostFunc(
       a,
-      [](void *) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-      },
+      [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(80)); },
       nullptr));
   OK(r::EventRecord(ready, a));
   CHECK(r::IsEventNotReady(r::StreamQuery(a)));
@@ -309,6 +376,7 @@ int main() {
   OK(r::GraphDestroy(recovered.graph));
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
+  if (count > 1) CHECK(cross_device_completion() == 0);
   CHECK(stress(count > 1 ? 2 : 1));
   std::cout << "devices " << count
             << " cross-stream and capture recovery passed\n";

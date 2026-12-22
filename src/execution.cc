@@ -7,6 +7,7 @@
 #include "capture_scope.h"
 #include "completion_queue.h"
 #include "event_ops.h"
+#include "explicit_stream.h"
 #include "extension_capabilities.h"
 
 namespace infini::rt {
@@ -28,9 +29,8 @@ void require_eager(bool query, const ExecutionContext& c) {
     throw std::logic_error("use graph-owned resources during capture");
 }
 void validate(const ExecutionContext& c) {
-  if (!c.generation || (!c.stream && c.device.type() != Type::kCpu))
-    throw std::invalid_argument(
-        "explicit stream and nonzero generation required");
+  detail::RequireExplicitStream(c.device, c.stream);
+  if (!c.generation) throw std::invalid_argument("nonzero generation required");
 }
 }  // namespace
 AbiInfo library_abi() noexcept { return header_abi; }
@@ -197,8 +197,10 @@ void CompletionQueue::submit(Resources incoming,
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
   // Parameters outlive locals. Release even rejected inputs before restoring
   // the caller's device, since a custom deleter can change it.
-  Resources resources = std::move(incoming);
+  Resources pending = std::move(incoming);
   State::Scope scope(s);
+  // Release accepted inputs while recursive calls are still excluded.
+  Resources resources = std::move(pending);
   resources.validate(s.ctx.device);
   s.queue.check();
   if (s.ctx.device.type() != Type::kCpu) {

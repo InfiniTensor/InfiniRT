@@ -61,6 +61,16 @@ endif()
 add_executable(infinirt_install_consumer "${INFINI_RT_CONSUMER_SOURCE}")
 target_link_libraries(infinirt_install_consumer PRIVATE InfiniRT::infinirt)
 
+# glibc 2.34+ resolves dlopen even when the exported dependency is missing.
+if(InfiniRT_WITH_HYGON)
+    get_target_property(_links InfiniRT::infinirt INTERFACE_LINK_LIBRARIES)
+    foreach(_lib IN LISTS CMAKE_DL_LIBS)
+        if(NOT _lib IN_LIST _links)
+            message(FATAL_ERROR "Hygon GraphLaunch requires public ${_lib}")
+        endif()
+    endforeach()
+endif()
+
 if(INFINI_RT_CONSUMER_BACKEND
    AND NOT INFINI_RT_CONSUMER_BACKEND STREQUAL "NONE")
     target_compile_definitions(

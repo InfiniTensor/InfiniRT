@@ -69,16 +69,32 @@ streams, including for synchronous copies to the host. Repeated polls
 without new work on the same path do not keep adding markers.
 
 On Hygon, the optional driver library is resolved at runtime. If stream
-ownership cannot be verified, InfiniRT records the marker at launch. The
-same conservative path applies to special stream handles. These markers
-do not require a host wait. Launch can return an error after submission if
-a subsequent marker operation fails. Do not replay the work as a retry.
+ownership cannot be verified or context push/pop is unavailable, InfiniRT
+records the marker at launch. Special stream handles also use this path.
+These markers do not require a host wait. Launch can return an error after
+submission if a subsequent marker operation fails. Do not replay the work
+as a retry.
+
+For a tracked explicit stream, synchronization, query and destruction can
+run with another device current. InfiniRT records the marker in the stream's
+context and restores the caller's context and runtime device. If marker
+recording fails, retry the completion operation without relaunching the
+graph. Device and default-stream operations skip batch locks when no
+device mask matches. A default-stream marker leaves the explicit stream
+tracked until its own completion boundary.
 
 Use InfiniRT for launch, completion observation and stream destruction.
 Direct SDK synchronization bypasses these safeguards. Serialize access to
 a stream when submitting and observing its work from different threads.
 
 ## Capture, updates and recovery
+
+On MetaX C500 with MACA 3.5.3, complete outstanding default-stream
+initialization before starting capture on another stream. In particular,
+synchronize after initializing graph buffers with `Memset`. A pending memset
+can lead to an illegal address or incorrect data on D2D replay, including
+with direct SDK calls. Waiting after replay does not prevent this failure.
+InfiniRT does not insert a device-wide barrier into `StreamBeginCapture`.
 
 - `StreamGetCaptureState` distinguishes Detached, Active, Invalidated and
   Unknown. Ordinary completion queues reject submission, polling and drain

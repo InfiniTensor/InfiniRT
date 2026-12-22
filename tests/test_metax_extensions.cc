@@ -29,6 +29,20 @@ void CheckState(rt::Stream stream, State expected) {
   CHECK_METAX(actual == expected);
 }
 
+void CheckAllocationError() {
+  std::size_t available = 0, total = 0;
+  MACA_OK(mcMemGetInfo(&available, &total));
+  MACA_OK(rt::PeekAtLastError());
+  void* ptr = nullptr;
+  CHECK_METAX(rt::Malloc(&ptr, total + 4096) == mcErrorMemoryAllocation);
+  CHECK_METAX(!ptr && mcPeekAtLastError() == mcErrorMemoryAllocation);
+  CHECK_METAX(rt::PeekAtLastError() == mcErrorMemoryAllocation);
+  MACA_OK(rt::Malloc(&ptr, 4096));
+  CHECK_METAX(ptr && rt::GetLastError() == mcErrorMemoryAllocation);
+  MACA_OK(mcPeekAtLastError());
+  MACA_OK(rt::Free(ptr));
+}
+
 void CheckStreams(rt::Stream first, rt::Stream second) {
   unsigned long long id = 0, other = 0, original = 0;
   MACA_OK(rt::StreamGetId(first, &id));
@@ -187,6 +201,7 @@ int main() {
     return 0;
   }
   MACA_OK(rt::SetDevice(0));
+  CheckAllocationError();
   const auto caps = rt::GetExtensionCapabilities();
   int pools = 0;
   MACA_OK(

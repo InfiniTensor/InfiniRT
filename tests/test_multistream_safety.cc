@@ -22,8 +22,59 @@ void rejected(F operation) {
   } catch (const std::logic_error&) {
     return;
   }
-  throw std::runtime_error("expected capture rejection");
+  throw std::runtime_error("expected operation to be rejected");
 }
+
+void cpu_deleter_reentry() {
+  CompletionQueue queue({Device{}, nullptr, 1});
+  struct Cancel {};
+  for (bool cancel : {false, true}) {
+    bool blocked = false, cancelled = false;
+    Resources batch;
+    batch.hold(std::shared_ptr<void>(nullptr, [&](void*) {
+      try {
+        queue.submit({}, [] {});
+      } catch (const std::logic_error&) {
+        blocked = true;
+      }
+    }));
+    try {
+      queue.submit(std::move(batch), [&] {
+        if (cancel) throw Cancel{};
+      });
+    } catch (const Cancel&) {
+      cancelled = true;
+    }
+    check(blocked && cancelled == cancel);
+    queue.drain();
+  }
+}
+
+#if defined(cudaStreamPerThread) || defined(cudaStreamLegacy)
+void default_stream_rejection(Device device) {
+  DeviceGuard guard(device.type(), device.index(), true);
+  r::Stream stream{};
+  check(r::StreamCreate(&stream) == r::kSuccess);
+  {
+    MultiStreamMemoryPool pool(device);
+    auto* live = pool.allocate(256, stream);
+    auto verify = [&](r::Stream special) {
+      rejected([&] { CompletionQueue queue({device, special, 1}); });
+      rejected([&] { (void)pool.allocate(256, special); });
+      rejected([&] { pool.record_use(live, special); });
+    };
+#ifdef cudaStreamPerThread
+    verify(cudaStreamPerThread);
+#endif
+#ifdef cudaStreamLegacy
+    verify(cudaStreamLegacy);
+#endif
+    pool.release(live);
+    pool.trim();
+  }
+  check(r::StreamDestroy(stream) == r::kSuccess);
+}
+#endif
 
 void queue_handoff(ExecutionContext ctx) {
   auto q = std::make_unique<CompletionQueue>(ctx);
@@ -187,7 +238,11 @@ void historical_stream(Device device) {
 }  // namespace
 
 int main() {
+#if defined(cudaStreamPerThread) || defined(cudaStreamLegacy)
+  default_stream_rejection(Device(r::generated_detail::kDefaultDeviceType));
+#endif
   if (DeviceEnabled<Device::Type::kCpu>::value) {
+    cpu_deleter_reentry();
     queue_handoff({Device{}, nullptr, 1});
     MultiStreamMemoryPool pool(Device{});
     auto* first = pool.allocate(1 << 20, nullptr);

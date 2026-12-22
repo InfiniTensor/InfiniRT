@@ -531,8 +531,8 @@ void TestMetaXAllocationRecovery(infini::rt::test::TestContext* context) {
   context->ExpectEqual(status, mcErrorMemoryAllocation,
                        "MetaX must report a recoverable allocation error.");
   context->ExpectEqual(
-      mcPeekAtLastError(), mcSuccess,
-      "Recoverable allocation failure must not remain pending.");
+      mcPeekAtLastError(), status,
+      "The caller must be able to inspect the allocation failure.");
   if (ptr) MetaX::Free(ptr);
 
   ptr = nullptr;
@@ -543,6 +543,10 @@ void TestMetaXAllocationRecovery(infini::rt::test::TestContext* context) {
     context->ExpectEqual(MetaX::Free(ptr), mcSuccess,
                          "The recovery allocation must be freed.");
   }
+  context->ExpectEqual(mcGetLastError(), status,
+                       "Recovery must preserve the pending allocation error.");
+  context->ExpectEqual(mcPeekAtLastError(), mcSuccess,
+                       "Reading the error must clear it.");
 }
 #endif
 

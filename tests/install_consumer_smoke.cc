@@ -1,6 +1,7 @@
 #include <infini/rt.h>
 #if defined(INFINI_RT_CONSUMER_BACKEND_HYGON)
 #include <infini/rt/hygon/driver_.h>
+#include <infini/rt/hygon/runtime_.h>
 #endif
 
 #include <array>
@@ -155,6 +156,9 @@ int main() {
   // The volatile store keeps each address from being folded away at
   // optimization time.
   volatile DriverEntryPoint driver_entry_point = nullptr;
+  using HygonRuntime = runtime::Runtime<infini::rt::Device::Type::kHygon>;
+  auto* volatile launch = &HygonRuntime::GraphLaunch;
+  if (!launch) return 1;
   driver_entry_point =
       reinterpret_cast<DriverEntryPoint>(HygonDriver::ModuleLoadData);
   driver_entry_point =

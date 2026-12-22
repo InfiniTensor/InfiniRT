@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <new>
@@ -92,6 +93,10 @@ struct Runtime<Device::Type::kHygon>
     }
     decltype(&cuCtxGetCurrent) current =
         Resolve<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
+    decltype(&cuCtxPushCurrent) push =
+        Resolve<decltype(&cuCtxPushCurrent)>("cuCtxPushCurrent_v2");
+    decltype(&cuCtxPopCurrent) pop =
+        Resolve<decltype(&cuCtxPopCurrent)>("cuCtxPopCurrent_v2");
     decltype(&cuStreamGetCtx) owner =
         Resolve<decltype(&cuStreamGetCtx)>("cuStreamGetCtx");
     decltype(&cuDeviceGet) device =
@@ -276,59 +281,130 @@ struct Runtime<Device::Type::kHygon>
     return status == kSuccess ? cleanup : status;
   }
 
+  // On DTK, popping the context can leave the runtime device changed
+  // even when the driver stack has an explicit parent. Restore both.
+  static Error RecordOwnedTail(Stream stream, CUcontext owner) {
+    const auto& d = Driver();
+    CUcontext current = nullptr;
+    auto result = d.current(&current);
+    if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    if (current == owner) return RecordTail(stream);
+    int device = 0;
+    const auto saved = cudaGetDevice(&device);
+    if (saved != kSuccess) return saved;
+    result = d.push(owner);
+    if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    const auto status = RecordTail(stream);
+    CUcontext popped = nullptr;
+    result = d.pop(&popped);
+    if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    const auto restored = cudaSetDevice(device);
+    return restored == kSuccess ? status : restored;
+  }
+
+  // Each handle belongs to exactly one shard, including when the caller
+  // switches devices. The device masks are hints for bulk completion only.
+  // Aliasing device ordinals share a bit but never bypass the context check.
   struct PendingGraphs {
-    std::mutex mutex;
+    static constexpr unsigned kSlots = 64;
+    using Mask = std::uint64_t;
+    // A cleared counter lets the common no-graph case avoid initialization
+    // and scanning. Only the first/last pending batch for a device slot in
+    // a shard changes the counter. Shard writers are serialized by its lock.
+    inline static std::atomic<std::size_t> active_slots{0};
     struct Batch {
-      void* context;
+      CUcontext context;
+      unsigned slot;
       bool nonblocking;
-      bool needs_default_tail;
+      bool pending;
     };
-    std::unordered_map<Stream, Batch> streams;
+    struct Shard {
+      std::mutex mutex;
+      std::unordered_map<Stream, Batch> streams;
+      std::array<std::size_t, kSlots> counts{};
+      std::atomic<Mask> devices{0};
+
+      // Publish before returning from launch. Keep the bit set through
+      // marker submission, including failures. All writers hold mutex.
+      void Publish(Batch& batch) {
+        if (batch.pending) return;
+        batch.pending = true;
+        if (++counts[batch.slot] == 1) {
+          devices.fetch_or(Mask{1} << batch.slot, std::memory_order_release);
+          active_slots.fetch_add(1, std::memory_order_release);
+        }
+      }
+
+      void Complete(Batch& batch) {
+        if (!batch.pending) return;
+        batch.pending = false;
+        if (--counts[batch.slot] == 0) {
+          devices.fetch_and(~(Mask{1} << batch.slot),
+                            std::memory_order_release);
+          active_slots.fetch_sub(1, std::memory_order_release);
+        }
+      }
+    };
+    std::array<Shard, 16> shards;
+
+    Shard& For(Stream stream) {
+      return shards[(reinterpret_cast<std::uintptr_t>(stream) >> 6) %
+                    shards.size()];
+    }
   };
 
-  // Shard by handle so explicit operations need neither a driver lookup
-  // nor the device that happens to be current at stream destruction.
-  using Shards = std::array<PendingGraphs, 16>;
-  static Shards* Pending() {
+  static PendingGraphs* GraphBatches() {
     // Runtime objects can outlive other static destructors.
-    static auto* pending = new (std::nothrow) Shards;
+    static auto* pending = new (std::nothrow) PendingGraphs;
     return pending;
   }
 
-  static PendingGraphs& Shard(Shards& shards, Stream stream) {
-    return shards[(reinterpret_cast<std::uintptr_t>(stream) >> 6) %
-                  shards.size()];
+  static Error SealDevice(bool include_nonblocking) {
+    if (!PendingGraphs::active_slots.load(std::memory_order_acquire))
+      return kSuccess;
+    return SealPendingDevice(include_nonblocking);
   }
 
-  static Error SealDevice(bool include_nonblocking) {
-    auto* pending = Pending();
+  static Error SealPendingDevice(bool include_nonblocking) {
+    auto* pending = GraphBatches();
     if (!pending) return kSuccess;
     void* context = nullptr;
-    for (auto& shard : *pending) {
+    PendingGraphs::Mask target = 0;
+    for (auto& shard : pending->shards) {
+      const auto devices = shard.devices.load(std::memory_order_acquire);
+      if (!devices) continue;
+      if (!target) {
+        int device = 0;
+        const auto status = cudaGetDevice(&device);
+        if (status != kSuccess) return status;
+        target = PendingGraphs::Mask{1} << (device % PendingGraphs::kSlots);
+      }
+      if (!(devices & target)) continue;
+      if (!context) {
+        const auto status = ActiveContext(&context);
+        if (status != kSuccess) return status;
+      }
       std::lock_guard<std::mutex> lock(shard.mutex);
       bool marked_default = false;
       for (auto it = shard.streams.begin(); it != shard.streams.end();) {
         auto& batch = it->second;
-        if (!context) {
-          const auto status = ActiveContext(&context);
-          if (status != kSuccess) return status;
-        }
-        if (batch.context == context) {
-          // Keep the handle protected until the marker is submitted.
-          // StreamDestroy must take this same lock before freeing it.
+        if (batch.pending && batch.context == context) {
           if (batch.nonblocking && include_nonblocking) {
             const auto status = RecordTail(it->first);
             if (status != kSuccess) return status;
+            shard.Complete(batch);
             it = shard.streams.erase(it);
             continue;
           }
-          if (batch.needs_default_tail) {
+          // A default-stream marker orders the read but cannot replace
+          // the explicit marker needed on subsequent stream completion.
+          if (!batch.nonblocking) {
             if (!marked_default) {
               const auto status = RecordTail(nullptr);
               if (status != kSuccess) return status;
               marked_default = true;
             }
-            batch.needs_default_tail = false;
+            shard.Complete(batch);
           }
         }
         ++it;
@@ -339,14 +415,17 @@ struct Runtime<Device::Type::kHygon>
 
   static Error SealGraphs(Stream stream) {
     if (!stream || stream == cudaStreamLegacy) return SealDevice(false);
-    auto* pending = Pending();
+    auto* pending = GraphBatches();
     if (!pending) return kSuccess;
-    auto& shard = Shard(*pending, stream);
+    auto& shard = pending->For(stream);
     std::lock_guard<std::mutex> lock(shard.mutex);
     auto it = shard.streams.find(stream);
     if (it == shard.streams.end()) return kSuccess;
-    const auto status = RecordTail(stream);
-    if (status == kSuccess) shard.streams.erase(it);
+    const auto status = RecordOwnedTail(stream, it->second.context);
+    if (status == kSuccess) {
+      shard.Complete(it->second);
+      shard.streams.erase(it);
+    }
     return status;
   }
 
@@ -426,19 +505,21 @@ struct Runtime<Device::Type::kHygon>
   static Error GraphLaunch(GraphExec exec, Stream stream) {
     const auto status = cudaGraphLaunch(exec, stream);
     if (status != kSuccess) return status;
-    auto* pending = Pending();
+    auto* pending = GraphBatches();
     if (pending && stream && stream != cudaStreamPerThread &&
         stream != cudaStreamLegacy) {
       try {
-        auto& shard = Shard(*pending, stream);
+        auto& shard = pending->For(stream);
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto it = shard.streams.find(stream);
         if (it != shard.streams.end()) {
-          it->second.needs_default_tail = !it->second.nonblocking;
+          shard.Publish(it->second);
           return kSuccess;
         }
         void *context = nullptr, *owner = nullptr;
-        if (!SupportsStreamContext() ||
+        int device = 0;
+        if (!SupportsStreamContext() || !Driver().push || !Driver().pop ||
+            cudaGetDevice(&device) != kSuccess ||
             StreamContext(stream, &context, &owner) != kSuccess || !context ||
             context != owner)
           return RecordTail(stream);
@@ -449,8 +530,11 @@ struct Runtime<Device::Type::kHygon>
           return result;
         }
         const bool nonblocking = flags & cudaStreamNonBlocking;
-        shard.streams.emplace(
-            stream, PendingGraphs::Batch{context, nonblocking, !nonblocking});
+        auto entry = shard.streams.emplace(
+            stream, PendingGraphs::Batch{static_cast<CUcontext>(owner),
+                                         device % PendingGraphs::kSlots,
+                                         nonblocking, false});
+        shard.Publish(entry.first->second);
         return kSuccess;
       } catch (const std::bad_alloc&) {
         // Submission has already happened. Preserve ordering on host OOM.

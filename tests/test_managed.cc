@@ -160,9 +160,8 @@ int main() {
   reject([&] { a.reshape_view({8}); });
   reject([&] { a.permute({1, 1}); });
   reject([&] { x.slice(1, 2, 4, 2); });
-  reject([&] {
-    Tensor::bind(x.storage().region(0, 39), 0, {{4, 2}, b, {6, 1}});
-  });
+  reject(
+      [&] { Tensor::bind(x.storage().region(0, 39), 0, {{4, 2}, b, {6, 1}}); });
   reject([&] { Tensor::bind(x.storage(), 0, {{2}, f, {-1}}); });
   reject([&] { Tensor::bind(x.storage(), 1, {{2}, f}); });
   reject([&] { inspect_layout({{SIZE_MAX, 2}, f}); });

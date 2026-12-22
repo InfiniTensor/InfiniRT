@@ -80,8 +80,9 @@ if(WITH_HYGON)
     add_library(InfiniRT::BackendRuntime INTERFACE IMPORTED GLOBAL)
     set_target_properties(InfiniRT::BackendRuntime PROPERTIES
         INTERFACE_LINK_LIBRARIES "${HYGON_CUDA_DRIVER_LIBRARY}")
+    # The installed GraphLaunch implementation also calls dlopen and dlsym.
     target_link_libraries(infinirt INTERFACE InfiniRT::BackendRuntime
-                                   PRIVATE ${CMAKE_DL_LIBS})
+                                   PUBLIC ${CMAKE_DL_LIBS})
 
     set_target_properties(infinirt PROPERTIES
         CUDA_STANDARD 17

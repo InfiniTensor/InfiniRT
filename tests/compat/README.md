@@ -88,3 +88,25 @@ InfiniRT (nonblocking=0) or supplied by the SDK with cudaStreamNonBlocking
 (nonblocking=1). Each measurement includes the final synchronization
 after 5,000 launches. submit_us excludes that synchronization. Use the Hygon
 CTest for concurrent correctness and polling coverage.
+
+## Hygon synchronization and readback
+
+Build `hygon_completion.cc` with the same command as `hygon_replay.cc` above,
+changing the output name to `completion`. Select two idle devices. Run each
+case in a fresh process with either SDK on the library path. Alternate which
+library goes first over at least eight pairs.
+
+~~~bash
+for phase in eager drained peer; do
+    LD_LIBRARY_PATH="$sdk/lib:$LD_LIBRARY_PATH" ./completion "$phase"
+done
+~~~
+
+`eager` never submits a graph. `drained` completes a graph on each device
+before timing. `peer` measures the first card while the second still has a
+graph batch awaiting its explicit completion call. The program prints the
+phase, operation, sample number and microseconds per call, taking the slower
+worker for concurrent measurements. Compare the mean of the five samples
+per process for each operation separately. Each sample includes 10,000
+empty synchronizations or 600 synchronous reads. Input changes and output
+checks are outside the timed region.

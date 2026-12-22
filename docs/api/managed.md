@@ -53,6 +53,10 @@ void example() {
 An execution context borrows its stream and allocator. Use an explicit stream
 on accelerators and increment the nonzero generation whenever its context or
 stream is replaced. Keep them live until all dependent objects are destroyed.
+For execution contexts and multi-stream pools, use caller-created streams.
+Default streams are unsupported. CUDA builds reject `cudaStreamPerThread`
+and `cudaStreamLegacy` when the SDK defines them. A per-thread default
+stream can refer to different work when another thread records a fence.
 Use `capabilities(device)` to check availability and status before submission.
 SDK errors during use remain possible. Check `header_abi == library_abi()` as
 a quick diagnostic. Also verify compiler ABI, build flags and actual SDK versions.
@@ -60,7 +64,8 @@ a quick diagnostic. Also verify compiler ABI, build flags and actual SDK version
 Use one queue operation at a time. The queue can be handed to another
 thread after the current call returns. Keep the stream and its native
 context valid on the receiving thread. Concurrent and recursive calls
-are rejected. Hold **every** buffer, workspace and
+are rejected, including calls from owner deleters during CPU submission
+even if the callback throws. Hold **every** buffer, workspace and
 external owner touched by a submission before enqueuing it. The callback runs
 inline. GPU ownership is registered before the callback to cover partial
 submission failures. Do not retry a failed operation on a second path.

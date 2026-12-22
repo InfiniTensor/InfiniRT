@@ -98,6 +98,10 @@ void RunGraphReplayTest(infini::rt::test::TestContext* context) {
         "Failed to initialize source buffer.");
     ExpectSuccess(context, runtime::Memset(dst, 0, capture_input.size()),
                   "Failed to initialize destination buffer.");
+    // Finish default-stream setup before capture, as for each replay below.
+    // On MACA, an outstanding memset can corrupt a captured D2D copy.
+    ExpectSuccess(context, runtime::DeviceSynchronize(),
+                  "Failed to synchronize capture inputs.");
 
     ExpectSuccess(
         context,

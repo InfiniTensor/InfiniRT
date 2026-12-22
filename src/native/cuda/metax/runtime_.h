@@ -63,15 +63,7 @@ struct Runtime<Device::Type::kMetax>
   static Error PrepareAllocationRetry(Error error) { return error; }
 
   static constexpr auto Malloc = [](auto&&... args) {
-    // Preserve earlier asynchronous failures. Only consume the sticky error
-    // produced by this synchronous, recoverable allocation failure.
-    auto prior = mcPeekAtLastError();
-    auto status = mcMalloc(std::forward<decltype(args)>(args)...);
-    if (prior == mcSuccess && status == mcErrorMemoryAllocation) {
-      auto pending = mcGetLastError();
-      if (pending != mcSuccess && pending != status) return pending;
-    }
-    return status;
+    return mcMalloc(std::forward<decltype(args)>(args)...);
   };
 
   static constexpr auto MallocHost = [](auto&&... args) {
