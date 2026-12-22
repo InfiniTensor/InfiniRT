@@ -3,8 +3,10 @@
 #include <infini/rt/reusable_memory_pool.h>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
 #define CHECK(x)                            \
@@ -25,7 +27,32 @@ int main() {
   Device cpu;
   CHECK(capabilities(cpu).device_available && !capabilities(cpu).graph);
   CHECK(!capabilities({Device::Type::kCpu, 1}).device_available);
+  auto allocate = &ReusableMemoryPool::allocate;
+  ReusableMemoryPool cpu_pool(cpu);
+  cpu_pool.deallocate((cpu_pool.*allocate)(32));
   auto f = DataType::kFloat32;
+  {
+    auto x = Tensor::empty(cpu, {{1, 1}, f});
+    auto y = std::move(x);
+    reject([&] { x.require(Access::ReadWrite); });
+    reject([&] { (void)x.view(); });
+    auto broadcast = y.broadcast_to({1, 4});
+    CHECK(broadcast.view().HasBroadcastDim());
+    auto one = Tensor::bind(y.storage(), 0, {{1}, f, {PTRDIFF_MIN}});
+    auto slice = one.slice(0, 0, 1);
+    CHECK(slice.view().stride(0) == PTRDIFF_MIN);
+    auto none = one.slice(0, 0, 0, SIZE_MAX);
+    CHECK(none.view().numel() == 0);
+    struct BadAllocator : Allocator {
+      Storage stash = Storage::allocate(Device{}, 16);
+      Storage allocate(Device, std::size_t) override {
+        return std::move(stash);
+      }
+    } bad;
+    ExecutionContext context{cpu, nullptr, 1, &bad};
+    (void)context.workspace(16);
+    reject([&] { (void)context.workspace(16); });
+  }
   auto b = DataType::kBFloat16;
   auto scalar = Tensor::empty(cpu, {{}, f});
   CHECK(scalar.view().numel() == 1 && scalar.storage().capacity() == 4);
@@ -96,7 +123,9 @@ int main() {
   auto s = pool.stream();
   auto current = r::CurrentGraphContext(s);
   CHECK(current.valid());
+  CHECK(cudaSetDevice(-1) == cudaErrorInvalidDevice);
   auto* block = pool.allocate(128);
+  (void)cudaGetLastError();
   CHECK(pool.can_reuse_queued(block, s, current));
   pool.begin_pin_mode();
   pool.retain_for_capture(block);
@@ -107,16 +136,72 @@ int main() {
   int reclaim = 0;
   size_t free, total;
   CHECK(r::MemGetInfo(&free, &total) == r::kSuccess);
-  reject([&] { pool.allocate(total + 4096, s, [&] { ++reclaim; }); });
+  reject([&] { pool.allocate_on_stream(total + 4096, s, [&] { ++reclaim; }); });
   CHECK(reclaim == 1);
   r::Stream external = nullptr;
   CHECK(r::StreamCreateWithPriority(&external, 0) == r::kSuccess);
-  auto* ordered = pool.allocate(1024, external);
+  auto* ordered = pool.allocate_on_stream(1024, external);
   CHECK(r::MemsetAsync(ordered, 42, 1024, external) == r::kSuccess);
   CHECK(r::StreamSynchronize(external) == r::kSuccess);
   pool.deallocate(ordered);
   CHECK(r::StreamDestroy(external) == r::kSuccess);
   ExecutionContext g{gpu, s, 12};
+  {
+    CompletionQueue q(g, 1);
+    Resources first;
+    first.hold(std::shared_ptr<void>(
+        nullptr, [](void*) { set_runtime_device_type(Device::Type::kCpu); }));
+    q.submit(std::move(first), [] {});
+    q.submit({}, [&] { CHECK(runtime_device_type() == gpu.type()); });
+    q.poll();
+    auto delay = [&] {
+      CHECK(cudaLaunchHostFunc(
+                s,
+                [](void*) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                },
+                nullptr) == cudaSuccess);
+    };
+    q.submit({}, delay);
+    q.drain();
+    CHECK(cudaStreamQuery(s) == cudaSuccess);
+    reject([&] {
+      q.submit({}, [&] {
+        delay();
+        throw std::runtime_error("partial");
+      });
+    });
+    q.drain();
+    CHECK(cudaStreamQuery(s) == cudaSuccess);
+    bool ran = false;
+    reject([&] {
+      CapturedGraph::capture(g, {}, [&] { q.submit({}, [&] { ran = true; }); });
+    });
+    CHECK(!ran);
+    reject([&] {
+      CapturedGraph::capture(g, {}, [] {
+        set_runtime_device_type(Device::Type::kCpu);
+        throw std::runtime_error("cancel");
+      });
+    });
+    cudaStreamCaptureStatus state;
+    CHECK(cudaStreamIsCapturing(s, &state) == cudaSuccess);
+    CHECK(state == cudaStreamCaptureStatusNone);
+  }
+  {
+    CompletionQueue q(g, 256, 65536);
+    std::weak_ptr<void> previous;
+    for (int i = 0; i < 2; ++i) {
+      auto parent = Storage::allocate(gpu, 65536);
+      if (!i) previous = parent.retain();
+      Resources batch;
+      batch.hold(parent.region(0, 1));
+      batch.hold(parent.region(1, 1));
+      q.submit(std::move(batch), [] {});
+    }
+    CHECK(previous.expired());
+    q.drain();
+  }
   auto storage = g.workspace(1024, 16);
   auto ptr = const_cast<void*>(storage.data());
   CompletionQueue queue(g, 2, 2048);

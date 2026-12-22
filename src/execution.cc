@@ -1,6 +1,7 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 
+#include <algorithm>
 #include <thread>
 
 #include "completion_queue.h"
@@ -14,6 +15,18 @@ namespace r = runtime;
 template <Type... T>
 bool enabled(Type type, List<T...>) {
   return ((type == T && DeviceEnabled<T>::value) || ...);
+}
+void require_eager(const ExecutionContext& c) {
+#ifdef WITH_NVIDIA
+  if (c.device.type() == Type::kNvidia) {
+    cudaStreamCaptureStatus capture;
+    Check(cudaStreamIsCapturing(c.stream, &capture), "query queue capture");
+    if (capture != cudaStreamCaptureStatusNone)
+      throw std::logic_error("use graph-owned resources during capture");
+  }
+#else
+  (void)c;
+#endif
 }
 void validate(const ExecutionContext& c) {
   if (!c.generation || (!c.stream && c.device.type() != Type::kCpu))
@@ -75,7 +88,7 @@ Storage ExecutionContext::workspace(std::size_t bytes,
   validate(*this);
   auto s = allocator ? allocator->allocate(device, bytes)
                      : Storage::allocate(device, bytes);
-  if (s.device() != device || s.capacity() < bytes ||
+  if (!s.valid() || s.device() != device || s.capacity() < bytes ||
       !aligned(s.data(), alignment) || s.access() != Access::ReadWrite)
     throw std::invalid_argument("workspace contract");
   return s.region(0, bytes);
@@ -91,11 +104,26 @@ void Resources::hold(std::shared_ptr<void> owner) {
   owners_.push_back(std::move(owner));
 }
 void Resources::hold(const Storage& s) {
-  if (s.capacity() > SIZE_MAX - bytes_)
+  if (!s.valid()) throw std::invalid_argument("empty storage owner");
+  if (std::find(storage_ids_.begin(), storage_ids_.end(), s.id()) !=
+      storage_ids_.end())
+    return;
+  if (s.retained_bytes() > SIZE_MAX - bytes_)
     throw std::length_error("retention byte count");
   devices_.push_back(s.device());
-  hold(s.retain());
-  bytes_ += s.capacity();
+  try {
+    storage_ids_.push_back(s.id());
+    try {
+      hold(s.retain());
+    } catch (...) {
+      storage_ids_.pop_back();
+      throw;
+    }
+  } catch (...) {
+    devices_.pop_back();
+    throw;
+  }
+  bytes_ += s.retained_bytes();
 }
 void Resources::hold(const Tensor& t, Access a) {
   t.require(a);
@@ -124,6 +152,10 @@ struct CompletionQueue::State {
     ~Entry() {
       --state.count;
       state.bytes -= resources.bytes_;
+      // An external deleter can select another device. Restore the queue
+      // backend before inspecting or destroying the next event.
+      DeviceGuard guard(state.ctx.device.type(), state.ctx.device.index());
+      resources.owners_.clear();
     }
   };
   detail::CompletionQueue<r::Stream, r::Event, std::shared_ptr<Entry>,
@@ -153,7 +185,9 @@ void CompletionQueue::submit(Resources resources,
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
   resources.validate(s.ctx.device);
   s.queue.check();
-  if (s.ctx.device.type() != Type::kCpu && !resources.owners_.empty()) {
+  if (s.ctx.device.type() != Type::kCpu) {
+    require_eager(s.ctx);
+    // Even work without buffer owners must be fenced by drain().
     auto pressure = [&] {
       return s.count >= s.max_batches || s.bytes >= s.max_bytes ||
              resources.bytes_ > s.max_bytes - s.bytes;
@@ -171,12 +205,14 @@ void CompletionQueue::poll() {
   auto& s = *state_;
   State::Scope scope(s);
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  require_eager(s.ctx);
   s.queue.collect(false, true);
 }
 void CompletionQueue::drain() {
   auto& s = *state_;
   State::Scope scope(s);
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  require_eager(s.ctx);
   s.queue.collect(true);
 }
 CompletionQueue::~CompletionQueue() noexcept {
@@ -219,6 +255,7 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
         "begin capture");
   std::exception_ptr error;
   try {
+    DeviceGuard callback(c.device.type(), c.device.index(), true);
     record();
   } catch (...) {
     error = std::current_exception();

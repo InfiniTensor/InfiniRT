@@ -85,10 +85,10 @@ bool TensorView::HasBroadcastDim() const {
   const ShapeView shape_view = shape();
   const StridesView strides_view = strides();
 
-  return std::any_of(shape_view.begin(), shape_view.end(),
-                     [&, i = 0](const auto&) mutable {
-                       return shape_view[i] != 1 && strides_view[i++] == 0;
-                     });
+  for (Size i = 0; i < shape_view.size(); ++i) {
+    if (shape_view[i] != 1 && strides_view[i] == 0) return true;
+  }
+  return false;
 }
 
 bool TensorView::IsContiguous() const {

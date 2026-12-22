@@ -34,7 +34,10 @@ class Tensor {
   Tensor permute(const std::vector<std::size_t>& axes) const;
   Tensor reshape_view(std::vector<std::size_t> shape) const;
   Tensor broadcast_to(std::vector<std::size_t> shape) const;
-  const TensorView& view() const& noexcept { return view_; }
+  const TensorView& view() const& {
+    require(Access::ReadOnly);
+    return view_;
+  }
   const TensorView& view() const&& = delete;
   const Storage& storage() const& noexcept { return storage_; }
   const Storage& storage() const&& = delete;

@@ -51,9 +51,8 @@ struct Runtime<Device::Type::kMetax>
     // Preserve earlier asynchronous failures. Only consume the sticky error
     // produced by this synchronous, recoverable allocation failure.
     auto prior = mcPeekAtLastError();
-    if (prior != mcSuccess) return prior;
     auto status = mcMalloc(std::forward<decltype(args)>(args)...);
-    if (status == mcErrorMemoryAllocation) {
+    if (prior == mcSuccess && status == mcErrorMemoryAllocation) {
       auto pending = mcGetLastError();
       if (pending != mcSuccess && pending != status) return pending;
     }

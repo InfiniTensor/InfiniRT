@@ -69,6 +69,14 @@ if(WITH_CPU)
 endif()
 
 if(WITH_NVIDIA)
+    if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_infini_rt_test(test_pool_retry test_pool_retry.cc)
+        if(CMAKE_READELF)
+            add_test(NAME test_driver_dependency COMMAND ${CMAKE_COMMAND}
+                -DREADELF=${CMAKE_READELF} -DLIBRARY=$<TARGET_FILE:infinirt>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_driver_dependency.cmake)
+        endif()
+    endif()
     add_infini_rt_test(test_reusable_memory_pool_capture
                       test_reusable_memory_pool_capture.cc)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)

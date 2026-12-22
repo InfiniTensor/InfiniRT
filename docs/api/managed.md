@@ -31,7 +31,9 @@ void example() {
   accessible capacity in bytes, memory kind and access rights explicitly.
   The caller guarantees the pointer and memory kind. A new import has its own
   identity, even at a recycled address. `region(offset, bytes)` narrows bounds
-  and keeps the identity. `retain()` keeps the owner alive.
+  and keeps the identity. `retain()` keeps the owner alive. Regions report
+  the original allocation size via `retained_bytes()`. Check `valid()` before
+  using a storage handle that may have been moved from.
 - `Tensor::bind` takes a byte offset within that region. Layout strides are
   signed **element** strides. Empty strides request contiguous order.
   `inspect_layout` checks arithmetic and returns the extent on either side
@@ -59,15 +61,26 @@ Use one submission thread per queue. Hold **every** buffer, workspace and
 external owner touched by a submission before enqueuing it. The callback runs
 inline. GPU ownership is registered before the callback to cover partial
 submission failures. Do not retry a failed operation on a second path.
-`poll()` seals pending events and collects completed work. `drain()` waits.
-Batch and retained byte thresholds trigger collection and can block. One large
-submission can exceed the byte threshold. Raw shared owners have no byte charge.
+`poll()` seals pending events and collects completed work. `drain()` waits
+even for submissions with empty resource lists or callbacks that threw after
+enqueuing work. Keep ordinary queue operations outside graph capture.
+
+Batch and retained byte thresholds trigger collection and can block. Regions
+of the same allocation count once per submission at the full retained size.
+Separate imports count independently. One large submission can exceed the
+byte threshold. Raw shared owners have no byte charge.
 CPU work completes inline. Destruction can quarantine resources if completion
 cannot be established. Log and handle errors from an explicit drain.
 
 For cross-stream access, record a producer event, call the consumer context's
 `wait(event)` and retain the allocation through the final use on **each**
 stream. A shared pointer by itself supplies no execution ordering.
+
+For a `ReusableMemoryPool`, `allocate(size)` continues to use the pool stream.
+Use `allocate_on_stream(size, consumer)` to order a different stream after
+pool work, including cache hits. Join any outstanding consumer work back
+to the pool stream before returning that block. The optional third argument
+can reclaim completed allocations on a recognized out-of-memory error.
 
 With `INFINI_RT_HAS_GRAPH_API`, capture only supported work on a dedicated
 stream and provide all fixed resources to `CapturedGraph::capture`. Launch

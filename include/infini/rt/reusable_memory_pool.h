@@ -46,13 +46,15 @@ class ReusableMemoryPool {
   std::byte* allocate(std::size_t size);
   // Orders backing allocation before work on consumer_stream on this device.
   // The caller still joins all uses before releasing the block.
-  std::byte* allocate(std::size_t size, runtime::Stream consumer_stream);
+  std::byte* allocate_on_stream(std::size_t size,
+                                runtime::Stream consumer_stream);
   // On a recognized backing-allocation OOM, release completed consumer owners
   // outside pool locks, trim unused/unpinned blocks and retry allocation once.
   // The handler must only reclaim resources, never submit application work.
   // Capture/pin transactions and unrelated runtime errors are not recovered.
-  std::byte* allocate(std::size_t size, runtime::Stream consumer_stream,
-                      const MemoryPressureHandler& reclaim);
+  std::byte* allocate_on_stream(std::size_t size,
+                                runtime::Stream consumer_stream,
+                                const MemoryPressureHandler& reclaim);
   std::byte* allocate_exact(std::size_t size);
   bool can_reuse_queued(std::byte*, runtime::Stream,
                         const runtime::GraphContext&) const;
@@ -71,7 +73,8 @@ class ReusableMemoryPool {
  private:
   friend class MultiStreamMemoryPool;
   // Multi-stream callers need new blocks to be ready on the calling stream.
-  ReusableMemoryPool(Device device, bool stream_ordered_growth);
+  enum class Growth { PoolStream, Synchronous };
+  ReusableMemoryPool(Device device, Growth growth);
   std::shared_ptr<State> state_;
 };
 

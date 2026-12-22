@@ -45,7 +45,8 @@ struct MultiStreamMemoryPool::State {
     std::set<runtime::Stream> streams;
   };
 
-  explicit State(Device device) : pool(device, false) {}
+  explicit State(Device device)
+      : pool(device, ReusableMemoryPool::Growth::Synchronous) {}
 
   void collect(bool wait = false) {
     if (recycle_failure) std::rethrow_exception(recycle_failure);
@@ -98,8 +99,8 @@ std::byte* MultiStreamMemoryPool::allocate(std::size_t bytes,
   state_->collect();
   auto block = std::make_shared<State::Block>(*state_);
   block->streams.insert(stream);
-  block->data =
-      state_->pool.allocate(bytes, stream, [&] { state_->collect(true); });
+  block->data = state_->pool.allocate_on_stream(bytes, stream,
+                                                [&] { state_->collect(true); });
   state_->live.emplace(block->data, block);
   return block->data;
 }

@@ -1,6 +1,31 @@
 #include <infini/rt.h>
 
+#ifdef WITH_NVIDIA
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
+
 namespace infini::rt::runtime {
+#ifdef WITH_NVIDIA
+namespace {
+// Keep the optional driver dependency out of a mixed CPU/CUDA SDK's
+// load-time dependencies. The runtime already initialized it via GetDevice.
+template <class Function>
+Function driver_function(const char* name) {
+#ifdef _WIN32
+  const auto module = GetModuleHandleA("nvcuda.dll");
+  return module ? reinterpret_cast<Function>(GetProcAddress(module, name))
+                : nullptr;
+#else
+  static void* const module = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  return module ? reinterpret_cast<Function>(dlsym(module, name)) : nullptr;
+#endif
+}
+}  // namespace
+#endif
 GraphContext CurrentGraphContext(Stream stream) {
   GraphContext result;
   int index = 0;
@@ -12,9 +37,17 @@ GraphContext CurrentGraphContext(Stream stream) {
 #ifdef WITH_NVIDIA
   if (result.device.type() == Device::Type::kNvidia && stream) {
     CUcontext current = nullptr, owner = nullptr;
-    result.native_status = cuCtxGetCurrent(&current);
+    static auto current_context =
+        driver_function<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
+    static auto stream_context =
+        driver_function<decltype(&cuStreamGetCtx)>("cuStreamGetCtx");
+    if (!current_context || !stream_context) {
+      result.native_status = CUDA_ERROR_NOT_SUPPORTED;
+      return result;
+    }
+    result.native_status = current_context(&current);
     if (!result.native_status)
-      result.native_status = cuStreamGetCtx(stream, &owner);
+      result.native_status = stream_context(stream, &owner);
     if (!result.native_status && current && current == owner) {
       result.context = current;
       result.scope = GraphContext::Scope::Native;

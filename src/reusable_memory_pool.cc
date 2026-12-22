@@ -132,6 +132,8 @@ struct ReusableMemoryPool::State {
   Device device_;
   runtime::Stream stream_ = nullptr;
   runtime::Stream allocation_stream_ = nullptr;
+  // Only the eager multi-stream pool already waits for every former user.
+  bool order_consumers_;
   bool pinned_mode_ = false;
   bool recovering_ = false;
   std::thread::id pin_owner_;
@@ -143,7 +145,10 @@ struct ReusableMemoryPool::State {
   std::unordered_set<Block*> capture_frozen_block_set_;
   std::mutex mutex_;
 
-  State(Device device, bool stream_ordered_growth) : device_(device) {
+  State(Device device, bool stream_ordered_growth)
+      : device_(device),
+        order_consumers_(stream_ordered_growth &&
+                         device.type() != Device::Type::kCpu) {
     size_classes_ = {
         {32 * 1024, {}},         {256 * 1024, {}},       {1 * 1024 * 1024, {}},
         {2 * 1024 * 1024, {}},   {4 * 1024 * 1024, {}},  {8 * 1024 * 1024, {}},
@@ -176,14 +181,15 @@ struct ReusableMemoryPool::State {
             "before capture");
     }
 #endif
-    check(allocation_policy(
-              device_.type(), [](auto p) { return p.pending(); },
-              runtime::kSuccess),
-          "pending error before allocation");
+    // A stale CUDA error does not mean this allocation failed. Only
+    // classify and consume OOM when it is attributable to this attempt.
+    const auto pending = allocation_policy(
+        device_.type(), [](auto p) { return p.pending(); }, runtime::kSuccess);
     const auto e = allocation_stream_
                        ? runtime::MallocAsync(ptr, size, allocation_stream_)
                        : runtime::Malloc(ptr, size);
-    if (e == runtime::kSuccess || *ptr) return e;
+    if (e == runtime::kSuccess || *ptr || pending != runtime::kSuccess)
+      return e;
     auto retry = allocation_policy(
         device_.type(), [&](auto p) { return p.retry(e, size); }, e);
     if (retry == runtime::kSuccess) {
@@ -395,10 +401,9 @@ ReusableMemoryPool::PinLease::PinLease(std::shared_ptr<PinState> state) noexcept
     : state_(std::move(state)) {}
 ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
 ReusableMemoryPool::ReusableMemoryPool(Device device)
-    : ReusableMemoryPool(device, true) {}
-ReusableMemoryPool::ReusableMemoryPool(Device device,
-                                       bool stream_ordered_growth)
-    : state_(std::make_shared<State>(device, stream_ordered_growth)) {}
+    : ReusableMemoryPool(device, Growth::PoolStream) {}
+ReusableMemoryPool::ReusableMemoryPool(Device device, Growth growth)
+    : state_(std::make_shared<State>(device, growth == Growth::PoolStream)) {}
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
@@ -410,13 +415,13 @@ std::byte* ReusableMemoryPool::allocate_exact(std::size_t size) {
   DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
   return state_->allocate_impl_(size, true);
 }
-std::byte* ReusableMemoryPool::allocate(std::size_t size,
-                                        runtime::Stream consumer) {
-  return allocate(size, consumer, {});
+std::byte* ReusableMemoryPool::allocate_on_stream(std::size_t size,
+                                                  runtime::Stream consumer) {
+  return allocate_on_stream(size, consumer, {});
 }
-std::byte* ReusableMemoryPool::allocate(std::size_t size,
-                                        runtime::Stream consumer,
-                                        const MemoryPressureHandler& reclaim) {
+std::byte* ReusableMemoryPool::allocate_on_stream(
+    std::size_t size, runtime::Stream consumer,
+    const MemoryPressureHandler& reclaim) {
   DeviceGuard guard(device().type(), device().index(), true);
   auto check_detached = [&] {
 #if defined(WITH_NVIDIA)
@@ -448,17 +453,18 @@ std::byte* ReusableMemoryPool::allocate(std::size_t size,
       }
     } reset{*state_};
     check_detached();
-    if (reclaim) reclaim();
+    if (reclaim) {
+      DeviceGuard callback(device().type(), device().index(), true);
+      reclaim();
+    }
+    // Re-select the pool device before retrying and before bridging streams.
     DeviceGuard restore(device().type(), device().index(), true);
-    check(allocation_policy(
-              device().type(), [](auto p) { return p.pending(); },
-              runtime::kSuccess),
-          "pending error after reclaim");
     check_detached();
     trim();
     ptr = state_->allocate_impl_(size, false);
   }
-  if (ptr && state_->allocation_stream_ && consumer != stream()) {
+  if (ptr && state_->order_consumers_ && consumer != stream()) {
+    DeviceGuard bridge(device().type(), device().index(), true);
     runtime::Event ready = nullptr;
     try {
       check(runtime::EventCreate(&ready), "allocation readiness");

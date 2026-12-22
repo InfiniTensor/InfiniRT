@@ -54,6 +54,7 @@ class Resources {
   friend class CapturedGraph;
   std::vector<std::shared_ptr<void>> owners_;
   std::vector<Device> devices_;
+  std::vector<std::uint64_t> storage_ids_;
   std::size_t bytes_ = 0;
   void validate(Device) const;
 };

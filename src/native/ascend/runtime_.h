@@ -140,11 +140,11 @@ struct Runtime<Device::Type::kAscend>
 
   static Error EventCreate(Event* event) {
     return aclrtCreateEventExWithFlag(reinterpret_cast<aclrtEvent*>(event),
-                                      ACL_EVENT_SYNC);
+                                      ACL_EVENT_SYNC | ACL_EVENT_TIME_LINE);
   }
 
   // The portable interface accepts backend-native flags; flag 0 selects the
-  // completion-only default. CUDA flag values must not be forwarded here.
+  // timing-capable default. CUDA flag values must not be forwarded here.
   static Error EventCreateWithFlags(Event* event, unsigned int flags) {
     if (flags == 0) return EventCreate(event);
     return aclrtCreateEventExWithFlag(reinterpret_cast<aclrtEvent*>(event),

@@ -1,5 +1,6 @@
 #include <infini/rt.h>
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/reusable_memory_pool.h>
 
 #include <array>
 #include <cstddef>
@@ -480,6 +481,31 @@ void TestPool(infini::rt::test::TestContext* context,
     context->Expect(result == expected,
                     "The consumer must read the original data.");
     pool.release(output);
+
+    // A reuse hit must join the previous pool-stream write, including
+    // backends that use synchronous backing allocations.
+    infini::rt::ReusableMemoryPool cached({type, 0});
+    auto* first = cached.allocate(bytes);
+    for (int i = 0; i < 32; ++i)
+      expect(runtime::MemsetAsync(first, i, bytes, cached.stream()),
+             "queue pool write");
+    cached.deallocate(first);
+    auto* second = cached.allocate_on_stream(bytes, consumer);
+    context->Expect(second == first, "Expected a pool cache hit.");
+    auto* copy = pool.allocate(bytes, consumer);
+    expect(runtime::MemcpyAsync(copy, second, bytes,
+                                runtime::kMemcpyDeviceToDevice, consumer),
+           "read on another stream");
+    expect(runtime::StreamSynchronize(consumer), "finish consumer");
+    expect(runtime::Memcpy(result.data(), copy, bytes,
+                           runtime::kMemcpyDeviceToHost),
+           "check cache reuse");
+    expected.fill(31);
+    context->Expect(result == expected,
+                    "Reused memory must observe pool writes.");
+    cached.deallocate(second);
+    pool.release(copy);
+    pool.trim();
   } catch (const std::exception& error) {
     context->Expect(false, error.what());
   }

@@ -443,6 +443,27 @@ void TestEventElapsedTime(infini::rt::test::TestContext* context) {
                   Runtime::EventRecord(start, typename Runtime::Stream{}),
                   INFINI_RT_TEST_BACKEND_NAME
                   " runtime should record an elapsed-time start event.");
+#ifdef WITH_ASCEND
+    if constexpr (INFINI_RT_TEST_DEVICE_TYPE ==
+                  infini::rt::Device::Type::kAscend) {
+      void* scratch = nullptr;
+      constexpr std::size_t size = 1 << 20;
+      ExpectSuccess(context, Runtime::Malloc(&scratch, size),
+                    "Allocate timing scratch.");
+      if (scratch) {
+        for (int i = 0; i < 8; ++i)
+          ExpectSuccess(context,
+                        Runtime::MemsetAsync(scratch, i, size,
+                                             typename Runtime::Stream{}),
+                        "Enqueue timed memset.");
+        ExpectSuccess(context,
+                      Runtime::StreamSynchronize(typename Runtime::Stream{}),
+                      "Finish timed writes.");
+        ExpectSuccess(context, Runtime::Free(scratch),
+                      "Release timing scratch.");
+      }
+    }
+#endif
     ExpectSuccess(context,
                   Runtime::EventRecord(end, typename Runtime::Stream{}),
                   INFINI_RT_TEST_BACKEND_NAME
@@ -455,6 +476,11 @@ void TestEventElapsedTime(infini::rt::test::TestContext* context) {
   float elapsed_ms = 0.0f;
   const auto elapsed_status =
       Runtime::EventElapsedTime(&elapsed_ms, start, end);
+#ifdef WITH_ASCEND
+  if constexpr (INFINI_RT_TEST_DEVICE_TYPE == infini::rt::Device::Type::kAscend)
+    context->Expect(elapsed_ms > 0,
+                    "Ascend timing events must report positive elapsed time.");
+#endif
   ExpectStatus(context, elapsed_status, kSupportsEventElapsedTime,
                INFINI_RT_TEST_BACKEND_NAME
                " runtime should report expected event elapsed-time support.");
@@ -482,6 +508,22 @@ void TestMetaXAllocationRecovery(infini::rt::test::TestContext* context) {
           MetaX::MemGetInfo(&free, &total) == mcSuccess && total > 0,
           "MetaX must report total device memory."))
     return;
+
+  // A handled synchronous error must not veto the next allocation.
+  int count = 0;
+  if (!context->Expect(MetaX::GetDeviceCount(&count) == mcSuccess &&
+                           MetaX::SetDevice(count) != mcSuccess,
+                       "An invalid device must fail."))
+    return;
+  context->Expect(mcPeekAtLastError() != mcSuccess,
+                  "The device error must still be pending.");
+  void* fresh = nullptr;
+  if (context->Expect(MetaX::Malloc(&fresh, 4096) == mcSuccess && fresh,
+                      "A handled error must not block MetaX allocation.")) {
+    context->ExpectEqual(MetaX::Free(fresh), mcSuccess,
+                         "The fresh allocation must be freed.");
+  }
+  (void)mcGetLastError();
 
   // A request beyond device capacity exercises OOM without consuming memory.
   void* ptr = nullptr;

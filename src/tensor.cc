@@ -120,6 +120,7 @@ Storage::Storage(Device d, void* p, Size n, std::shared_ptr<void> owner,
     : device_(d),
       base_(p),
       bytes_(n),
+      retained_bytes_(n),
       owner_(std::move(owner)),
       kind_(kind),
       access_(a),
@@ -158,6 +159,7 @@ Storage Storage::allocate(Device d, Size n) {
       Access::ReadWrite);
 }
 Storage Storage::region(Size offset, Size n) const {
+  if (!valid()) throw std::invalid_argument("empty storage owner");
   validate_range(bytes_, offset, n);
   Storage result = *this;
   result.base_ = reinterpret_cast<void*>(address(base_) + offset);
@@ -170,8 +172,7 @@ Tensor::Tensor(Storage s, TensorView v)
 Tensor Tensor::bind(Storage s, Size offset, Layout l, Access access) {
   normalize(l);
   auto info = inspect(l);
-  if (s.owner_.use_count() == 0)
-    throw std::invalid_argument("empty storage owner");
+  if (!s.valid()) throw std::invalid_argument("empty storage owner");
   if (access == Access::ReadWrite &&
       (s.access() != Access::ReadWrite || info.internal_overlap != Overlap::No))
     throw std::invalid_argument("cannot guarantee exclusive writes");
@@ -200,6 +201,7 @@ Size Tensor::byte_offset() const noexcept {
   return address(view_.data()) - address(storage_.data());
 }
 void Tensor::require(Access a) const {
+  if (!storage_.valid()) throw std::invalid_argument("moved-from tensor");
   if (a == Access::ReadWrite && storage_.access() != a)
     throw std::invalid_argument("read-only tensor");
 }
@@ -210,9 +212,12 @@ Tensor Tensor::slice(Size axis, Size first, Size count, Size step) const {
       (count && (first == n || count - 1 > (n - 1 - first) / step)))
     throw std::out_of_range("invalid slice");
   auto s = l.strides[axis];
-  auto stride = static_cast<Stride>(mul(magnitude(s), step));
   l.shape[axis] = count;
-  l.strides[axis] = s < 0 ? -stride : stride;
+  // A singleton or empty slice never advances along this axis.
+  if (count > 1 && step != 1) {
+    const auto stride = static_cast<Stride>(mul(magnitude(s), step));
+    l.strides[axis] = s < 0 ? -stride : stride;
+  }
   auto offset = byte_offset();
   if (count && view_.numel()) {
     auto delta = mul(mul(first, magnitude(s)), width(l.dtype));

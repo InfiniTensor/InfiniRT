@@ -21,6 +21,9 @@ class Storage {
   Access access() const { return access_; }
   const void* data() const { return base_; }
   std::size_t capacity() const { return bytes_; }
+  // Regions retain the full allocation even when their visible extent shrinks.
+  std::size_t retained_bytes() const { return retained_bytes_; }
+  bool valid() const noexcept { return owner_.use_count() != 0; }
   std::uint64_t id() const { return id_; }
   std::shared_ptr<void> retain() const { return owner_; }
 
@@ -31,6 +34,7 @@ class Storage {
   Device device_;
   void* base_;
   std::size_t bytes_;
+  std::size_t retained_bytes_;
   std::shared_ptr<void> owner_;
   MemoryKind kind_;
   Access access_;
