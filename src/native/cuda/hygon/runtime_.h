@@ -1,7 +1,10 @@
 #ifndef INFINI_RT_HYGON_RUNTIME__H_
 #define INFINI_RT_HYGON_RUNTIME__H_
 
-#include <algorithm>
+#include <dlfcn.h>
+
+#include <array>
+#include <cstdint>
 #include <mutex>
 #include <new>
 #include <unordered_map>
@@ -65,7 +68,7 @@ struct Runtime<Device::Type::kHygon>
       cudaDevAttrMaxSharedMemoryPerBlockOptin;
 
   static Error DeviceSynchronize() {
-    const auto status = SealGraphs(nullptr);
+    const auto status = SealDevice(true);
     return status == kSuccess ? cudaDeviceSynchronize() : status;
   }
 
@@ -80,8 +83,34 @@ struct Runtime<Device::Type::kHygon>
     return result == kSuccess && pools != 0;
   }
   static bool SupportsCaptureQuery() { return true; }
-  static bool SupportsStreamContext() { return true; }
-  static bool SupportsCurrentContext() { return true; }
+  // Keep the optional driver loaded for the lifetime of the cached functions.
+  struct ContextDriver {
+    void* module = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    template <class F>
+    F Resolve(const char* name) const {
+      return module ? reinterpret_cast<F>(dlsym(module, name)) : nullptr;
+    }
+    decltype(&cuCtxGetCurrent) current =
+        Resolve<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
+    decltype(&cuStreamGetCtx) owner =
+        Resolve<decltype(&cuStreamGetCtx)>("cuStreamGetCtx");
+    decltype(&cuDeviceGet) device =
+        Resolve<decltype(&cuDeviceGet)>("cuDeviceGet");
+    decltype(&cuDevicePrimaryCtxRetain) retain =
+        Resolve<decltype(&cuDevicePrimaryCtxRetain)>(
+            "cuDevicePrimaryCtxRetain");
+    decltype(&cuDevicePrimaryCtxRelease) release =
+        Resolve<decltype(&cuDevicePrimaryCtxRelease)>(
+            "cuDevicePrimaryCtxRelease_v2");
+  };
+  static const ContextDriver& Driver() {
+    static const ContextDriver driver;
+    return driver;
+  }
+  static bool SupportsStreamContext() {
+    return SupportsCurrentContext() && Driver().owner;
+  }
+  static bool SupportsCurrentContext() { return Driver().current != nullptr; }
   static bool SupportsGraphExecUpdate() { return true; }
   static bool SupportsStreamId() { return true; }
   static bool SupportsStreamQuery() { return true; }
@@ -112,27 +141,38 @@ struct Runtime<Device::Type::kHygon>
     if (e == kSuccess) *state = static_cast<int>(status);
     return e;
   }
-  static Error StreamContext(Stream stream, void** current, void** owner) {
-    CUcontext active = nullptr, source = nullptr;
-    auto result = cuStreamGetCtx(stream, &source);
-    if (result != CUDA_SUCCESS) return static_cast<Error>(result);
-    result = cuCtxGetCurrent(&active);
+  static Error ActiveContext(void** current) {
+    if (!SupportsCurrentContext()) return cudaErrorNotSupported;
+    const auto& d = Driver();
+    CUcontext active = nullptr;
+    auto result = d.current(&active);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
     // DTK can use the device primary context without a driver context
     // pushed on this thread. Balance our temporary reference immediately.
     if (!active) {
+      if (!d.device || !d.retain || !d.release) return cudaErrorNotSupported;
       int index = 0;
       const auto e = cudaGetDevice(&index);
       if (e != kSuccess) return e;
       CUdevice device;
-      result = cuDeviceGet(&device, index);
+      result = d.device(&device, index);
       if (result != CUDA_SUCCESS) return static_cast<Error>(result);
-      result = cuDevicePrimaryCtxRetain(&active, device);
+      result = d.retain(&active, device);
       if (result != CUDA_SUCCESS) return static_cast<Error>(result);
-      result = cuDevicePrimaryCtxRelease(device);
+      result = d.release(device);
       if (result != CUDA_SUCCESS) return static_cast<Error>(result);
     }
     *current = active;
+    return kSuccess;
+  }
+  static Error StreamContext(Stream stream, void** current, void** owner) {
+    CUcontext source = nullptr;
+    if (SupportsStreamContext()) {
+      const auto result = Driver().owner(stream, &source);
+      if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    }
+    const auto status = ActiveContext(current);
+    if (status != kSuccess) return status;
     *owner = source;
     return kSuccess;
   }
@@ -239,47 +279,74 @@ struct Runtime<Device::Type::kHygon>
   struct PendingGraphs {
     std::mutex mutex;
     struct Batch {
-      int device;
+      void* context;
+      bool nonblocking;
       bool needs_default_tail;
     };
     std::unordered_map<Stream, Batch> streams;
   };
 
-  static PendingGraphs* Pending() {
+  // Shard by handle so explicit operations need neither a driver lookup
+  // nor the device that happens to be current at stream destruction.
+  using Shards = std::array<PendingGraphs, 16>;
+  static Shards* Pending() {
     // Runtime objects can outlive other static destructors.
-    static auto* pending = new (std::nothrow) PendingGraphs;
+    static auto* pending = new (std::nothrow) Shards;
     return pending;
   }
 
-  static Error SealGraphs(Stream stream) {
+  static PendingGraphs& Shard(Shards& shards, Stream stream) {
+    return shards[(reinterpret_cast<std::uintptr_t>(stream) >> 6) %
+                  shards.size()];
+  }
+
+  static Error SealDevice(bool include_nonblocking) {
     auto* pending = Pending();
     if (!pending) return kSuccess;
-    std::lock_guard<std::mutex> lock(pending->mutex);
-    if (pending->streams.empty()) return kSuccess;
-    // Legacy default-stream ordering covers the current device's blocking
-    // streams only. Leave explicit markers pending for other contexts.
-    if (!stream || stream == cudaStreamLegacy) {
-      int device = 0;
-      auto status = cudaGetDevice(&device);
-      if (status != kSuccess) return status;
-      const auto needs_tail = [device](const auto& entry) {
-        return entry.second.device == device && entry.second.needs_default_tail;
-      };
-      auto& streams = pending->streams;
-      if (std::none_of(streams.begin(), streams.end(), needs_tail))
-        return kSuccess;
-      status = RecordTail(nullptr);
-      // Repeated default-stream queries must not enqueue a fresh marker
-      // every time while waiting for the previous one.
-      if (status == kSuccess)
-        for (auto& entry : streams)
-          if (needs_tail(entry)) entry.second.needs_default_tail = false;
-      return status;
+    void* context = nullptr;
+    for (auto& shard : *pending) {
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      bool marked_default = false;
+      for (auto it = shard.streams.begin(); it != shard.streams.end();) {
+        auto& batch = it->second;
+        if (!context) {
+          const auto status = ActiveContext(&context);
+          if (status != kSuccess) return status;
+        }
+        if (batch.context == context) {
+          // Keep the handle protected until the marker is submitted.
+          // StreamDestroy must take this same lock before freeing it.
+          if (batch.nonblocking && include_nonblocking) {
+            const auto status = RecordTail(it->first);
+            if (status != kSuccess) return status;
+            it = shard.streams.erase(it);
+            continue;
+          }
+          if (batch.needs_default_tail) {
+            if (!marked_default) {
+              const auto status = RecordTail(nullptr);
+              if (status != kSuccess) return status;
+              marked_default = true;
+            }
+            batch.needs_default_tail = false;
+          }
+        }
+        ++it;
+      }
     }
-    auto it = pending->streams.find(stream);
-    if (it == pending->streams.end()) return kSuccess;
+    return kSuccess;
+  }
+
+  static Error SealGraphs(Stream stream) {
+    if (!stream || stream == cudaStreamLegacy) return SealDevice(false);
+    auto* pending = Pending();
+    if (!pending) return kSuccess;
+    auto& shard = Shard(*pending, stream);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.streams.find(stream);
+    if (it == shard.streams.end()) return kSuccess;
     const auto status = RecordTail(stream);
-    if (status == kSuccess) pending->streams.erase(it);
+    if (status == kSuccess) shard.streams.erase(it);
     return status;
   }
 
@@ -363,24 +430,27 @@ struct Runtime<Device::Type::kHygon>
     if (pending && stream && stream != cudaStreamPerThread &&
         stream != cudaStreamLegacy) {
       try {
-        std::lock_guard<std::mutex> lock(pending->mutex);
-        auto it = pending->streams.find(stream);
-        if (it != pending->streams.end()) {
-          it->second.needs_default_tail = true;
+        auto& shard = Shard(*pending, stream);
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.streams.find(stream);
+        if (it != shard.streams.end()) {
+          it->second.needs_default_tail = !it->second.nonblocking;
           return kSuccess;
         }
-        // Nonblocking streams do not join the legacy default stream.
-        // Give them their own marker, including for device-wide sync.
+        void *context = nullptr, *owner = nullptr;
+        if (!SupportsStreamContext() ||
+            StreamContext(stream, &context, &owner) != kSuccess || !context ||
+            context != owner)
+          return RecordTail(stream);
         unsigned flags = 0;
-        int device = 0;
         auto result = cudaStreamGetFlags(stream, &flags);
-        if (result == kSuccess) result = cudaGetDevice(&device);
         if (result != kSuccess) {
           (void)RecordTail(stream);
           return result;
         }
-        if (flags & cudaStreamNonBlocking) return RecordTail(stream);
-        pending->streams.emplace(stream, PendingGraphs::Batch{device, true});
+        const bool nonblocking = flags & cudaStreamNonBlocking;
+        shard.streams.emplace(
+            stream, PendingGraphs::Batch{context, nonblocking, !nonblocking});
         return kSuccess;
       } catch (const std::bad_alloc&) {
         // Submission has already happened. Preserve ordering on host OOM.

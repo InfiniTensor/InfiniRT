@@ -27,6 +27,9 @@ class CompletionQueue {
   }
 
   bool empty() const { return !pending_; }
+  bool drained() const noexcept {
+    return lanes_.empty() && reusable_.empty() && !failure_;
+  }
 
   void collect(bool wait = false, bool force = false) {
     collect(wait, force, [](Stream) {});

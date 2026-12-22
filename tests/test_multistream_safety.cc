@@ -3,7 +3,9 @@
 #include <infini/rt/multistream_memory_pool.h>
 #include <infini/rt/reusable_memory_pool.h>
 
+#include <memory>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace infini::rt;
@@ -23,13 +25,84 @@ void rejected(F operation) {
   throw std::runtime_error("expected capture rejection");
 }
 
+void queue_handoff(ExecutionContext ctx) {
+  auto q = std::make_unique<CompletionQueue>(ctx);
+  bool submitted = false;
+  std::weak_ptr<int> owner;
+  std::thread worker([&] {
+    auto token = std::make_shared<int>(1);
+    owner = token;
+    Resources batch;
+    batch.hold(token);
+    q->submit(std::move(batch), [&] {
+      submitted = true;
+      rejected([&] { q->poll(); });
+      std::thread other([&] { rejected([&] { q->drain(); }); });
+      other.join();
+    });
+  });
+  worker.join();
+  check(submitted);
+  q->drain();
+  check(owner.expired());
+  std::thread cleanup([&] { q.reset(); });
+  cleanup.join();
+}
+
 #ifdef INFINI_RT_HAS_GRAPH_API
+void graph_retirement(ExecutionContext old, ExecutionContext active,
+                      bool cancel) {
+  std::weak_ptr<void> first, second;
+  auto make = [&](std::weak_ptr<void>& token) {
+    auto storage = old.workspace(256);
+    token = storage.retain();
+    Resources resources;
+    resources.hold(storage);
+    return std::unique_ptr<CapturedGraph>(new CapturedGraph(
+        CapturedGraph::capture(old, std::move(resources), [&] {
+          check(r::MemsetAsync(const_cast<void*>(storage.data()), 1, 256,
+                               old.stream) == r::kSuccess);
+        })));
+  };
+  auto unused = make(first);
+  auto launched = make(second);
+  launched->launch(old);
+  auto dst = active.workspace(256);
+  auto* ptr = const_cast<void*>(dst.data());
+  Resources resources;
+  resources.hold(dst);
+  struct Cancel {};
+  bool cancelled = false;
+  try {
+    auto graph = CapturedGraph::capture(active, std::move(resources), [&] {
+      unused.reset();
+      launched.reset();
+      check(!first.expired() && !second.expired());
+      check(r::MemsetAsync(ptr, 7, 256, active.stream) == r::kSuccess);
+      if (cancel) throw Cancel{};
+    });
+    check(first.expired() && second.expired());
+    graph.launch(active);
+    check(r::StreamSynchronize(active.stream) == r::kSuccess);
+    unsigned char value = 0;
+    check(r::Memcpy(&value, ptr, 1, r::kMemcpyDeviceToHost) == r::kSuccess);
+    check(value == 7);
+  } catch (const Cancel&) {
+    cancelled = true;
+  }
+  check(cancelled == cancel);
+  check(first.expired() && second.expired());
+}
+
 void historical_stream(Device device) {
   DeviceGuard guard(device.type(), device.index(), true);
   if (!capabilities(device).graph) return;
   r::Stream a{}, b{};
   check(r::StreamCreate(&a) == r::kSuccess);
   check(r::StreamCreate(&b) == r::kSuccess);
+  queue_handoff({device, a, 1});
+  graph_retirement({device, a, 1}, {device, b, 2}, false);
+  graph_retirement({device, a, 1}, {device, b, 2}, true);
   {
     MultiStreamMemoryPool pool(device);
     auto* retired = pool.allocate(256, a);
@@ -115,6 +188,7 @@ void historical_stream(Device device) {
 
 int main() {
   if (DeviceEnabled<Device::Type::kCpu>::value) {
+    queue_handoff({Device{}, nullptr, 1});
     MultiStreamMemoryPool pool(Device{});
     auto* first = pool.allocate(1 << 20, nullptr);
     pool.release(first);

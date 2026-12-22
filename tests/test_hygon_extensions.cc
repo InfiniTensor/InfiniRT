@@ -66,6 +66,37 @@ void run(int id, int cards) {
     if (failed.load()) return;
     std::this_thread::yield();
   }
+  // Keep a separate D2D snapshot after each launch. Checking only dst
+  // after synchronization would miss stale intermediate results.
+  constexpr int batch = 32;
+  void *storage = nullptr;
+  THREAD_OK(r::Malloc(&storage, batch * out.size()));
+  auto *snapshots = static_cast<unsigned char *>(storage);
+  for (int round = 0; round < 8; ++round) {
+    const int base = id * 47 + round * batch;
+    for (int i = 0; i < batch; ++i) {
+      THREAD_OK(r::MemsetAsync(src, base + i, out.size(), b));
+      THREAD_OK(r::GraphLaunch(exec, b));
+      THREAD_OK(r::MemcpyAsync(snapshots + i * out.size(), dst, out.size(),
+                               r::kMemcpyDeviceToDevice, b));
+    }
+    if (round % 2) {
+      THREAD_OK(r::DeviceSynchronize());
+    } else {
+      THREAD_OK(r::StreamSynchronize(b));
+    }
+    for (int i = 0; i < batch; ++i) {
+      THREAD_OK(cudaMemcpy(out.data(), snapshots + i * out.size(), out.size(),
+                           cudaMemcpyDeviceToHost));
+      for (auto c : out)
+        if (c != static_cast<unsigned char>(base + i)) {
+          std::fprintf(stderr, "thread %d round %d snapshot %d mismatch\n", id,
+                       round, i);
+          return;
+        }
+    }
+  }
+  THREAD_OK(r::Free(storage));
   // Also cover launches with no wait history and a single old wait.
   for (int j = 0; j < 3 * repeats; ++j) {
     unsigned char value = static_cast<unsigned char>(id * 47 + j + 1);
@@ -140,13 +171,21 @@ void run(int id, int cards) {
     if (actual != index || runtime_device_type() != Device::Type::kHygon)
       return;
   }
+  // Race per-stream cleanup against device synchronization on peer
+  // threads, then check that the destroyed stream's work completed.
+  THREAD_OK(r::MemsetAsync(src, 73, out.size(), b));
+  THREAD_OK(r::GraphLaunch(exec, b));
+  THREAD_OK(r::StreamDestroy(b));
+  THREAD_OK(r::DeviceSynchronize());
+  THREAD_OK(cudaMemcpy(out.data(), dst, out.size(), cudaMemcpyDeviceToHost));
+  for (auto c : out)
+    if (c != 73) return;
   THREAD_OK(r::GraphExecDestroy(exec));
   THREAD_OK(r::GraphDestroy(end.graph));
   THREAD_OK(r::Free(src));
   THREAD_OK(r::Free(dst));
   THREAD_OK(r::EventDestroy(event));
   THREAD_OK(r::StreamDestroy(a));
-  THREAD_OK(r::StreamDestroy(b));
   ++done;
 }
 
@@ -166,11 +205,19 @@ int main() {
   DeviceGuard guard(type, 0, true);
   int count = 0;
   OK(r::GetDeviceCount(&count));
-  CHECK(r::GetExtensionCapabilities().graph_exec_update);
-  CHECK(r::GetExtensionCapabilities().stream_context);
+  const auto caps = r::GetExtensionCapabilities();
+  CHECK(caps.graph_exec_update);
   r::Stream a{}, b{};
   OK(r::StreamCreate(&a));
   OK(r::StreamCreate(&b));
+  const auto context = r::CurrentGraphContext(a);
+  if (caps.stream_context) {
+    CHECK(context.scope == r::GraphContext::Scope::Native);
+  } else if (caps.current_context) {
+    CHECK(context.scope == r::GraphContext::Scope::Current);
+  } else {
+    CHECK(!context.valid());
+  }
   CHECK(r::SetDevice(count) != r::kSuccess);
   CHECK(r::PeekAtLastError() != r::kSuccess);
   CHECK(r::GetLastError() != r::kSuccess);
@@ -192,7 +239,7 @@ int main() {
   OK(r::StreamQuery(a));
   if (count > 1) {
     DeviceGuard other(type, 1, true);
-    CHECK(!r::CurrentGraphContext(a).valid());
+    if (caps.stream_context) CHECK(!r::CurrentGraphContext(a).valid());
     r::Stream peer{};
     OK(r::StreamCreate(&peer));
     OK(r::StreamWaitEvent(peer, ready, 0));

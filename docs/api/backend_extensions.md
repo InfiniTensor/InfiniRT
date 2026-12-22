@@ -19,7 +19,7 @@ device-level `status` for errors when probing device attributes.
 | --- | --- | --- | --- | --- |
 | Priority range, explicit creation and readback | +1 to -1 | 7 to 0 | 7 to 0 | +1 to -1 |
 | Stream completion, ID, capture state and thread error queries | Yes | Yes | Yes | Yes |
-| Active context and stream owner comparison | Both | Both with CNDrv | Active only | Both |
+| Active context and stream owner comparison | Both | Both with CNDrv | Active only | Both with driver |
 | Host allocation | Yes | Yes | Yes | Yes |
 | Stream-ordered allocation | Device pool | Device pool | Unsupported | Device pool |
 | Create event with native flags, timing and cross-stream wait | Yes | Yes | Yes | Yes |
@@ -60,14 +60,19 @@ which have different semantics from updating a group of captured tasks.
   explicitly before ending a multi-stream capture.
 
 On DTK 26.04, concurrent graph replay can expose the previous iteration's
-data even on a stream with no prior event wait. For explicit blocking
-streams, InfiniRT records a trailing device event at the first stream
-completion check, synchronization, destruction or new capture after a batch
-of launches. A device synchronization, legacy default-stream check or
-synchronous copy to the host also closes pending work on the current
-device's blocking streams. Polling again without another launch does not
-record another event on the same path. Special and nonblocking streams get
-a marker at launch. None of these markers requires a host wait.
+data even on a stream with no prior event wait. InfiniRT closes a batch of
+launches on an explicit stream by recording a trailing device event before
+observing completion, destroying the stream or starting a new capture.
+A device synchronization marks pending nonblocking streams individually
+in the active context. The legacy default stream only orders blocking
+streams, including for synchronous copies to the host. Repeated polls
+without new work on the same path do not keep adding markers.
+
+On Hygon, the optional driver library is resolved at runtime. If stream
+ownership cannot be verified, InfiniRT records the marker at launch. The
+same conservative path applies to special stream handles. These markers
+do not require a host wait. Launch can return an error after submission if
+a subsequent marker operation fails. Do not replay the work as a retry.
 
 Use InfiniRT for launch, completion observation and stream destruction.
 Direct SDK synchronization bypasses these safeguards. Serialize access to

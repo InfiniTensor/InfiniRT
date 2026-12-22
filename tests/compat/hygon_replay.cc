@@ -1,3 +1,4 @@
+#include <cuda_runtime.h>
 #include <infini/rt.h>
 
 #include <chrono>
@@ -20,12 +21,16 @@ using Clock = std::chrono::steady_clock;
 
 enum class Wait { Never, Once, EveryLaunch };
 
-void run(Wait mode, bool audit, int bytes, int copies) {
+void run(Wait mode, bool audit, int bytes, int copies, bool nonblocking) {
   r::Stream producer{}, replay{};
   r::Event ready{};
   void *src = nullptr, *dst = nullptr;
   CHECK_RT(r::StreamCreate(&producer));
-  CHECK_RT(r::StreamCreate(&replay));
+  if (nonblocking) {
+    CHECK_RT(cudaStreamCreateWithFlags(&replay, cudaStreamNonBlocking));
+  } else {
+    CHECK_RT(r::StreamCreate(&replay));
+  }
   CHECK_RT(r::EventCreate(&ready));
   CHECK_RT(r::Malloc(&src, bytes));
   CHECK_RT(r::Malloc(&dst, bytes));
@@ -65,7 +70,8 @@ void run(Wait mode, bool audit, int bytes, int copies) {
           exit(4);
         }
     }
-    printf("AUDIT bytes=%d copies=%d wait=%d pass\n", bytes, copies, int(mode));
+    printf("AUDIT bytes=%d copies=%d wait=%d nonblocking=%d pass\n", bytes,
+           copies, int(mode), nonblocking);
   } else {
     for (int i = 0; i < 1000; i++) step();
     CHECK_RT(r::StreamSynchronize(replay));
@@ -77,9 +83,11 @@ void run(Wait mode, bool audit, int bytes, int copies) {
     CHECK_RT(r::StreamSynchronize(replay));
     const auto end = Clock::now();
     using Us = std::chrono::duration<double, std::micro>;
-    printf("RESULT bytes=%d copies=%d wait=%d submit_us=%.6f total_us=%.6f\n",
-           bytes, copies, int(mode), Us(submitted - start).count() / steps,
-           Us(end - start).count() / steps);
+    printf(
+        "RESULT bytes=%d copies=%d wait=%d nonblocking=%d submit_us=%.6f "
+        "total_us=%.6f\n",
+        bytes, copies, int(mode), nonblocking,
+        Us(submitted - start).count() / steps, Us(end - start).count() / steps);
   }
 
   CHECK_RT(r::GraphExecDestroy(exec));
@@ -105,7 +113,9 @@ int main(int argc, char** argv) {
   const int offset = audit ? 0 : argv[1][0] - '0';
   for (int i = 0; i < 3; ++i) {
     auto mode = static_cast<Wait>((offset + i) % 3);
-    run(mode, audit, 64 * 1024, 1);
-    run(mode, audit, 1024 * 1024, 8);
+    for (bool nonblocking : {false, true}) {
+      run(mode, audit, 64 * 1024, 1, nonblocking);
+      run(mode, audit, 1024 * 1024, 8, nonblocking);
+    }
   }
 }

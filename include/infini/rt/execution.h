@@ -47,6 +47,12 @@ struct ExecutionContext {
 
 class Resources {
  public:
+  Resources() = default;
+  Resources(const Resources&) = default;
+  // A moved-from batch is empty and may be reused immediately.
+  Resources(Resources&&) noexcept;
+  Resources& operator=(Resources) noexcept;
+
   void hold(const Storage&);
   void hold(const Tensor&, Access);
   void hold(std::shared_ptr<void> owner);
@@ -62,10 +68,12 @@ class Resources {
   };
   std::vector<Binding> bindings_;
   std::size_t bytes_ = 0;
+  void swap(Resources&) noexcept;
   void validate(Device) const;
 };
 
-// Single submitting thread. The caller keeps the stream live through drain.
+// One operation at a time. Serialized handoff between threads is allowed.
+// The caller keeps the stream and its native context live through drain.
 // Reserve retention before attempting submission, including partial failures.
 class CompletionQueue {
  public:
@@ -82,6 +90,9 @@ class CompletionQueue {
 };
 
 #ifdef INFINI_RT_HAS_GRAPH_API
+namespace detail {
+struct GraphState;
+}
 class CapturedGraph {
  public:
   static CapturedGraph capture(ExecutionContext, Resources,
@@ -92,7 +103,7 @@ class CapturedGraph {
   CapturedGraph& operator=(const CapturedGraph&) = delete;
 
  private:
-  struct State;
+  using State = detail::GraphState;
   explicit CapturedGraph(std::unique_ptr<State>);
   std::unique_ptr<State> state_;
 };

@@ -57,7 +57,10 @@ Use `capabilities(device)` to check availability and status before submission.
 SDK errors during use remain possible. Check `header_abi == library_abi()` as
 a quick diagnostic. Also verify compiler ABI, build flags and actual SDK versions.
 
-Use one submission thread per queue. Hold **every** buffer, workspace and
+Use one queue operation at a time. The queue can be handed to another
+thread after the current call returns. Keep the stream and its native
+context valid on the receiving thread. Concurrent and recursive calls
+are rejected. Hold **every** buffer, workspace and
 external owner touched by a submission before enqueuing it. The callback runs
 inline. GPU ownership is registered before the callback to cover partial
 submission failures. Do not retry a failed operation on a second path.
@@ -69,6 +72,8 @@ Batch and retained byte thresholds trigger collection and can block. Regions
 of the same allocation count once per submission at the full retained size.
 Separate imports count independently. One large submission can exceed the
 byte threshold. Raw shared owners have no byte charge.
+Copy assignment preserves the previous batch if copying fails. Moving a
+batch leaves its source empty with a zero byte count, ready for reuse.
 CPU work completes inline. Destruction can quarantine resources if completion
 cannot be established. Log and handle errors from an explicit drain.
 
@@ -101,6 +106,9 @@ on the original device, stream and generation. Rebuild when addresses or the
 plan change. There is no automatic pointer patching or eager retry. An
 unconfirmed end of capture requires retiring the affected stream. Graph
 destruction waits for outstanding launches before releasing their owners.
+Dropping graphs inside a managed recording defers cleanup until the capture
+has detached, including when the recording callback throws. If detachment
+cannot be confirmed, the outstanding resources stay quarantined.
 
 See [backend extensions](backend_extensions.md) for stream priorities, event
 flags, capture recovery, identity checks and graph updates.

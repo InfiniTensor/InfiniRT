@@ -76,7 +76,12 @@ if(WITH_HYGON)
                 "'${HYGON_CUDA_ROOT}'. It provides the driver entry points of "
                 "the public Hygon driver header.")
     endif()
-    _infinirt_use_backend_runtime("" "${HYGON_CUDA_DRIVER_LIBRARY}")
+    # Only consumers of the public Driver API need to link libcuda.
+    add_library(InfiniRT::BackendRuntime INTERFACE IMPORTED GLOBAL)
+    set_target_properties(InfiniRT::BackendRuntime PROPERTIES
+        INTERFACE_LINK_LIBRARIES "${HYGON_CUDA_DRIVER_LIBRARY}")
+    target_link_libraries(infinirt INTERFACE InfiniRT::BackendRuntime
+                                   PRIVATE ${CMAKE_DL_LIBS})
 
     set_target_properties(infinirt PROPERTIES
         CUDA_STANDARD 17

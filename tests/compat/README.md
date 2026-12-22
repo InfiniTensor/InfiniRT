@@ -83,6 +83,8 @@ done
 The audit checks every byte after 64 input changes. Timing rotates three
 fresh-stream cases with no waits (0), a single wait before warmup (1), and
 a wait before every launch (2). Compare paired total_us values for each
-shape and wait pattern. Each measurement includes the final synchronization
+shape, wait pattern and stream type. The replay stream is either created by
+InfiniRT (nonblocking=0) or supplied by the SDK with cudaStreamNonBlocking
+(nonblocking=1). Each measurement includes the final synchronization
 after 5,000 launches. submit_us excludes that synchronization. Use the Hygon
 CTest for concurrent correctness and polling coverage.

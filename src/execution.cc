@@ -1,8 +1,8 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 
+#include <atomic>
 #include <cstdio>
-#include <thread>
 
 #include "capture_scope.h"
 #include "completion_queue.h"
@@ -102,6 +102,21 @@ void ExecutionContext::wait(Device source, r::Event producer) const {
   DeviceGuard guard(source.type(), source.index(), true);
   Check(r::EventSynchronize(producer), "host dependency");
 }
+
+Resources::Resources(Resources&& other) noexcept { swap(other); }
+
+Resources& Resources::operator=(Resources other) noexcept {
+  // Finish all potentially throwing copies before replacing any owner.
+  swap(other);
+  return *this;
+}
+
+void Resources::swap(Resources& other) noexcept {
+  owners_.swap(other.owners_);
+  bindings_.swap(other.bindings_);
+  std::swap(bytes_, other.bytes_);
+}
+
 void Resources::hold(std::shared_ptr<void> owner) {
   if (!owner.use_count()) throw std::invalid_argument("missing owner");
   owners_.push_back(std::move(owner));
@@ -136,8 +151,7 @@ struct CompletionQueue::State {
       : ctx(c), max_batches(n), max_bytes(b) {}
   ExecutionContext ctx;
   std::size_t max_batches, max_bytes;
-  std::thread::id thread = std::this_thread::get_id();
-  bool busy = false;
+  std::atomic_flag busy = ATOMIC_FLAG_INIT;
   bool query_capture = false;
   std::size_t count = 0, bytes = 0;
   struct Entry {
@@ -162,11 +176,10 @@ struct CompletionQueue::State {
   struct Scope {
     State& s;
     explicit Scope(State& x) : s(x) {
-      if (s.thread != std::this_thread::get_id() || s.busy)
-        throw std::logic_error("wrong thread or reentrant submission");
-      s.busy = true;
+      if (s.busy.test_and_set(std::memory_order_acquire))
+        throw std::logic_error("concurrent or reentrant queue operation");
     }
-    ~Scope() { s.busy = false; }
+    ~Scope() { s.busy.clear(std::memory_order_release); }
   };
 };
 CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
@@ -219,6 +232,9 @@ void CompletionQueue::drain() {
   s.queue.collect(true);
 }
 CompletionQueue::~CompletionQueue() noexcept {
+  // Poll can leave reusable events. Only a fully drained queue can skip
+  // cleanup without selecting the device on the destroying thread.
+  if (state_->queue.drained()) return;
   try {
     drain();
   } catch (...) {
@@ -228,7 +244,7 @@ CompletionQueue::~CompletionQueue() noexcept {
 }
 
 #ifdef INFINI_RT_HAS_GRAPH_API
-struct CapturedGraph::State {
+struct detail::GraphState {
   ExecutionContext ctx;
   Resources resources;
   r::GraphContext native = r::CurrentGraphContext(ctx.stream);
@@ -253,7 +269,30 @@ struct CapturedGraph::State {
   r::Graph graph = nullptr;
   r::GraphExec exec = nullptr;
   bool submitted = false, failed = false;
-  ~State() {
+  // While recording, own graphs retired by the callback without allocating
+  // in a destructor. On an unconfirmed end the whole chain stays quarantined.
+  std::unique_ptr<GraphState> retired;
+  static void dispose(std::unique_ptr<GraphState> state) noexcept {
+    DeviceGuard guard(state->ctx.device.type(), state->ctx.device.index());
+    if (!guard.active() ||
+        (state->submitted &&
+         (!state->replay_stream_ready() ||
+          r::StreamSynchronize(state->ctx.stream) != r::kSuccess))) {
+      std::fputs("InfiniRT graph completion unknown, resources quarantined\n",
+                 stderr);
+      (void)state.release();
+      return;
+    }
+    state.reset();
+  }
+  void release_retired() noexcept {
+    while (retired) {
+      auto item = std::move(retired);
+      retired = std::move(item->retired);
+      dispose(std::move(item));
+    }
+  }
+  ~GraphState() {
     if (exec && r::GraphExecDestroy(exec) != r::kSuccess)
       std::fputs("InfiniRT graph executable destruction failed\n", stderr);
     if (graph && r::GraphDestroy(graph) != r::kSuccess)
@@ -279,24 +318,28 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
   if (state->check_id)
     Check(r::StreamGetId(c.stream, &state->stream_id),
           "capture stream identity");
-  detail::CaptureScope capture;
-  Check(r::StreamBeginCapture(
-            c.stream, r::StreamCaptureMode::kStreamCaptureModeThreadLocal),
-        "begin capture");
   std::exception_ptr error;
-  try {
-    DeviceGuard callback(c.device.type(), c.device.index(), true);
-    record();
-  } catch (...) {
-    error = std::current_exception();
+  r::CaptureResult end{};
+  {
+    detail::CaptureScope capture(*state);
+    Check(r::StreamBeginCapture(
+              c.stream, r::StreamCaptureMode::kStreamCaptureModeThreadLocal),
+          "begin capture");
+    try {
+      DeviceGuard callback(c.device.type(), c.device.index(), true);
+      record();
+    } catch (...) {
+      error = std::current_exception();
+    }
+    end = r::StreamEndCaptureChecked(c.stream);
   }
-  auto end = r::StreamEndCaptureChecked(c.stream);
   state->graph = end.graph;
   if (end.state != r::CaptureState::Detached) {
     (void)state.release();
     throw std::runtime_error(
         "unconfirmed capture end, stream and resources quarantined");
   }
+  state->release_retired();
   if (error) std::rethrow_exception(error);
   Check(end.status, "end capture");
   if (!state->graph) throw std::runtime_error("capture returned no graph");
@@ -317,15 +360,12 @@ void CapturedGraph::launch(const ExecutionContext& c) {
   s.failed = false;
 }
 CapturedGraph::~CapturedGraph() noexcept {
-  auto& s = *state_;
-  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index());
-  if (!guard.active() || !s.replay_stream_ready() ||
-      (s.submitted && r::StreamSynchronize(s.ctx.stream) != r::kSuccess)) {
-    std::fputs("InfiniRT graph completion unknown, resources quarantined\n",
-               stderr);
-    (void)state_.release();
-  } else
-    state_.reset();
+  if (auto* recording = detail::recording_graph) {
+    state_->retired = std::move(recording->retired);
+    recording->retired = std::move(state_);
+    return;
+  }
+  State::dispose(std::move(state_));
 }
 #endif
 }  // namespace infini::rt

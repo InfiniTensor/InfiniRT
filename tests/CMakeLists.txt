@@ -55,6 +55,7 @@ add_infini_rt_test(test_small_vector test_small_vector.cc)
 add_infini_rt_test(test_metadata_view test_metadata_view.cc)
 add_infini_rt_test(test_shape_strides_storage test_shape_strides_storage.cc)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_infini_rt_test(test_resources test_resources.cc)
     add_infini_rt_test(test_tensor_view_allocations
                        test_tensor_view_allocations.cc)
 endif()
@@ -73,14 +74,16 @@ if(WITH_CPU)
         0 1 0 ${_cpu_mem_info} 0 1 1 1)
 endif()
 
+if((WITH_NVIDIA OR WITH_HYGON) AND WITH_CPU AND
+   CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_READELF)
+    add_test(NAME test_driver_dependency COMMAND ${CMAKE_COMMAND}
+        -DREADELF=${CMAKE_READELF} -DLIBRARY=$<TARGET_FILE:infinirt>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_driver_dependency.cmake)
+endif()
+
 if(WITH_NVIDIA)
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_infini_rt_test(test_pool_retry test_pool_retry.cc)
-        if(CMAKE_READELF)
-            add_test(NAME test_driver_dependency COMMAND ${CMAKE_COMMAND}
-                -DREADELF=${CMAKE_READELF} -DLIBRARY=$<TARGET_FILE:infinirt>
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_driver_dependency.cmake)
-        endif()
     endif()
     add_infini_rt_test(test_reusable_memory_pool_capture
                       test_reusable_memory_pool_capture.cc)
@@ -197,7 +200,11 @@ endif()
 
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
+    find_package(Threads REQUIRED)
     add_infini_rt_test(test_multistream_safety test_multistream_safety.cc)
+    target_link_libraries(test_multistream_safety PRIVATE Threads::Threads)
+    set_tests_properties(test_multistream_safety PROPERTIES
+                         FAIL_REGULAR_EXPRESSION "resources quarantined")
 
     if(WITH_CPU)
         target_compile_definitions(test_runtime_dispatch
