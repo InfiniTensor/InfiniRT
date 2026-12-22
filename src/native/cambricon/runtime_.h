@@ -49,6 +49,19 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto DeviceSynchronize = cnrtSyncDevice;
 
+  static Error AllocationPendingError() { return cnrtPeekAtLastError(); }
+
+  static bool AllocationIsOOM(Error error) { return error == cnrtErrorNoMem; }
+
+  static Error PrepareAllocationRetry(Error error) {
+    if (!AllocationIsOOM(error)) return error;
+    const Error pending = cnrtPeekAtLastError();
+    if (pending == kSuccess) return kSuccess;
+    if (pending != error) return pending;
+    const Error consumed = cnrtGetLastError();
+    return consumed == kSuccess || consumed == error ? kSuccess : consumed;
+  }
+
   static constexpr auto Malloc = cnrtMalloc;
 
   static Error MallocHost(void**, std::size_t) { return Unsupported(); }
@@ -63,7 +76,9 @@ struct Runtime<Device::Type::kCambricon>
 
   static Error FreeAsync(void*, Stream) { return Unsupported(); }
 
-  static Error MemGetInfo(std::size_t*, std::size_t*) { return Unsupported(); }
+  static Error MemGetInfo(std::size_t* free, std::size_t* total) {
+    return cnrtMemGetInfo(free, total);
+  }
 
   static constexpr auto Memcpy = [](void* dst, const void* src,
                                     std::size_t size, auto kind) {
@@ -95,25 +110,43 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto StreamSynchronize = cnrtQueueSync;
 
-  static Error StreamWaitEvent(Stream, Event, unsigned int) {
-    return Unsupported();
+  static constexpr Error kEventNotReady = cnrtErrorNotReady;
+
+  static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
+    return cnrtQueueWaitNotifier(static_cast<cnrtNotifier_t>(event), stream,
+                                 flags);
   }
 
-  static Error EventCreate(Event*) { return Unsupported(); }
-
-  static Error EventCreateWithFlags(Event*, unsigned int) {
-    return Unsupported();
+  static Error EventCreate(Event* event) {
+    return cnrtNotifierCreate(reinterpret_cast<cnrtNotifier_t*>(event));
   }
 
-  static Error EventRecord(Event, Stream) { return Unsupported(); }
+  static Error EventCreateWithFlags(Event* event, unsigned int flags) {
+    return cnrtNotifierCreateWithFlags(reinterpret_cast<cnrtNotifier_t*>(event),
+                                       flags);
+  }
 
-  static Error EventQuery(Event) { return Unsupported(); }
+  static Error EventRecord(Event event, Stream stream) {
+    return cnrtPlaceNotifier(static_cast<cnrtNotifier_t>(event), stream);
+  }
 
-  static Error EventSynchronize(Event) { return Unsupported(); }
+  static Error EventQuery(Event event) {
+    auto status = cnrtQueryNotifier(static_cast<cnrtNotifier_t>(event));
+    return status == cnrtErrorBusy ? kEventNotReady : status;
+  }
 
-  static Error EventDestroy(Event) { return Unsupported(); }
+  static Error EventSynchronize(Event event) {
+    return cnrtWaitNotifier(static_cast<cnrtNotifier_t>(event));
+  }
 
-  static Error EventElapsedTime(float*, Event, Event) { return Unsupported(); }
+  static Error EventDestroy(Event event) {
+    return cnrtNotifierDestroy(static_cast<cnrtNotifier_t>(event));
+  }
+
+  static Error EventElapsedTime(float* ms, Event start, Event end) {
+    return cnrtNotifierElapsedTime(static_cast<cnrtNotifier_t>(start),
+                                   static_cast<cnrtNotifier_t>(end), ms);
+  }
 
   static constexpr auto kStreamCaptureModeGlobal = cnrtQueueCaptureModeGlobal;
 

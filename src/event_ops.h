@@ -1,0 +1,40 @@
+#pragma once
+#include <infini/rt.h>
+
+#include <stdexcept>
+#include <string>
+namespace infini::rt::detail {
+inline void Check(runtime::Error status, const char* operation) {
+  if (status != runtime::kSuccess)
+    throw std::runtime_error(std::string(operation) + ": error=" +
+                             std::to_string(static_cast<long long>(status)));
+}
+
+struct EventOps {
+  runtime::Event create() {
+    runtime::Event event{};
+    Check(runtime::EventCreate(&event), "create completion event");
+    return event;
+  }
+
+  void record(runtime::Event event, runtime::Stream stream) {
+    Check(runtime::EventRecord(event, stream), "record completion event");
+  }
+
+  bool ready(runtime::Event event) {
+    auto status = runtime::EventQuery(event);
+    if (runtime::IsEventNotReady(status)) return false;
+    Check(status, "query completion event");
+    return true;
+  }
+
+  void wait(runtime::Event event) {
+    Check(runtime::EventSynchronize(event), "wait for completion event");
+  }
+
+  void destroy(runtime::Event event) {
+    Check(runtime::EventDestroy(event), "destroy completion event");
+  }
+};
+
+}  // namespace infini::rt::detail

@@ -1,0 +1,91 @@
+# Physical tensors and execution
+
+These C++17 interfaces are opt-in. Include `<infini/rt/execution.h>` for the
+complete example or `<infini/rt/tensor.h>` for storage and views alone.
+
+```cpp
+#include <infini/rt/execution.h>
+#include <utility>
+
+void example() {
+  using namespace infini::rt;
+  Device cpu;
+  Tensor x = Tensor::empty(cpu, {{4, 8}, DataType::kFloat32});
+  auto columns = x.slice(1, 2, 3);
+  const TensorView& borrowed = columns.view();  // shape {4, 3}, strides {8, 1}
+  Resources inputs;
+  inputs.hold(columns, Access::ReadOnly);
+  CompletionQueue queue({cpu, nullptr, 1});
+  queue.submit(std::move(inputs), [&] {
+    // Consume borrowed synchronously here, or enqueue work on the queue stream.
+    (void)borrowed;
+  });
+  queue.drain();
+}
+```
+
+## Storage and layout
+
+- `Storage::allocate` owns an allocation. `Storage::import` needs a real
+  shared owner with a lifetime covering the exported address. Pass the device,
+  accessible capacity in bytes, memory kind and access rights explicitly.
+  The caller guarantees the pointer and memory kind. A new import has its own
+  identity, even at a recycled address. `region(offset, bytes)` narrows bounds
+  and keeps the identity. `retain()` keeps the owner alive.
+- `Tensor::bind` takes a byte offset within that region. Layout strides are
+  signed **element** strides. Empty strides request contiguous order.
+  `inspect_layout` checks arithmetic and returns the extent on either side
+  of the logical origin, including holes. Check alignment and the full extent
+  before using any strided region. A nonzero private format is rejected.
+- Slice, permute, contiguous reshape and broadcast share storage. Broadcasting
+  produces a read-only view. Treat unknown aliasing conservatively. Use
+  `require(Access::ReadWrite)` before writing. Raw pointers and unmodified
+  legacy consumers cannot enforce these restrictions for you.
+- `view()` borrows the cached descriptor. Keep the tensor alive and unchanged
+  while borrowing it. Retaining storage alone protects the data, not a borrowed
+  C++ reference. Use `Allocator` to supply storage or execution workspace.
+  Graph plans, autograd, operator selection and KV policy stay with the caller.
+
+## Execution and completion
+
+An execution context borrows its stream and allocator. Use an explicit stream
+on accelerators and increment the nonzero generation whenever its context or
+stream is replaced. Keep them live until all dependent objects are destroyed.
+Use `capabilities(device)` to check availability and status before submission.
+SDK errors during use remain possible. Check `header_abi == library_abi()` as
+a quick diagnostic. Also verify compiler ABI, build flags and actual SDK versions.
+
+Use one submission thread per queue. Hold **every** buffer, workspace and
+external owner touched by a submission before enqueuing it. The callback runs
+inline. GPU ownership is registered before the callback to cover partial
+submission failures. Do not retry a failed operation on a second path.
+`poll()` seals pending events and collects completed work. `drain()` waits.
+Batch and retained byte thresholds trigger collection and can block. One large
+submission can exceed the byte threshold. Raw shared owners have no byte charge.
+CPU work completes inline. Destruction can quarantine resources if completion
+cannot be established. Log and handle errors from an explicit drain.
+
+For cross-stream access, record a producer event, call the consumer context's
+`wait(event)` and retain the allocation through the final use on **each**
+stream. A shared pointer by itself supplies no execution ordering.
+
+With `INFINI_RT_HAS_GRAPH_API`, capture only supported work on a dedicated
+stream and provide all fixed resources to `CapturedGraph::capture`. Launch
+on the original device, stream and generation. Rebuild when addresses or the
+plan change. There is no automatic pointer patching or eager retry. An
+unconfirmed end of capture requires retiring the affected stream. Graph
+destruction waits for outstanding launches before releasing their owners.
+
+## Legacy consumers
+
+Existing C++ code can keep `<infini/rt.h>` and its original `TensorView`.
+The C entry point is `<infinirt.h>` with its companion `<infinicore.h>`.
+Both interfaces link to the same runtime library. The C interface keeps its
+historical CPU-first thread default and explicit device mapping. Select the
+device explicitly on each mixed C/C++ worker before using either API.
+Check both the return status and output state of `infinirtEventQuery`.
+Only read resource fields indicated by the snapshot mask. The legacy graph
+launch symbol is spelled `infinirtGraphLuanch`.
+
+See [consumer checks](../../tests/compat/README.md) for a Linux ABI comparison
+and isolated runtime replacement tests.

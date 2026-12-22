@@ -55,6 +55,21 @@ struct Runtime<Device::Type::kNvidia>
 
   static constexpr auto DeviceSynchronize = cudaDeviceSynchronize;
 
+  static Error AllocationPendingError() { return cudaPeekAtLastError(); }
+
+  static bool AllocationIsOOM(Error status) {
+    return status == cudaErrorMemoryAllocation;
+  }
+
+  static Error PrepareAllocationRetry(Error status) {
+    if (!AllocationIsOOM(status)) return status;
+    const auto pending = cudaPeekAtLastError();
+    if (pending == kSuccess) return kSuccess;
+    if (pending != status) return pending;
+    const auto consumed = cudaGetLastError();
+    return consumed == status || consumed == kSuccess ? kSuccess : consumed;
+  }
+
   static constexpr auto Malloc = [](auto&&... args) {
     return cudaMalloc(std::forward<decltype(args)>(args)...);
   };

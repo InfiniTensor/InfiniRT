@@ -473,6 +473,37 @@ void TestEventElapsedTime(infini::rt::test::TestContext* context) {
   }
 }
 
+#ifdef WITH_METAX
+void TestMetaXAllocationRecovery(infini::rt::test::TestContext* context) {
+  if (INFINI_RT_TEST_DEVICE_TYPE != infini::rt::Device::Type::kMetax) return;
+  using MetaX = infini::rt::runtime::Runtime<infini::rt::Device::Type::kMetax>;
+  std::size_t free = 0, total = 0;
+  if (!context->Expect(
+          MetaX::MemGetInfo(&free, &total) == mcSuccess && total > 0,
+          "MetaX must report total device memory."))
+    return;
+
+  // A request beyond device capacity exercises OOM without consuming memory.
+  void* ptr = nullptr;
+  auto status = MetaX::Malloc(&ptr, total + 4096);
+  context->ExpectEqual(status, mcErrorMemoryAllocation,
+                       "MetaX must report a recoverable allocation error.");
+  context->ExpectEqual(
+      mcPeekAtLastError(), mcSuccess,
+      "Recoverable allocation failure must not remain pending.");
+  if (ptr) MetaX::Free(ptr);
+
+  ptr = nullptr;
+  if (context->Expect(MetaX::Malloc(&ptr, 4096) == mcSuccess && ptr,
+                      "A small allocation must succeed after the OOM.")) {
+    context->ExpectEqual(MetaX::Memset(ptr, 0, 4096), mcSuccess,
+                         "A device operation must succeed after the OOM.");
+    context->ExpectEqual(MetaX::Free(ptr), mcSuccess,
+                         "The recovery allocation must be freed.");
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -483,6 +514,9 @@ int main() {
   }
 
   TestDevice(&context);
+#ifdef WITH_METAX
+  TestMetaXAllocationRecovery(&context);
+#endif
   TestMallocAndFree(&context);
   TestHostMemory(&context);
   TestAsyncMemory(&context);

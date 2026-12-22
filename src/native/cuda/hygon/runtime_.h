@@ -63,6 +63,21 @@ struct Runtime<Device::Type::kHygon>
     return cudaDeviceSynchronize(std::forward<decltype(args)>(args)...);
   };
 
+  static Error AllocationPendingError() { return cudaPeekAtLastError(); }
+
+  static bool AllocationIsOOM(Error error) {
+    return error == cudaErrorMemoryAllocation;
+  }
+
+  static Error PrepareAllocationRetry(Error error) {
+    if (!AllocationIsOOM(error)) return error;
+    const Error pending = cudaPeekAtLastError();
+    if (pending == kSuccess) return kSuccess;
+    if (pending != error) return pending;
+    const Error consumed = cudaGetLastError();
+    return consumed == kSuccess || consumed == error ? kSuccess : consumed;
+  }
+
   static constexpr auto Malloc = [](auto&&... args) {
     return cudaMalloc(std::forward<decltype(args)>(args)...);
   };

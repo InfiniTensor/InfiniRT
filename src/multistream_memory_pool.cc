@@ -1,0 +1,138 @@
+#include <infini/rt/device_guard.h>
+#include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/reusable_memory_pool.h>
+
+#include <cstdio>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+
+#include "completion_queue.h"
+#include "event_ops.h"
+
+namespace infini::rt {
+namespace {
+
+using detail::EventOps;
+void RequireStream(Device device, runtime::Stream stream) {
+  if (!stream && device.type() != Device::Type::kCpu)
+    throw std::invalid_argument("explicit stream required");
+}
+
+}  // namespace
+
+struct MultiStreamMemoryPool::State {
+  struct Block {
+    explicit Block(State& state) : owner(state) {}
+
+    ~Block() noexcept {
+      if (!data) return;
+      try {
+        owner.pool.deallocate(data);
+      } catch (...) {
+        if (!owner.recycle_failure)
+          owner.recycle_failure = std::current_exception();
+      }
+    }
+
+    State& owner;
+
+    std::byte* data = nullptr;
+
+    std::set<runtime::Stream> streams;
+  };
+
+  explicit State(Device device) : pool(device, false) {}
+
+  void collect(bool wait = false) {
+    if (recycle_failure) std::rethrow_exception(recycle_failure);
+    completion.collect(wait);
+    if (recycle_failure) std::rethrow_exception(recycle_failure);
+  }
+
+  ReusableMemoryPool pool;
+
+  std::mutex mutex;
+
+  std::exception_ptr recycle_failure;
+
+  std::map<std::byte*, std::shared_ptr<Block>> live;
+
+  detail::CompletionQueue<runtime::Stream, runtime::Event,
+                          std::shared_ptr<Block>, EventOps>
+      completion;
+};
+
+MultiStreamMemoryPool::MultiStreamMemoryPool(Device device)
+    : state_(std::make_unique<State>(device)) {}
+
+MultiStreamMemoryPool::~MultiStreamMemoryPool() noexcept {
+  try {
+    if (!state_->live.empty())
+      throw std::logic_error("pool still has live allocations");
+    auto device = state_->pool.device();
+    DeviceGuard guard(device.type(), device.index(), true);
+    state_->collect(true);
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "MultiStreamMemoryPool retains resources: %s\n",
+                 error.what());
+    (void)state_.release();
+  } catch (...) {
+    std::fputs(
+        "MultiStreamMemoryPool retains resources after cleanup failure\n",
+        stderr);
+    (void)state_.release();
+  }
+}
+
+std::byte* MultiStreamMemoryPool::allocate(std::size_t bytes,
+                                           runtime::Stream stream) {
+  if (bytes == 0) return nullptr;
+  auto device = state_->pool.device();
+  RequireStream(device, stream);
+  DeviceGuard guard(device.type(), device.index(), true);
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->collect();
+  auto block = std::make_shared<State::Block>(*state_);
+  block->streams.insert(stream);
+  block->data =
+      state_->pool.allocate(bytes, stream, [&] { state_->collect(true); });
+  state_->live.emplace(block->data, block);
+  return block->data;
+}
+
+void MultiStreamMemoryPool::record_use(std::byte* ptr, runtime::Stream stream) {
+  if (!ptr) return;
+  RequireStream(state_->pool.device(), stream);
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  auto it = state_->live.find(ptr);
+  if (it == state_->live.end())
+    throw std::invalid_argument("allocation is not live in this pool");
+  it->second->streams.insert(stream);
+}
+
+void MultiStreamMemoryPool::release(std::byte* ptr) {
+  if (!ptr) return;
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  auto it = state_->live.find(ptr);
+  if (it == state_->live.end())
+    throw std::invalid_argument("allocation is not live in this pool");
+  const auto& block = it->second;
+  // Retain the live owner if inserting a retirement fails partway through.
+  // Repeating a successful insertion only adds another reference to the block.
+  for (auto stream : block->streams) state_->completion.retire(stream, block);
+  state_->live.erase(it);
+}
+
+void MultiStreamMemoryPool::trim() {
+  auto device = state_->pool.device();
+  DeviceGuard guard(device.type(), device.index(), true);
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->collect(true);
+  state_->pool.trim();
+}
+
+}  // namespace infini::rt

@@ -1,12 +1,17 @@
 #include <infini/rt.h>
+#include <infini/rt/multistream_memory_pool.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include "../src/completion_queue.h"
 #include "test_helper.h"
 
 namespace {
@@ -376,6 +381,113 @@ void TestEventElapsedTime(infini::rt::test::TestContext* context,
   }
 }
 
+struct FakeEvents {
+  std::array<bool, 3> ready{};
+  std::map<int, int> stream;
+  int next = 1;
+  bool fail = false;
+};
+
+struct FakeOps {
+  FakeEvents* events;
+
+  int create() { return events->next++; }
+  void record(int event, int stream) {
+    if (events->fail) throw std::runtime_error("injected record failure");
+    events->stream[event] = stream;
+  }
+  bool ready(int event) { return events->ready.at(events->stream.at(event)); }
+  void wait(int event) {
+    if (!ready(event)) throw std::runtime_error("injected wait failure");
+  }
+  void destroy(int event) { events->stream.erase(event); }
+};
+
+void TestCompletion(infini::rt::test::TestContext& test) {
+  FakeEvents events;
+  infini::rt::detail::CompletionQueue<int, int, std::shared_ptr<int>, FakeOps>
+      queue(FakeOps{&events});
+  auto allocation = std::make_shared<int>(42);
+  std::weak_ptr<int> owner = allocation;
+  queue.retire(1, allocation);
+  queue.retire(2, allocation);
+  allocation.reset();
+  auto independent = std::make_shared<int>(9);
+  std::weak_ptr<int> independent_owner = independent;
+  queue.retire(2, independent);
+  independent.reset();
+  events.ready[2] = true;
+  for (int i = 0; i < 16; ++i) queue.collect();
+  test.Expect(!owner.expired(), "The delayed stream must retain the block.");
+  test.Expect(independent_owner.expired(),
+              "A delayed stream must not stall an independent stream.");
+  events.ready[1] = true;
+  for (int i = 0; i < 16; ++i) queue.collect();
+  test.Expect(owner.expired(), "Both completions must release the block.");
+  queue.collect(true);
+
+  allocation = std::make_shared<int>(7);
+  owner = allocation;
+  queue.retire(1, allocation);
+  allocation.reset();
+  events.fail = true;
+  bool reported = false;
+  try {
+    queue.collect(true);
+  } catch (const std::runtime_error&) {
+    reported = true;
+  }
+  test.Expect(reported && !owner.expired(),
+              "A failed checkpoint must retain the block and report failure.");
+}
+
+void TestPool(infini::rt::test::TestContext* context,
+              infini::rt::Device::Type type, const char* backend_name) {
+  runtime::Stream producer{}, consumer{};
+  if (!CreateStream(context, backend_name, &producer)) return;
+  if (!CreateStream(context, backend_name, &consumer)) {
+    DestroyStream(context, backend_name, producer);
+    return;
+  }
+  runtime::Event ready{};
+  auto expect = [&](runtime::Error status, std::string_view operation) {
+    ExpectSuccess(context, status, Message(backend_name, operation));
+  };
+  try {
+    infini::rt::MultiStreamMemoryPool pool({type, 0});
+    constexpr std::size_t bytes = 256;
+    auto* input = pool.allocate(bytes, producer);
+    auto* output = pool.allocate(bytes, consumer);
+    pool.record_use(input, consumer);
+    expect(runtime::EventCreate(&ready), "create a producer event");
+    expect(runtime::MemsetAsync(input, 0x5a, bytes, producer),
+           "write on producer");
+    expect(runtime::EventRecord(ready, producer), "record producer completion");
+    expect(runtime::StreamWaitEvent(consumer, ready, 0), "wait on consumer");
+    expect(runtime::MemcpyAsync(output, input, bytes,
+                                runtime::kMemcpyDeviceToDevice, consumer),
+           "copy on consumer");
+    pool.release(input);
+    auto* next = pool.allocate(bytes, producer);
+    context->Expect(next != input, "A pending retirement cannot be reused.");
+    pool.release(next);
+    pool.trim();
+    std::array<unsigned char, bytes> result{}, expected{};
+    expected.fill(0x5a);
+    expect(runtime::Memcpy(result.data(), output, bytes,
+                           runtime::kMemcpyDeviceToHost),
+           "read back consumer data");
+    context->Expect(result == expected,
+                    "The consumer must read the original data.");
+    pool.release(output);
+  } catch (const std::exception& error) {
+    context->Expect(false, error.what());
+  }
+  if (ready) expect(runtime::EventDestroy(ready), "destroy producer event");
+  DestroyStream(context, backend_name, consumer);
+  DestroyStream(context, backend_name, producer);
+}
+
 void TestDispatch(infini::rt::test::TestContext* context,
                   infini::rt::Device::Type device_type,
                   const char* backend_name,
@@ -393,12 +505,16 @@ void TestDispatch(infini::rt::test::TestContext* context,
   TestEvent(context, backend_name, expectations);
   TestStreamWaitEvent(context, backend_name, expectations);
   TestEventElapsedTime(context, backend_name, expectations);
+  if (expectations.event && expectations.stream_wait_event &&
+      expectations.memset_async && expectations.async_memcpy)
+    TestPool(context, device_type, backend_name);
 }
 
 }  // namespace
 
 int main() {
   infini::rt::test::TestContext context;
+  TestCompletion(context);
 
 #if defined(INFINI_RT_TEST_WITH_CPU)
   TestDispatch(&context, infini::rt::Device::Type::kCpu, "CPU",
@@ -442,12 +558,12 @@ int main() {
 
 #if defined(INFINI_RT_TEST_WITH_CAMBRICON)
   TestDispatch(&context, infini::rt::Device::Type::kCambricon, "CAMBRICON",
-               {true, false, false, false, true, false, false, false});
+               {true, false, false, true, true, true, true, true});
 #endif
 
 #if defined(INFINI_RT_TEST_WITH_ASCEND)
   TestDispatch(&context, infini::rt::Device::Type::kAscend, "ASCEND",
-               {true, false, false, false, true, false, false, false});
+               {true, false, false, true, true, true, true, true});
 #endif
 
   return context.ExitCode();

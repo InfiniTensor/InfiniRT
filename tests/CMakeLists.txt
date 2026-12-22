@@ -40,6 +40,12 @@ function(add_infini_rt_backend_graph_test backend device_type supports_graph_cap
 endfunction()
 
 add_infini_rt_test(test_smoke test_smoke.cc)
+if(WITH_CPU)
+    enable_language(C)
+    add_infini_rt_test(test_legacy test_legacy.c)
+    set_target_properties(test_legacy PROPERTIES LINKER_LANGUAGE CXX C_STANDARD 11)
+    add_infini_rt_test(test_managed test_managed.cc)
+endif()
 
 # The public-header generator runs at configure time (root CMakeLists.txt);
 # this test exercises its output without a device backend.
@@ -147,7 +153,7 @@ if(WITH_CAMBRICON)
     add_infini_rt_backend_runtime_test(
         CAMBRICON infini::rt::Device::Type::kCambricon
         infini/rt/cambricon/runtime_.h
-        1 0 0 0 1 0 0 0)
+        1 0 0 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
         CAMBRICON infini::rt::Device::Type::kCambricon 1)
 endif()
@@ -157,7 +163,7 @@ if(WITH_ASCEND)
     add_infini_rt_backend_runtime_test(
         ASCEND infini::rt::Device::Type::kAscend
         infini/rt/ascend/runtime_.h
-        1 0 0 0 1 0 0 0)
+        1 0 0 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
         ASCEND infini::rt::Device::Type::kAscend 1)
 endif()

@@ -57,6 +57,25 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto DeviceSynchronize = aclrtSynchronizeDevice;
 
+  static Error AllocationPendingError() { return kSuccess; }
+
+  static bool AllocationIsOOM(Error error) {
+    return error == ACL_ERROR_RT_DEVICE_OOM;
+  }
+
+  static Error PrepareAllocationRetry(Error error) {
+    return AllocationIsOOM(error) ? kSuccess : error;
+  }
+
+  // Qualify the ambiguous allocator status only with same-device capacity data.
+  static Error PrepareAllocationRetry(Error error, std::size_t requested) {
+    if (AllocationIsOOM(error)) return PrepareAllocationRetry(error);
+    if (error != ACL_ERROR_RT_MEMORY_ALLOCATION || requested == 0) return error;
+    std::size_t free = 0, total = 0;
+    if (MemGetInfo(&free, &total) != kSuccess) return error;
+    return free < requested && requested <= total ? kSuccess : error;
+  }
+
   static constexpr auto Malloc = [](void** ptr, std::size_t size) {
     return aclrtMalloc(ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
   };
@@ -73,7 +92,9 @@ struct Runtime<Device::Type::kAscend>
 
   static Error FreeAsync(void*, Stream) { return Unsupported(); }
 
-  static Error MemGetInfo(std::size_t*, std::size_t*) { return Unsupported(); }
+  static Error MemGetInfo(std::size_t* free, std::size_t* total) {
+    return aclrtGetMemInfo(ACL_HBM_MEM, free, total);
+  }
 
   static constexpr auto Memcpy = [](void* dst, const void* src,
                                     std::size_t count, aclrtMemcpyKind kind) {
@@ -109,25 +130,52 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto StreamSynchronize = aclrtSynchronizeStream;
 
-  static Error StreamWaitEvent(Stream, Event, unsigned int) {
-    return Unsupported();
+  // A private completion sentinel; real ACL failures pass through unchanged.
+  static constexpr Error kEventNotReady = static_cast<Error>(-18766);
+
+  static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
+    if (flags != 0) return Unsupported();
+    return aclrtStreamWaitEvent(stream, static_cast<aclrtEvent>(event));
   }
 
-  static Error EventCreate(Event*) { return Unsupported(); }
-
-  static Error EventCreateWithFlags(Event*, unsigned int) {
-    return Unsupported();
+  static Error EventCreate(Event* event) {
+    return aclrtCreateEventExWithFlag(reinterpret_cast<aclrtEvent*>(event),
+                                      ACL_EVENT_SYNC);
   }
 
-  static Error EventRecord(Event, Stream) { return Unsupported(); }
+  // The portable interface accepts backend-native flags; flag 0 selects the
+  // completion-only default. CUDA flag values must not be forwarded here.
+  static Error EventCreateWithFlags(Event* event, unsigned int flags) {
+    if (flags == 0) return EventCreate(event);
+    return aclrtCreateEventExWithFlag(reinterpret_cast<aclrtEvent*>(event),
+                                      flags);
+  }
 
-  static Error EventQuery(Event) { return Unsupported(); }
+  static Error EventRecord(Event event, Stream stream) {
+    return aclrtRecordEvent(static_cast<aclrtEvent>(event), stream);
+  }
 
-  static Error EventSynchronize(Event) { return Unsupported(); }
+  static Error EventQuery(Event event) {
+    aclrtEventRecordedStatus completion = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+    auto status =
+        aclrtQueryEventStatus(static_cast<aclrtEvent>(event), &completion);
+    if (status != kSuccess) return status;
+    return completion == ACL_EVENT_RECORDED_STATUS_COMPLETE ? kSuccess
+                                                            : kEventNotReady;
+  }
 
-  static Error EventDestroy(Event) { return Unsupported(); }
+  static Error EventSynchronize(Event event) {
+    return aclrtSynchronizeEvent(static_cast<aclrtEvent>(event));
+  }
 
-  static Error EventElapsedTime(float*, Event, Event) { return Unsupported(); }
+  static Error EventDestroy(Event event) {
+    return aclrtDestroyEvent(static_cast<aclrtEvent>(event));
+  }
+
+  static Error EventElapsedTime(float* ms, Event start, Event end) {
+    return aclrtEventElapsedTime(ms, static_cast<aclrtEvent>(start),
+                                 static_cast<aclrtEvent>(end));
+  }
 
   static constexpr StreamCaptureMode kStreamCaptureModeGlobal = 0;
 
@@ -190,6 +238,8 @@ struct Runtime<Device::Type::kAscend>
   }
 
   // Task updates are optional even when whole-graph capture is available.
+  static bool SupportsGraphCapture() { return GraphApi().Available(); }
+
   static bool SupportsGraphTaskUpdate() {
     return GraphApi().TaskUpdateAvailable();
   }

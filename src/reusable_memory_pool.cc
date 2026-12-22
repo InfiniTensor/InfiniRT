@@ -32,7 +32,86 @@ std::size_t align_up(std::size_t size, std::size_t alignment) {
     throw std::length_error("allocator request exceeds addressable size");
   return (size + alignment - 1) / alignment * alignment;
 }
+// Optional native policies stay in InfiniRT. Unqualified backends fail closed.
+template <class Native, class = void>
+struct AllocationPolicy {
+  runtime::Error pending() const { return runtime::kSuccess; }
+
+  runtime::Error retry(runtime::Error status, std::size_t) const {
+    return status;
+  }
+};
+
+template <class Native>
+struct AllocationPolicy<
+    Native, std::void_t<decltype(Native::AllocationPendingError()),
+                        decltype(Native::AllocationIsOOM(
+                            std::declval<typename Native::Error>())),
+                        decltype(Native::PrepareAllocationRetry(
+                            std::declval<typename Native::Error>()))>> {
+  runtime::Error pending() const {
+    return static_cast<runtime::Error>(Native::AllocationPendingError());
+  }
+
+  template <class T>
+  static auto retry_native(typename T::Error status, std::size_t requested, int)
+      -> decltype(T::PrepareAllocationRetry(status, requested),
+                  runtime::Error{}) {
+    return static_cast<runtime::Error>(
+        T::PrepareAllocationRetry(status, requested));
+  }
+
+  template <class T>
+  static runtime::Error retry_native(typename T::Error status, std::size_t,
+                                     long) {
+    return T::AllocationIsOOM(status)
+               ? static_cast<runtime::Error>(T::PrepareAllocationRetry(status))
+               : static_cast<runtime::Error>(status);
+  }
+
+  runtime::Error retry(runtime::Error status, std::size_t requested) const {
+    return retry_native<Native>(static_cast<typename Native::Error>(status),
+                                requested, 0);
+  }
+};
+
+template <class Fn>
+runtime::Error allocation_policy(Device::Type device, Fn&& fn,
+                                 runtime::Error fallback) {
+#define INFINI_RT_ALLOCATION_POLICY_CASE(type) \
+  case Device::Type::type:                     \
+    return fn(AllocationPolicy<runtime::Runtime<Device::Type::type>>{});
+  switch (device) {
+#if defined(WITH_CPU)
+    INFINI_RT_ALLOCATION_POLICY_CASE(kCpu)
+#endif
+#if defined(WITH_NVIDIA)
+    INFINI_RT_ALLOCATION_POLICY_CASE(kNvidia)
+#endif
+#if defined(WITH_ASCEND)
+    INFINI_RT_ALLOCATION_POLICY_CASE(kAscend)
+#endif
+#if defined(WITH_CAMBRICON)
+    INFINI_RT_ALLOCATION_POLICY_CASE(kCambricon)
+#endif
+#if defined(WITH_METAX)
+    INFINI_RT_ALLOCATION_POLICY_CASE(kMetax)
+#endif
+#if defined(WITH_HYGON)
+    INFINI_RT_ALLOCATION_POLICY_CASE(kHygon)
+#endif
+    default:
+      return fallback;
+  }
+#undef INFINI_RT_ALLOCATION_POLICY_CASE
+}
 }  // namespace
+
+struct Exhausted : std::runtime_error {
+  explicit Exhausted(runtime::Error status)
+      : std::runtime_error("pool out of memory, status=" +
+                           std::to_string(static_cast<long long>(status))) {}
+};
 
 struct ReusableMemoryPool::State {
   struct Block {
@@ -54,6 +133,7 @@ struct ReusableMemoryPool::State {
   runtime::Stream stream_ = nullptr;
   runtime::Stream allocation_stream_ = nullptr;
   bool pinned_mode_ = false;
+  bool recovering_ = false;
   std::thread::id pin_owner_;
   uint64_t capture_generation_ = 0;
   std::vector<SizeClass> size_classes_;
@@ -63,7 +143,7 @@ struct ReusableMemoryPool::State {
   std::unordered_set<Block*> capture_frozen_block_set_;
   std::mutex mutex_;
 
-  explicit State(Device device) : device_(device) {
+  State(Device device, bool stream_ordered_growth) : device_(device) {
     size_classes_ = {
         {32 * 1024, {}},         {256 * 1024, {}},       {1 * 1024 * 1024, {}},
         {2 * 1024 * 1024, {}},   {4 * 1024 * 1024, {}},  {8 * 1024 * 1024, {}},
@@ -78,8 +158,8 @@ struct ReusableMemoryPool::State {
       stream_ = nullptr;
     }
     check(status, "create pool stream");
-    allocation_stream_ =
-        device_.type() == Device::Type::kNvidia ? stream_ : nullptr;
+    if (stream_ordered_growth && device_.type() == Device::Type::kNvidia)
+      allocation_stream_ = stream_;
   }
 
   runtime::Error allocate_block_(void** ptr, std::size_t size) {
@@ -96,9 +176,21 @@ struct ReusableMemoryPool::State {
             "before capture");
     }
 #endif
-    return allocation_stream_ != nullptr
-               ? runtime::MallocAsync(ptr, size, allocation_stream_)
-               : runtime::Malloc(ptr, size);
+    check(allocation_policy(
+              device_.type(), [](auto p) { return p.pending(); },
+              runtime::kSuccess),
+          "pending error before allocation");
+    const auto e = allocation_stream_
+                       ? runtime::MallocAsync(ptr, size, allocation_stream_)
+                       : runtime::Malloc(ptr, size);
+    if (e == runtime::kSuccess || *ptr) return e;
+    auto retry = allocation_policy(
+        device_.type(), [&](auto p) { return p.retry(e, size); }, e);
+    if (retry == runtime::kSuccess) {
+      if (pinned_mode_ || recovering_) return e;
+      throw Exhausted(e);
+    }
+    return retry;
   }
   runtime::Error free_block_(void* ptr) {
     return allocation_stream_ != nullptr
@@ -303,7 +395,10 @@ ReusableMemoryPool::PinLease::PinLease(std::shared_ptr<PinState> state) noexcept
     : state_(std::move(state)) {}
 ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
 ReusableMemoryPool::ReusableMemoryPool(Device device)
-    : state_(std::make_shared<State>(device)) {}
+    : ReusableMemoryPool(device, true) {}
+ReusableMemoryPool::ReusableMemoryPool(Device device,
+                                       bool stream_ordered_growth)
+    : state_(std::make_shared<State>(device, stream_ordered_growth)) {}
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
@@ -315,13 +410,104 @@ std::byte* ReusableMemoryPool::allocate_exact(std::size_t size) {
   DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
   return state_->allocate_impl_(size, true);
 }
+std::byte* ReusableMemoryPool::allocate(std::size_t size,
+                                        runtime::Stream consumer) {
+  return allocate(size, consumer, {});
+}
+std::byte* ReusableMemoryPool::allocate(std::size_t size,
+                                        runtime::Stream consumer,
+                                        const MemoryPressureHandler& reclaim) {
+  DeviceGuard guard(device().type(), device().index(), true);
+  auto check_detached = [&] {
+#if defined(WITH_NVIDIA)
+    if (device().type() == Device::Type::kNvidia) {
+      for (auto s : {stream(), consumer}) {
+        cudaStreamCaptureStatus capture;
+        check(cudaStreamIsCapturing(s, &capture), "query capture");
+        if (capture != cudaStreamCaptureStatusNone)
+          throw std::logic_error("consumer allocation during capture");
+      }
+    }
+#endif
+  };
+  if (consumer != stream()) check_detached();
+  std::byte* ptr = nullptr;
+  try {
+    ptr = state_->allocate_impl_(size, false);
+  } catch (const Exhausted&) {
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex_);
+      if (state_->recovering_ || state_->pinned_mode_) throw;
+      state_->recovering_ = true;
+    }
+    struct Reset {
+      State& state;
+      ~Reset() {
+        std::lock_guard<std::mutex> lock(state.mutex_);
+        state.recovering_ = false;
+      }
+    } reset{*state_};
+    check_detached();
+    if (reclaim) reclaim();
+    DeviceGuard restore(device().type(), device().index(), true);
+    check(allocation_policy(
+              device().type(), [](auto p) { return p.pending(); },
+              runtime::kSuccess),
+          "pending error after reclaim");
+    check_detached();
+    trim();
+    ptr = state_->allocate_impl_(size, false);
+  }
+  if (ptr && state_->allocation_stream_ && consumer != stream()) {
+    runtime::Event ready = nullptr;
+    try {
+      check(runtime::EventCreate(&ready), "allocation readiness");
+      check(runtime::EventRecord(ready, stream()), "record allocation");
+      check(runtime::StreamWaitEvent(consumer, ready, 0),
+            "wait for allocation");
+      check(runtime::EventDestroy(std::exchange(ready, nullptr)),
+            "destroy readiness event");
+    } catch (...) {
+      if (ready)
+        warn(runtime::EventDestroy(ready), "destroy allocation readiness");
+      deallocate(ptr);
+      throw;
+    }
+  }
+  return ptr;
+}
+
+bool ReusableMemoryPool::can_reuse_queued(
+    std::byte* ptr, runtime::Stream s,
+    const runtime::GraphContext& created) const {
+  if (!ptr || !s || s != stream() || runtime_device_type() != device().type() ||
+      !created.matches(runtime::CurrentGraphContext(s)))
+    return false;
+#if defined(WITH_NVIDIA)
+  if (device().type() != Device::Type::kNvidia) return false;
+  cudaStreamCaptureStatus capture;
+  if (cudaStreamIsCapturing(s, &capture) != cudaSuccess ||
+      capture != cudaStreamCaptureStatusNone)
+    return false;
+#else
+  return false;
+#endif
+  std::lock_guard<std::mutex> lock(state_->mutex_);
+  auto it = state_->all_blocks_.find(ptr);
+  if (state_->pinned_mode_ || state_->recovering_ ||
+      it == state_->all_blocks_.end())
+    return false;
+  const auto& b = *it->second;
+  return b.in_use && b.use_count == 1 && !b.pin_count &&
+         b.kind != State::Block::Kind::Exact;
+}
 void ReusableMemoryPool::deallocate(std::byte* ptr) { state_->deallocate(ptr); }
 std::size_t ReusableMemoryPool::retain_allocation(void* ptr) {
   return state_->retain_allocation(ptr);
 }
 void ReusableMemoryPool::begin_pin_mode() {
   std::lock_guard<std::mutex> lock(state_->mutex_);
-  if (state_->pinned_mode_)
+  if (state_->pinned_mode_ || state_->recovering_)
     throw std::runtime_error("allocator graph capture is already active");
   if (!state_->capture_frozen_blocks_.empty() ||
       !state_->capture_frozen_block_set_.empty())
@@ -393,9 +579,10 @@ void ReusableMemoryPool::trim() {
   for (auto& cls : state_->size_classes_) {
     for (auto it = cls.free_blocks.begin(); it != cls.free_blocks.end();) {
       if ((*it)->pin_count == 0) {
-        check(state_->free_block_((*it)->ptr), "trim size-class block");
-        state_->all_blocks_.erase((*it)->ptr);
+        auto block = *it;
         it = cls.free_blocks.erase(it);
+        state_->all_blocks_.erase(block->ptr);
+        check(state_->free_block_(block->ptr), "trim size-class block");
       } else
         ++it;
     }
@@ -403,9 +590,10 @@ void ReusableMemoryPool::trim() {
   for (auto it = state_->large_blocks_.begin();
        it != state_->large_blocks_.end();) {
     if ((*it)->pin_count == 0 && !(*it)->in_use) {
-      check(state_->free_block_((*it)->ptr), "trim large/exact block");
-      state_->all_blocks_.erase((*it)->ptr);
+      auto block = *it;
       it = state_->large_blocks_.erase(it);
+      state_->all_blocks_.erase(block->ptr);
+      check(state_->free_block_(block->ptr), "trim large/exact block");
     } else
       ++it;
   }

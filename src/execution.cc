@@ -1,0 +1,264 @@
+#include <infini/rt/device_guard.h>
+#include <infini/rt/execution.h>
+
+#include <thread>
+
+#include "completion_queue.h"
+#include "event_ops.h"
+
+namespace infini::rt {
+namespace {
+using Type = Device::Type;
+using detail::Check;
+namespace r = runtime;
+template <Type... T>
+bool enabled(Type type, List<T...>) {
+  return ((type == T && DeviceEnabled<T>::value) || ...);
+}
+void validate(const ExecutionContext& c) {
+  if (!c.generation || (!c.stream && c.device.type() != Type::kCpu))
+    throw std::invalid_argument(
+        "explicit stream and nonzero generation required");
+}
+}  // namespace
+AbiInfo library_abi() noexcept { return header_abi; }
+
+Capabilities capabilities(Device device) {
+  Capabilities out;
+  auto type = device.type();
+  out.compiled = enabled(type, AllDeviceTypes{});
+  if (!out.compiled) return out;
+  int n = 0;
+  out.status = r::GetDeviceCount(type, &n);
+  out.runtime_available = out.status == r::kSuccess;
+  if (!out.runtime_available || device.index() < 0 || device.index() >= n)
+    return out;
+  DeviceGuard guard(type, device.index());
+  if (!guard.active()) return out;
+  out.device_available = true;
+  out.device_synchronize = r::IsDeviceSynchronizeSupported();
+  out.events = true;
+  out.memory_info = type != Type::kKunlun;
+#ifdef _WIN32
+  if (type == Type::kCpu) out.memory_info = false;
+#endif
+  out.async_allocation = type == Type::kMetax || type == Type::kHygon ||
+                         type == Type::kIluvatar || type == Type::kMars ||
+                         type == Type::kThead;
+#ifdef INFINI_RT_HAS_GRAPH_API
+  out.graph = type != Type::kCpu && type != Type::kKunlun;
+#endif
+#ifdef WITH_NVIDIA
+  if (type == Type::kNvidia) {
+    int pools = 0, priority = 0;
+    out.status = cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported,
+                                        device.index());
+    out.async_allocation = out.status == r::kSuccess && pools;
+    if (out.status == r::kSuccess)
+      out.status = cudaDeviceGetAttribute(
+          &priority, cudaDevAttrStreamPrioritiesSupported, device.index());
+    out.stream_priority = out.status == r::kSuccess && priority;
+  }
+#endif
+#ifdef WITH_ASCEND
+  if (type == Type::kAscend) {
+    out.graph = r::Runtime<Type::kAscend>::SupportsGraphCapture();
+    out.graph_task_update =
+        out.graph && r::Runtime<Type::kAscend>::SupportsGraphTaskUpdate();
+  }
+#endif
+  return out;
+}
+
+Storage ExecutionContext::workspace(std::size_t bytes,
+                                    std::size_t alignment) const {
+  validate(*this);
+  auto s = allocator ? allocator->allocate(device, bytes)
+                     : Storage::allocate(device, bytes);
+  if (s.device() != device || s.capacity() < bytes ||
+      !aligned(s.data(), alignment) || s.access() != Access::ReadWrite)
+    throw std::invalid_argument("workspace contract");
+  return s.region(0, bytes);
+}
+void ExecutionContext::wait(r::Event producer) const {
+  validate(*this);
+  if (!producer) throw std::invalid_argument("missing producer event");
+  DeviceGuard guard(device.type(), device.index(), true);
+  Check(r::StreamWaitEvent(stream, producer, 0), "stream dependency");
+}
+void Resources::hold(std::shared_ptr<void> owner) {
+  if (!owner.use_count()) throw std::invalid_argument("missing owner");
+  owners_.push_back(std::move(owner));
+}
+void Resources::hold(const Storage& s) {
+  if (s.capacity() > SIZE_MAX - bytes_)
+    throw std::length_error("retention byte count");
+  devices_.push_back(s.device());
+  hold(s.retain());
+  bytes_ += s.capacity();
+}
+void Resources::hold(const Tensor& t, Access a) {
+  t.require(a);
+  hold(t.storage());
+}
+void Resources::validate(Device d) const {
+  for (auto device : devices_)
+    if (device != d) throw std::invalid_argument("storage device mismatch");
+}
+
+struct CompletionQueue::State {
+  State(ExecutionContext c, std::size_t n, std::size_t b)
+      : ctx(c), max_batches(n), max_bytes(b) {}
+  ExecutionContext ctx;
+  std::size_t max_batches, max_bytes;
+  std::thread::id thread = std::this_thread::get_id();
+  bool busy = false;
+  std::size_t count = 0, bytes = 0;
+  struct Entry {
+    State& state;
+    Resources resources;
+    Entry(State& s, Resources&& r) : state(s), resources(std::move(r)) {
+      ++state.count;
+      state.bytes += resources.bytes_;
+    }
+    ~Entry() {
+      --state.count;
+      state.bytes -= resources.bytes_;
+    }
+  };
+  detail::CompletionQueue<r::Stream, r::Event, std::shared_ptr<Entry>,
+                          detail::EventOps>
+      queue;
+  struct Scope {
+    State& s;
+    explicit Scope(State& x) : s(x) {
+      if (s.thread != std::this_thread::get_id() || s.busy)
+        throw std::logic_error("wrong thread or reentrant submission");
+      s.busy = true;
+    }
+    ~Scope() { s.busy = false; }
+  };
+};
+CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
+                                 std::size_t bytes) {
+  validate(ctx);
+  if (!batches || !bytes || !capabilities(ctx.device).events)
+    throw std::invalid_argument("completion queue unavailable");
+  state_.reset(new State{ctx, batches, bytes});
+}
+void CompletionQueue::submit(Resources resources,
+                             const std::function<void()>& work) {
+  auto& s = *state_;
+  State::Scope scope(s);
+  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  resources.validate(s.ctx.device);
+  s.queue.check();
+  if (s.ctx.device.type() != Type::kCpu && !resources.owners_.empty()) {
+    auto pressure = [&] {
+      return s.count >= s.max_batches || s.bytes >= s.max_bytes ||
+             resources.bytes_ > s.max_bytes - s.bytes;
+    };
+    s.queue.collect(false, pressure());
+    if (s.count && pressure()) s.queue.collect(true);
+    // No event is sealed until the next poll. The scope excludes nested
+    // polling during submission, even if the user callback throws.
+    s.queue.retire(s.ctx.stream,
+                   std::make_shared<State::Entry>(s, std::move(resources)));
+  }
+  work();
+}
+void CompletionQueue::poll() {
+  auto& s = *state_;
+  State::Scope scope(s);
+  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  s.queue.collect(false, true);
+}
+void CompletionQueue::drain() {
+  auto& s = *state_;
+  State::Scope scope(s);
+  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  s.queue.collect(true);
+}
+CompletionQueue::~CompletionQueue() noexcept {
+  try {
+    drain();
+  } catch (...) {
+    std::fputs("InfiniRT completion unknown, resources quarantined\n", stderr);
+    (void)state_.release();
+  }
+}
+
+#ifdef INFINI_RT_HAS_GRAPH_API
+struct CapturedGraph::State {
+  ExecutionContext ctx;
+  Resources resources;
+  r::GraphContext native = r::CurrentGraphContext(ctx.stream);
+  r::Graph graph = nullptr;
+  r::GraphExec exec = nullptr;
+  bool submitted = false, failed = false;
+  ~State() {
+    if (exec && r::GraphExecDestroy(exec) != r::kSuccess)
+      std::fputs("InfiniRT graph executable destruction failed\n", stderr);
+    if (graph && r::GraphDestroy(graph) != r::kSuccess)
+      std::fputs("InfiniRT graph destruction failed\n", stderr);
+  }
+};
+CapturedGraph::CapturedGraph(std::unique_ptr<State> s) : state_(std::move(s)) {}
+CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
+                                     const std::function<void()>& record) {
+  validate(c);
+  resources.validate(c.device);
+  if (!capabilities(c.device).graph)
+    throw std::invalid_argument("graph capture unsupported");
+  DeviceGuard guard(c.device.type(), c.device.index(), true);
+  std::unique_ptr<State> state(new State{c, std::move(resources)});
+  if (c.device.type() == Type::kNvidia && !state->native.valid())
+    throw std::invalid_argument("foreign stream context");
+  Check(r::StreamBeginCapture(
+            c.stream, r::StreamCaptureMode::kStreamCaptureModeThreadLocal),
+        "begin capture");
+  std::exception_ptr error;
+  try {
+    record();
+  } catch (...) {
+    error = std::current_exception();
+  }
+  auto end = r::StreamEndCaptureChecked(c.stream);
+  state->graph = end.graph;
+  if (end.state != r::CaptureState::Detached) {
+    (void)state.release();
+    throw std::runtime_error(
+        "unconfirmed capture end, stream and resources quarantined");
+  }
+  if (error) std::rethrow_exception(error);
+  Check(end.status, "end capture");
+  if (!state->graph) throw std::runtime_error("capture returned no graph");
+  Check(r::GraphInstantiate(&state->exec, state->graph), "instantiate graph");
+  return CapturedGraph(std::move(state));
+}
+void CapturedGraph::launch(const ExecutionContext& c) {
+  auto& s = *state_;
+  if (s.failed || c.device != s.ctx.device || c.stream != s.ctx.stream ||
+      c.generation != s.ctx.generation)
+    throw std::logic_error("stale graph context");
+  DeviceGuard guard(c.device.type(), c.device.index(), true);
+  if (s.native.valid() && !s.native.matches(r::CurrentGraphContext(c.stream)))
+    throw std::logic_error("foreign graph context");
+  s.submitted = true;
+  s.failed = true;
+  Check(r::GraphLaunch(s.exec, c.stream), "launch graph");
+  s.failed = false;
+}
+CapturedGraph::~CapturedGraph() noexcept {
+  auto& s = *state_;
+  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index());
+  if (!guard.active() ||
+      (s.submitted && r::StreamSynchronize(s.ctx.stream) != r::kSuccess)) {
+    std::fputs("InfiniRT graph completion unknown, resources quarantined\n",
+               stderr);
+    (void)state_.release();
+  } else
+    state_.reset();
+}
+#endif
+}  // namespace infini::rt

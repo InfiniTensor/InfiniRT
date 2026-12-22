@@ -40,8 +40,24 @@ struct Runtime<Device::Type::kMetax>
 
   static constexpr auto DeviceSynchronize = mcDeviceSynchronize;
 
+  static Error AllocationPendingError() { return mcPeekAtLastError(); }
+
+  // MACA also reports a bad context as mcErrorMemoryAllocation.
+  static bool AllocationIsOOM(Error) { return false; }
+
+  static Error PrepareAllocationRetry(Error error) { return error; }
+
   static constexpr auto Malloc = [](auto&&... args) {
-    return mcMalloc(std::forward<decltype(args)>(args)...);
+    // Preserve earlier asynchronous failures. Only consume the sticky error
+    // produced by this synchronous, recoverable allocation failure.
+    auto prior = mcPeekAtLastError();
+    if (prior != mcSuccess) return prior;
+    auto status = mcMalloc(std::forward<decltype(args)>(args)...);
+    if (status == mcErrorMemoryAllocation) {
+      auto pending = mcGetLastError();
+      if (pending != mcSuccess && pending != status) return pending;
+    }
+    return status;
   };
 
   static constexpr auto MallocHost = [](auto&&... args) {

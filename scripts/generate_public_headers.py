@@ -191,6 +191,7 @@ def _write_generated_header(include_root, source_root, devices):
     )
     graph_declarations = (
         """
+#define INFINI_RT_HAS_GRAPH_API 1
 using Graph = void*;
 
 using GraphExec = void*;
@@ -705,6 +706,7 @@ auto RuntimeStreamCaptureMode(StreamCaptureMode mode) {
     )
     set_device_type_cases = "\n".join(
         f"""    case {_DEVICE_TYPES[device]}:
+      selected_ = true;
       runtime_device_type_ = device_type;
       return;"""
         for device in devices
@@ -722,10 +724,19 @@ auto RuntimeStreamCaptureMode(StreamCaptureMode mode) {
 namespace infini::rt {{
 namespace {{
 
+thread_local bool selected_ = false;
 thread_local Device::Type runtime_device_type_ =
     runtime::generated_detail::kDefaultDeviceType;
 
 }}  // namespace
+
+// The historical C entry point defaults to CPU until a device is selected.
+Device::Type legacy_device_type() {{
+#ifdef WITH_CPU
+  if (!selected_) set_runtime_device_type(Device::Type::kCpu);
+#endif
+  return runtime_device_type_;
+}}
 
 void set_runtime_device_type(Device::Type device_type) {{
   switch (device_type) {{

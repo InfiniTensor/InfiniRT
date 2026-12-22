@@ -39,8 +39,8 @@ Current backend capabilities are:
 | Mars | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Moore | Yes | Yes | No | Yes | Yes | Yes | Yes |
 | Hygon | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Cambricon | Yes | No | No | No | Yes | No | Yes |
-| Ascend | Yes | No | No | No | Yes | No | Yes* |
+| Cambricon | Yes | No | No | Yes | Yes | Yes | Yes |
+| Ascend | Yes | No | No | Yes | Yes | Yes | Yes* |
 | T-Head | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 
 Treat a non-`kSuccess` status as the portable way to detect unsupported

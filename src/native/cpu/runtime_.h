@@ -27,6 +27,16 @@ struct Runtime<Device::Type::kCpu> : RuntimeBase<Runtime<Device::Type::kCpu>> {
 
   static constexpr Error kErrorMemoryAllocation = 2;
 
+  static Error AllocationPendingError() { return kSuccess; }
+
+  static bool AllocationIsOOM(Error status) {
+    return status == kErrorMemoryAllocation;
+  }
+
+  static Error PrepareAllocationRetry(Error status) {
+    return AllocationIsOOM(status) ? kSuccess : status;
+  }
+
   static Error SetDevice(int device) {
     if (device != 0) {
       return kErrorInvalidValue;
