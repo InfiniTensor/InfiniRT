@@ -47,6 +47,14 @@ which have different semantics from updating a group of captured tasks.
   another device's memory. Pair all producer and consumer dependencies
   explicitly before ending a multi-stream capture.
 
+On DTK 26.04, concurrent graph replay on a blocking stream after an event
+wait can read the prior iteration's data, including through the native API.
+InfiniRT records a trailing device event for graph launches on streams that
+have used `StreamWaitEvent`. This adds event work on those streams, without
+waiting on the host. Keep waits, graph launches and stream destruction on
+the InfiniRT API so it can track the dependency. An external wait submitted
+directly to the SDK is invisible to this tracking.
+
 ## Capture, updates and recovery
 
 - `StreamGetCaptureState` distinguishes Detached, Active, Invalidated and

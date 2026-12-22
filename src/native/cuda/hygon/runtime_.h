@@ -1,6 +1,10 @@
 #ifndef INFINI_RT_HYGON_RUNTIME__H_
 #define INFINI_RT_HYGON_RUNTIME__H_
 
+#include <atomic>
+#include <mutex>
+#include <new>
+#include <unordered_set>
 #include <utility>
 
 // clang-format off
@@ -206,16 +210,66 @@ struct Runtime<Device::Type::kHygon>
     return cudaStreamCreate(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto StreamDestroy = [](auto&&... args) {
-    return cudaStreamDestroy(std::forward<decltype(args)>(args)...);
+ private:
+  // A stream can be handed to another host thread between wait and launch.
+  // Remember its use until destruction, including waits before capture.
+  struct WaitedStreams {
+    std::atomic<bool> any{false};
+    std::mutex mutex;
+    std::unordered_set<Stream> streams;
+    bool all = false;
+
+    void remember(Stream stream) {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!all) {
+        try {
+          streams.insert(stream);
+        } catch (const std::bad_alloc&) {
+          // A successful device wait must never lose its ordering guarantee.
+          all = true;
+        }
+      }
+      any.store(true);
+    }
+    bool needed(Stream stream) {
+      if (!any.load()) return false;
+      std::lock_guard<std::mutex> lock(mutex);
+      return all || streams.count(stream);
+    }
+    void forget(Stream stream) {
+      if (!any.load()) return;
+      std::lock_guard<std::mutex> lock(mutex);
+      streams.erase(stream);
+      any.store(all || !streams.empty());
+    }
+  };
+
+  static WaitedStreams* Waits() {
+    // Other static owners may destroy streams during process teardown.
+    static auto* waited = new (std::nothrow) WaitedStreams;
+    return waited;
+  }
+
+ public:
+  static constexpr auto StreamDestroy = [](Stream stream) {
+    auto* waits = Waits();
+    if (waits) waits->forget(stream);
+    const auto status = cudaStreamDestroy(stream);
+    if (status != kSuccess && waits) waits->remember(stream);
+    return status;
   };
 
   static constexpr auto StreamSynchronize = [](auto&&... args) {
     return cudaStreamSynchronize(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto StreamWaitEvent = [](auto&&... args) {
-    return cudaStreamWaitEvent(std::forward<decltype(args)>(args)...);
+  static constexpr auto StreamWaitEvent = [](Stream stream, Event event,
+                                             unsigned flags = 0) {
+    const auto e = cudaStreamWaitEvent(stream, event, flags);
+    if (e == kSuccess) {
+      if (auto* waits = Waits()) waits->remember(stream);
+    }
+    return e;
   };
 
   static constexpr auto EventCreate = [](auto&&... args) {
@@ -275,8 +329,20 @@ struct Runtime<Device::Type::kHygon>
     return cudaGraphExecDestroy(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto GraphLaunch = [](auto&&... args) {
-    return cudaGraphLaunch(std::forward<decltype(args)>(args)...);
+  // DTK 26.04 can complete StreamSynchronize with stale graph output
+  // after an event wait on a blocking stream. Recording a trailing device
+  // event closes that dependency without a host wait or a change to the
+  // default stream semantics. Graph-only replay stays on the direct path.
+  static constexpr auto GraphLaunch = [](GraphExec exec, Stream stream) {
+    auto* waits = Waits();
+    if (waits && !waits->needed(stream)) return cudaGraphLaunch(exec, stream);
+    Event tail = nullptr;
+    auto status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
+    if (status != kSuccess) return status;
+    status = cudaGraphLaunch(exec, stream);
+    if (status == kSuccess) status = cudaEventRecord(tail, stream);
+    const auto cleanup = cudaEventDestroy(tail);
+    return status == kSuccess ? cleanup : status;
   };
 };
 

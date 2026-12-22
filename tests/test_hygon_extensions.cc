@@ -1,9 +1,13 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace infini::rt;
@@ -16,7 +20,86 @@ namespace r = infini::rt::runtime;
     }                                                   \
   } while (0)
 #define OK(x) CHECK((x) == r::kSuccess)
+
+constexpr int num_threads = 4, repeats = 1024;
+std::atomic<int> done{0}, ready{0};
+std::atomic<bool> failed{false};
+#define THREAD_OK(x)                                                           \
+  do {                                                                         \
+    auto code = (x);                                                           \
+    if (code != r::kSuccess) {                                                 \
+      std::fprintf(stderr, "thread %d at %d %s status %d\n", id, __LINE__, #x, \
+                   int(code));                                                 \
+      failed.store(true);                                                      \
+      return;                                                                  \
+    }                                                                          \
+  } while (false)
+void run(int id, int cards) {
+  set_runtime_device_type(Device::Type::kHygon);
+  const int index = id % cards;
+  THREAD_OK(r::SetDevice(index));
+  r::Stream a{}, b{};
+  r::Event event{};
+  THREAD_OK(r::StreamCreate(&a));
+  THREAD_OK(r::StreamCreate(&b));
+  THREAD_OK(r::EventCreate(&event));
+  void *src = nullptr, *dst = nullptr;
+  std::array<unsigned char, 65536> out{};
+  THREAD_OK(r::Malloc(&src, out.size()));
+  THREAD_OK(r::Malloc(&dst, out.size()));
+  THREAD_OK(r::StreamBeginCapture(
+      b, r::StreamCaptureMode::kStreamCaptureModeThreadLocal));
+  THREAD_OK(r::MemcpyAsync(dst, src, out.size(), r::kMemcpyDeviceToDevice, b));
+  auto end = r::StreamEndCaptureChecked(b);
+  THREAD_OK(end.status);
+  r::GraphExec exec{};
+  THREAD_OK(r::GraphInstantiate(&exec, end.graph));
+  // Synchronous D2H uses the legacy default stream and would invalidate
+  // another thread's capture on a blocking stream (DTK status 906).
+  ++ready;
+  while (ready.load() < num_threads) {
+    if (failed.load()) return;
+    std::this_thread::yield();
+  }
+  for (int j = 0; j < repeats; ++j) {
+    unsigned char value = static_cast<unsigned char>(id * 47 + j + 1);
+    THREAD_OK(r::MemsetAsync(src, value, out.size(), a));
+    THREAD_OK(r::EventRecord(event, a));
+    THREAD_OK(r::StreamWaitEvent(b, event, 0));
+    THREAD_OK(r::GraphLaunch(exec, b));
+    THREAD_OK(r::StreamSynchronize(b));
+    THREAD_OK(r::Memcpy(out.data(), dst, out.size(), r::kMemcpyDeviceToHost));
+    for (auto c : out)
+      if (c != value) {
+        std::fprintf(stderr, "thread %d iteration %d mismatch\n", id, j);
+        return;
+      }
+    int actual = -1;
+    THREAD_OK(r::GetDevice(&actual));
+    if (actual != index || runtime_device_type() != Device::Type::kHygon)
+      return;
+  }
+  THREAD_OK(r::GraphExecDestroy(exec));
+  THREAD_OK(r::GraphDestroy(end.graph));
+  THREAD_OK(r::Free(src));
+  THREAD_OK(r::Free(dst));
+  THREAD_OK(r::EventDestroy(event));
+  THREAD_OK(r::StreamDestroy(a));
+  THREAD_OK(r::StreamDestroy(b));
+  ++done;
+}
+
+#undef THREAD_OK
+bool stress(int cards) {
+  std::vector<std::thread> threads;
+  for (int i = 0; i < num_threads; ++i) threads.emplace_back(run, i, cards);
+  for (auto &t : threads) t.join();
+  std::printf("devices=%d threads=%d rounds=%d passed_threads=%d\n", cards,
+              num_threads, repeats, done.load());
+  return done == num_threads;
+}
 }  // namespace
+
 int main() {
   auto type = Device::Type::kHygon;
   DeviceGuard guard(type, 0, true);
@@ -118,6 +201,7 @@ int main() {
   OK(r::GraphDestroy(recovered.graph));
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
+  CHECK(stress(count > 1 ? 2 : 1));
   std::cout << "devices " << count
             << " cross-stream and capture recovery passed\n";
 }
