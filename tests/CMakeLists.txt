@@ -201,6 +201,11 @@ endif()
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
     find_package(Threads REQUIRED)
+    add_infini_rt_test(test_completion test_completion.cc)
+    target_link_libraries(test_completion PRIVATE Threads::Threads)
+    set_tests_properties(test_completion PROPERTIES
+                         TIMEOUT 120
+                         FAIL_REGULAR_EXPRESSION "resources quarantined")
     add_infini_rt_test(test_multistream_safety test_multistream_safety.cc)
     target_link_libraries(test_multistream_safety PRIVATE Threads::Threads)
     set_tests_properties(test_multistream_safety PROPERTIES

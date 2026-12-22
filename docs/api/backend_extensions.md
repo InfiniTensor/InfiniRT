@@ -72,20 +72,28 @@ On Hygon, the optional driver library is resolved at runtime. If stream
 ownership cannot be verified or context push/pop is unavailable, InfiniRT
 records the marker at launch. Special stream handles also use this path.
 These markers do not require a host wait. Launch can return an error after
-submission if a subsequent marker operation fails. Do not replay the work
-as a retry.
+submission if a subsequent marker operation fails. Keep the stream live and
+retry synchronization through InfiniRT in the original device and context,
+on the original thread for a per-thread default stream. The runtime reserves
+recovery storage before submission. It can retry the marker without launching
+the graph again. Do not replay the work as a retry.
 
 For a tracked explicit stream, synchronization, query and destruction can
 run with another device current. InfiniRT records the marker in the stream's
 context and restores the caller's context and runtime device. If marker
 recording fails, retry the completion operation without relaunching the
 graph. Device and default-stream operations skip batch locks when no
-device mask matches. A default-stream marker leaves the explicit stream
-tracked until its own completion boundary.
+device mask matches. A successful event record on the explicit stream closes
+its batch. A default-stream marker covers blocking streams only.
 
 Use InfiniRT for launch, completion observation and stream destruction.
-Direct SDK synchronization bypasses these safeguards. Serialize access to
-a stream when submitting and observing its work from different threads.
+Direct SDK synchronization bypasses these safeguards. For an SDK-owned
+stream, synchronize through InfiniRT or record and wait for an InfiniRT
+event before returning it to its owner. For compatibility with existing
+callers, the DTK 26.04 device sweep discards a stream whose driver context
+lookup reports an invalid handle. This behavior depends on DTK's diagnostic
+for a retired handle. Serialize submission, observation and destruction,
+including SDK destruction concurrent with a device or default-stream sweep.
 
 ## Capture, updates and recovery
 

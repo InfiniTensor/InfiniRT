@@ -3,9 +3,11 @@
 
 #include <atomic>
 #include <cstdio>
+#include <deque>
 
 #include "capture_scope.h"
 #include "completion_queue.h"
+#include "completion_state.h"
 #include "event_ops.h"
 #include "explicit_stream.h"
 #include "extension_capabilities.h"
@@ -152,6 +154,7 @@ struct CompletionQueue::State {
   ExecutionContext ctx;
   std::size_t max_batches, max_bytes;
   std::atomic_flag busy = ATOMIC_FLAG_INIT;
+  bool detached = false;
   bool query_capture = false;
   std::size_t count = 0, bytes = 0;
   struct Entry {
@@ -173,13 +176,62 @@ struct CompletionQueue::State {
   detail::CompletionQueue<r::Stream, r::Event, std::shared_ptr<Entry>,
                           detail::EventOps>
       queue;
+  struct Checkpoint {
+    Completion completion;
+    std::size_t bytes;
+  };
+  std::deque<Checkpoint> tracked;
+
+  void track(const Completion& completion, std::size_t retained) {
+    tracked.push_back({completion, retained});
+    ++count;
+    bytes += retained;
+  }
+
+  void collect(bool wait, bool force = false) {
+    queue.collect(wait, force);
+    while (!tracked.empty()) {
+      auto& front = tracked.front();
+      if (!front.completion.finish(wait)) break;
+      --count;
+      bytes -= front.bytes;
+      tracked.pop_front();
+    }
+  }
+
+  bool full(std::size_t incoming) const {
+    return count >= max_batches || bytes > max_bytes ||
+           incoming > max_bytes - bytes;
+  }
+
+  // A callback may drop the last queue owner. The active operation keeps
+  // State alive until the scope and any local resources have been released.
+  static void dispose(State* s) noexcept {
+    if (!s->queue.drained() || !s->tracked.empty()) {
+      try {
+        DeviceGuard guard(s->ctx.device.type(), s->ctx.device.index(), true);
+        require_eager(s->query_capture, s->ctx);
+        s->collect(true);
+      } catch (...) {
+        std::fputs("InfiniRT completion unknown, resources quarantined\n",
+                   stderr);
+        return;
+      }
+    }
+    delete s;
+  }
   struct Scope {
     State& s;
     explicit Scope(State& x) : s(x) {
       if (s.busy.test_and_set(std::memory_order_acquire))
         throw std::logic_error("concurrent or reentrant queue operation");
     }
-    ~Scope() { s.busy.clear(std::memory_order_release); }
+    ~Scope() {
+      if (s.detached)
+        State::dispose(&s);
+      else
+        s.busy.clear(std::memory_order_release);
+    }
   };
 };
 CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
@@ -193,56 +245,83 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
 }
 void CompletionQueue::submit(Resources incoming,
                              const std::function<void()>& work) {
-  auto& s = *state_;
+  submit_impl(std::move(incoming), work, false);
+}
+
+Completion CompletionQueue::submit_async(Resources incoming,
+                                         const std::function<void()>& work) {
+  return submit_impl(std::move(incoming), work, true);
+}
+
+Completion CompletionQueue::submit_impl(Resources incoming,
+                                        const std::function<void()>& work,
+                                        bool track) {
+  auto& s = state();
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
-  // Parameters outlive locals. Release even rejected inputs before restoring
-  // the caller's device, since a custom deleter can change it.
   Resources pending = std::move(incoming);
   State::Scope scope(s);
-  // Release accepted inputs while recursive calls are still excluded.
   Resources resources = std::move(pending);
   resources.validate(s.ctx.device);
   s.queue.check();
-  if (s.ctx.device.type() != Type::kCpu) {
-    require_eager(s.query_capture, s.ctx);
-    // Even work without buffer owners must be fenced by drain().
-    auto pressure = [&] {
-      return s.count >= s.max_batches || s.bytes >= s.max_bytes ||
-             resources.bytes_ > s.max_bytes - s.bytes;
-    };
-    s.queue.collect(false, pressure());
-    if (s.count && pressure()) s.queue.collect(true);
-    // No event is sealed until the next poll. The scope excludes nested
-    // polling during submission, even if the user callback throws.
+  if (s.ctx.device.type() == Type::kCpu) {
+    auto ready = track ? Completion(s.ctx) : Completion{};
+    work();
+    return ready;
+  }
+
+  require_eager(s.query_capture, s.ctx);
+  const auto bytes = resources.bytes_;
+  s.collect(false, s.full(bytes));
+  if (s.count && s.full(bytes)) s.collect(true);
+  if (!track) {
     s.queue.retire(s.ctx.stream,
                    std::make_shared<State::Entry>(s, std::move(resources)));
+    work();
+    return {};
   }
-  work();
+
+  Completion result(s.ctx);
+  result.state_->prepare();
+  result.state_->owner = std::make_shared<Resources>(std::move(resources));
+  // Reserve before work. A callback can enqueue a prefix and then throw.
+  // On failure poll/drain records the missing marker without repeating work.
+  s.track(result, bytes);
+  {
+    DeviceGuard callback(s.ctx.device.type(), s.ctx.device.index(), true);
+    work();
+  }
+  require_eager(s.query_capture, s.ctx);
+  result.state_->record();
+  return result;
 }
+
 void CompletionQueue::poll() {
-  auto& s = *state_;
+  auto& s = state();
   State::Scope scope(s);
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
   require_eager(s.query_capture, s.ctx);
-  s.queue.collect(false, true);
+  s.collect(false, true);
 }
 void CompletionQueue::drain() {
-  auto& s = *state_;
+  auto& s = state();
   State::Scope scope(s);
   DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
   require_eager(s.query_capture, s.ctx);
-  s.queue.collect(true);
+  s.collect(true);
 }
+CompletionQueue::State& CompletionQueue::state() const {
+  if (!state_) throw std::logic_error("queue destruction in progress");
+  return *state_;
+}
+
 CompletionQueue::~CompletionQueue() noexcept {
-  // Poll can leave reusable events. Only a fully drained queue can skip
-  // cleanup without selecting the device on the destroying thread.
-  if (state_->queue.drained()) return;
-  try {
-    drain();
-  } catch (...) {
-    std::fputs("InfiniRT completion unknown, resources quarantined\n", stderr);
-    (void)state_.release();
-  }
+  auto* s = state_.release();
+  // The final owner may be reset inside a submission. In that case the
+  // active scope takes over cleanup after work and event recording finish.
+  if (s->busy.test_and_set(std::memory_order_acquire))
+    s->detached = true;
+  else
+    State::dispose(s);
 }
 
 #ifdef INFINI_RT_HAS_GRAPH_API
@@ -271,6 +350,7 @@ struct detail::GraphState {
   r::Graph graph = nullptr;
   r::GraphExec exec = nullptr;
   bool submitted = false, failed = false;
+  Completion last;
   // While recording, own graphs retired by the callback without allocating
   // in a destructor. On an unconfirmed end the whole chain stays quarantined.
   std::unique_ptr<GraphState> retired;
@@ -348,7 +428,12 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
   Check(r::GraphInstantiate(&state->exec, state->graph), "instantiate graph");
   return CapturedGraph(std::move(state));
 }
-void CapturedGraph::launch(const ExecutionContext& c) {
+void CapturedGraph::launch(const ExecutionContext& c) { launch_impl(c, false); }
+Completion CapturedGraph::launch_async(const ExecutionContext& c) {
+  return launch_impl(c, true);
+}
+Completion CapturedGraph::launch_impl(const ExecutionContext& c, bool track) {
+  if (!state_) throw std::logic_error("released graph");
   auto& s = *state_;
   if (s.failed || c.device != s.ctx.device || c.stream != s.ctx.stream ||
       c.generation != s.ctx.generation)
@@ -356,12 +441,79 @@ void CapturedGraph::launch(const ExecutionContext& c) {
   DeviceGuard guard(c.device.type(), c.device.index(), true);
   if (!s.replay_stream_ready())
     throw std::logic_error("foreign or capturing graph context");
+  Completion result;
+  if (track) {
+    result = Completion(s.ctx);
+    result.state_->prepare();
+  }
+  s.last.release();
   s.submitted = true;
   s.failed = true;
   Check(r::GraphLaunch(s.exec, c.stream), "launch graph");
   s.failed = false;
+  if (track) {
+    result.state_->record();
+    s.last = result;
+  }
+  return result;
 }
+
+Completion CapturedGraph::last_completion() {
+  if (!state_ || state_->failed) throw std::logic_error("unavailable graph");
+  auto& s = *state_;
+  if (!s.submitted || s.last.valid()) return s.last;
+  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  if (!s.replay_stream_ready())
+    throw std::logic_error("foreign or capturing graph context");
+  Completion result(s.ctx);
+  result.state_->prepare();
+  result.state_->record();
+  s.last = result;
+  return result;
+}
+
+Completion CapturedGraph::release_async(CompletionQueue& queue) {
+  if (!state_ || state_->failed) throw std::logic_error("unavailable graph");
+  auto& q = queue.state();
+  CompletionQueue::State::Scope scope(q);
+  auto& s = *state_;
+  if (s.ctx.device != q.ctx.device || s.ctx.stream != q.ctx.stream ||
+      s.ctx.generation != q.ctx.generation)
+    throw std::logic_error("graph retirement context mismatch");
+  DeviceGuard guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  if (!s.replay_stream_ready())
+    throw std::logic_error("foreign or capturing graph context");
+  q.queue.check();
+  Completion result = s.submitted ? last_completion() : Completion(s.ctx);
+  if (result.query()) {
+    state_.reset();
+    return result;
+  }
+
+  const auto bytes = s.resources.bytes_;
+  // Collecting unrelated work here could run a deleter that relaunches
+  // this graph after we took its last checkpoint. Let the caller poll.
+  if (q.count && q.full(bytes))
+    throw std::logic_error("graph retirement queue full");
+  auto& checkpoint = *result.state_;
+  std::unique_lock<std::mutex> lock(checkpoint.ownership);
+  if (!checkpoint.event) {
+    lock.unlock();
+    state_.reset();
+    return result;
+  }
+  // Reserve both allocations before moving the graph. Do not create a
+  // graph -> checkpoint -> graph ownership cycle.
+  auto retired = std::make_shared<std::unique_ptr<State>>();
+  q.track(result, bytes);
+  s.last.release();
+  *retired = std::move(state_);
+  checkpoint.owner = std::move(retired);
+  return result;
+}
+
 CapturedGraph::~CapturedGraph() noexcept {
+  if (!state_) return;
   if (auto* recording = detail::recording_graph) {
     state_->retired = std::move(recording->retired);
     recording->retired = std::move(state_);

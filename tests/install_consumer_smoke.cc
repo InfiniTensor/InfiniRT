@@ -1,4 +1,5 @@
 #include <infini/rt.h>
+#include <infini/rt/execution.h>
 #if defined(INFINI_RT_CONSUMER_BACKEND_HYGON)
 #include <infini/rt/hygon/driver_.h>
 #include <infini/rt/hygon/runtime_.h>
@@ -10,6 +11,14 @@
 #include <vector>
 
 int main() {
+  infini::rt::Completion empty;
+  if (empty.valid()) return 1;
+  try {
+    (void)empty.query();
+    return 1;
+  } catch (const std::logic_error&) {
+  }
+
   std::vector<float> data{1.0f, 2.0f, 3.0f, 4.0f};
   const infini::rt::Device device{infini::rt::Device::Type::kCpu};
   const std::vector<std::size_t> shape{2, 2};

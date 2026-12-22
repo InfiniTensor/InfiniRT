@@ -110,3 +110,20 @@ worker for concurrent measurements. Compare the mean of the five samples
 per process for each operation separately. Each sample includes 10,000
 empty synchronizations or 600 synchronous reads. Input changes and output
 checks are outside the timed region.
+
+## Single submission and replay completion
+
+Build `async_replay.cc` with C++17, pthreads and the installed accelerator
+SDK. The configured default backend must support graph capture and D2D.
+For example, with a CUDA-enabled installation:
+
+~~~bash
+c++ -std=c++17 -O2 -pthread -I"$NEXT/include" -I"$CUDA_HOME/include" \
+    async_replay.cc -L"$NEXT/lib" -L"$CUDA_HOME/lib64" -linfinirt -lcudart -o async_replay
+LD_LIBRARY_PATH="$NEXT/lib:$CUDA_HOME/lib64:$LD_LIBRARY_PATH" ./async_replay
+~~~
+
+This checks 64 changing 1 MiB inputs byte for byte. The last replay transfers
+the graph to its completion queue and waits from another thread. With two
+visible devices that thread selects device 1 and checks that waiting restores
+it. A zero timeout can report either pending or ready, depending on the SDK.

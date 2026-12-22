@@ -1,0 +1,86 @@
+#include <infini/rt/device_guard.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <thread>
+
+#include "capture_scope.h"
+#include "completion_state.h"
+#include "event_ops.h"
+
+namespace infini::rt {
+namespace r = runtime;
+
+Completion::Completion(const ExecutionContext& c)
+    : state_(std::make_shared<State>(c)) {}
+
+void Completion::State::prepare() { event = detail::EventOps{}.create(); }
+
+// Record on the original device even when the submission callback changed it.
+// Until this succeeds the queue owns the entry and no handle escapes.
+void Completion::State::record() {
+  detail::EventOps{}.record(event, ctx.stream);
+  recorded = true;
+}
+
+Completion::State::~State() noexcept {
+  if (!event) return;
+  DeviceGuard guard(ctx.device.type(), ctx.device.index());
+  if (!guard.active() || r::EventDestroy(event) != r::kSuccess)
+    std::fputs("InfiniRT completion event destruction failed\n", stderr);
+}
+
+bool Completion::State::finish(bool block) {
+  std::unique_lock<std::mutex> lock(observer, std::defer_lock);
+  if (block) {
+    lock.lock();
+  } else if (!lock.try_lock()) {
+    return false;
+  }
+  if (!event) {
+    detail::Check(cleanup, "destroy completion event");
+    return true;
+  }
+  if (detail::managed_capture_active())
+    throw std::logic_error("completion during graph capture");
+  DeviceGuard guard(ctx.device.type(), ctx.device.index(), true);
+  detail::EventOps ops;
+  if (!recorded) record();
+  if (block) {
+    ops.wait(event);
+  } else if (!ops.ready(event)) {
+    return false;
+  }
+  cleanup = r::EventDestroy(event);
+  std::unique_lock<std::mutex> transfer(ownership);
+  event = nullptr;
+  // External deleters can re-enter the API. Publish the completed state first.
+  auto retired = std::move(owner);
+  transfer.unlock();
+  lock.unlock();
+  detail::Check(cleanup, "destroy completion event");
+  return true;
+}
+
+bool Completion::finish(bool block) const {
+  auto state = state_;
+  if (!state) throw std::logic_error("empty completion");
+  return state->finish(block);
+}
+bool Completion::query() const { return finish(false); }
+void Completion::wait() const { finish(true); }
+
+bool Completion::wait_for(std::chrono::nanoseconds timeout) const {
+  using namespace std::chrono;
+  const auto start = steady_clock::now();
+  auto delay = nanoseconds(microseconds(1));
+  while (!query()) {
+    const auto elapsed =
+        duration_cast<nanoseconds>(steady_clock::now() - start);
+    if (elapsed >= timeout) return false;
+    std::this_thread::sleep_for(std::min(delay, timeout - elapsed));
+    delay = std::min(delay * 2, nanoseconds(milliseconds(1)));
+  }
+  return true;
+}
+}  // namespace infini::rt

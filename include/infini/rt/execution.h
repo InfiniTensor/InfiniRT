@@ -1,6 +1,7 @@
 #pragma once
 #include <infini/rt/tensor.h>
 
+#include <chrono>
 #include <functional>
 #include <stdexcept>
 
@@ -72,6 +73,28 @@ class Resources {
   void validate(Device) const;
 };
 
+// An immutable stream checkpoint. Copies observe the same submission.
+// A timeout leaves the checkpoint and its resources intact. An empty handle
+// cannot be queried or waited on. Backend failures are reported as exceptions.
+class Completion {
+ public:
+  Completion() noexcept = default;
+  bool valid() const noexcept { return static_cast<bool>(state_); }
+  bool query() const;
+  void wait() const;
+  bool wait_for(std::chrono::nanoseconds timeout) const;
+  // Drop this reference. A pending owner remains with the queue or graph.
+  void release() noexcept { state_.reset(); }
+
+ private:
+  friend class CompletionQueue;
+  friend class CapturedGraph;
+  struct State;
+  explicit Completion(const ExecutionContext&);
+  bool finish(bool block) const;
+  std::shared_ptr<State> state_;
+};
+
 // One operation at a time. Serialized handoff between threads is allowed.
 // The caller keeps the stream and its native context live through drain.
 // Reserve retention before attempting submission, including partial failures.
@@ -81,11 +104,17 @@ class CompletionQueue {
                            std::size_t max_bytes = 1ull << 30);
   ~CompletionQueue() noexcept;
   void submit(Resources, const std::function<void()>& work);
+  // Record an exact checkpoint after work instead of batching the fence.
+  [[nodiscard]] Completion submit_async(Resources,
+                                        const std::function<void()>& work);
   void poll();
   void drain();
 
  private:
+  friend class CapturedGraph;
   struct State;
+  Completion submit_impl(Resources, const std::function<void()>&, bool);
+  State& state() const;
   std::unique_ptr<State> state_;
 };
 
@@ -98,6 +127,13 @@ class CapturedGraph {
   static CapturedGraph capture(ExecutionContext, Resources,
                                const std::function<void()>&);
   void launch(const ExecutionContext&);
+  [[nodiscard]] Completion launch_async(const ExecutionContext&);
+  // Empty before the first launch. For an untracked launch this records
+  // a fence on demand, which may include later work on the same stream.
+  Completion last_completion();
+  // Transfer ownership to a matching queue without waiting for replay.
+  // On success the graph can no longer be launched.
+  Completion release_async(CompletionQueue&);
   ~CapturedGraph() noexcept;
   CapturedGraph(const CapturedGraph&) = delete;
   CapturedGraph& operator=(const CapturedGraph&) = delete;
@@ -105,6 +141,7 @@ class CapturedGraph {
  private:
   using State = detail::GraphState;
   explicit CapturedGraph(std::unique_ptr<State>);
+  Completion launch_impl(const ExecutionContext&, bool);
   std::unique_ptr<State> state_;
 };
 #endif

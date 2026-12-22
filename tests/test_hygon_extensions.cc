@@ -190,6 +190,43 @@ void run(int id, int cards) {
 }
 
 #undef THREAD_OK
+int external_stream_lifetime() {
+  void* dst = nullptr;
+  OK(r::Malloc(&dst, 65536));
+  r::Event event{};
+  OK(r::EventCreate(&event));
+  for (int round = 0; round < 8; ++round) {
+    r::Stream stream{};
+    OK(cudaStreamCreateWithFlags(
+        &stream, round % 2 ? cudaStreamNonBlocking : cudaStreamDefault));
+    OK(r::StreamBeginCapture(
+        stream, r::StreamCaptureMode::kStreamCaptureModeThreadLocal));
+    OK(r::MemsetAsync(dst, round + 1, 65536, stream));
+    auto end = r::StreamEndCaptureChecked(stream);
+    OK(end.status);
+    r::GraphExec exec{};
+    OK(r::GraphInstantiate(&exec, end.graph));
+    OK(r::GraphLaunch(exec, stream));
+    if (round & 2) {
+      OK(r::EventRecord(event, stream));
+      OK(r::EventSynchronize(event));
+    } else {
+      OK(cudaStreamSynchronize(stream));
+    }
+    OK(cudaStreamDestroy(stream));
+    OK(r::DeviceSynchronize());
+    OK(r::DeviceSynchronize());
+    std::array<unsigned char, 65536> out{};
+    OK(cudaMemcpy(out.data(), dst, out.size(), cudaMemcpyDeviceToHost));
+    for (auto byte : out) CHECK(byte == round + 1);
+    OK(r::GraphExecDestroy(exec));
+    OK(r::GraphDestroy(end.graph));
+  }
+  OK(r::EventDestroy(event));
+  OK(r::Free(dst));
+  return 0;
+}
+
 int cross_device_completion() {
   std::array<unsigned char, 65536> out{};
   void *src = nullptr, *dst = nullptr;
@@ -376,6 +413,7 @@ int main() {
   OK(r::GraphDestroy(recovered.graph));
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
+  CHECK(external_stream_lifetime() == 0);
   if (count > 1) CHECK(cross_device_completion() == 0);
   CHECK(stress(count > 1 ? 2 : 1));
   std::cout << "devices " << count

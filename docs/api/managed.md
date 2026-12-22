@@ -118,6 +118,72 @@ cannot be confirmed, the outstanding resources stay quarantined.
 See [backend extensions](backend_extensions.md) for stream priorities, event
 flags, capture recovery, identity checks and graph updates.
 
+## Per-submission completion
+
+Use `CompletionQueue::submit_async` for a specific invocation. The callback
+runs inline and enqueues work on the queue stream. CPU work is complete on
+return. Each tracked accelerator submission gets a separate event, including
+work with no buffer owners. Ordinary `submit` keeps its batched checkpoints.
+
+```cpp
+auto done = queue.submit_async(std::move(inputs), enqueue);
+if (!done.wait_for(std::chrono::milliseconds(10))) {
+  do_other_work();
+  done.wait();
+}
+done.release();
+```
+
+- A default or released handle is invalid. Check `valid()` before using
+  an optional handle. Querying or waiting on an invalid one throws.
+- `query()` polls once. `wait()` blocks. `wait_for` polls using a monotonic
+  clock and bounded backoff. A nonpositive duration performs one poll.
+  A false result means completion was not observed. Timeout does not cancel
+  work. Scheduling, SDK calls and owner cleanup can exceed the time budget.
+  Backend errors throw instead of being reported as timeouts.
+- Copies share the same completion and may be observed by separate threads.
+  Do not modify a handle while another thread uses that same copy. A
+  concurrent observer may still be publishing the result when a poll returns
+  false. Completion reports device readiness. An owner deleter that started
+  on another thread can still be running. Keep the backend context alive
+  and usable on the observing thread.
+- A successful observation retires the submitted resources. Their deleters
+  may run on the observing thread. `release()` drops only this reference.
+  The queue retains pending work even when every external handle is gone.
+  Call `poll()` or `drain()` to reclaim discarded work and queue entries.
+  There is no background worker. If enqueueing or recording the event fails,
+  drain the queue before reusing resources. Never repeat a partial submission.
+  Destruction errors on a completed event remain visible on later observations.
+  A failed drain can quarantine other entries when the queue is destroyed.
+
+## Graph replay and retirement
+
+```cpp
+auto replay = graph.launch_async(ctx);
+auto latest = graph.last_completion();
+auto retired = graph.release_async(queue);
+do_other_work();
+retired.wait();
+```
+
+`launch_async` records an exact checkpoint after replay. Older handles keep
+their original meaning after another launch. `last_completion()` is empty
+before the first launch. Ordinary `launch` incurs no event cost for this
+feature. Requesting its completion records a marker on demand and may also
+cover later work on that stream. A recording failure after a successful
+launch can be recovered with `last_completion()` without launching again.
+
+Waiting for replay alone leaves fixed inputs alive for future replays.
+`release_async` consumes the graph and returns a completion for its final
+use. Supply a queue on the same device, stream and generation. A completed
+or unused graph can retire immediately. Otherwise the queue and completion
+own its executable, graph and resources until completion is observed.
+If the queue is full, release throws without consuming the graph. Poll or
+drain and retry retirement. A released graph cannot be reused. Serialize
+operations on a graph and keep observation and release outside capture.
+Without explicit retirement the graph destructor retains its blocking
+cleanup behavior.
+
 ## Existing consumers
 
 Code using `<infini/rt.h>` can continue to use the original `TensorView`
