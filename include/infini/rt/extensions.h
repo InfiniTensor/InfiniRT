@@ -2,8 +2,29 @@
 #include <infini/rt.h>
 
 namespace infini::rt::runtime {
+// Query after selecting a device. These describe the active SDK and device,
+// independently of the layout of the original Capabilities return value.
+struct ExtensionCapabilities {
+  bool host_allocation = false;
+  bool async_allocation = false;
+  bool capture_query = false;
+  bool current_context = false;
+  bool stream_context = false;
+  bool stream_id = false;
+  bool stream_query = false;
+  bool stream_priority = false;
+  bool event_create_flags = false;
+  bool event_record_flags = false;
+  bool event_wait_flags = false;
+  bool last_error = false;
+  bool graph_exec_update = false;
+  bool graph_task_update = false;
+};
+ExtensionCapabilities GetExtensionCapabilities();
+
 struct GraphContext {
-  enum class Scope { Unknown, Device, Native };
+  // Current identifies the active context without certifying stream ownership.
+  enum class Scope { Unknown, Device, Native, Current };
   Scope scope = Scope::Unknown;
   long long native_status = 0;
   Device device;
@@ -17,13 +38,27 @@ struct GraphContext {
 GraphContext CurrentGraphContext(Stream);
 Error StreamCreateWithPriority(Stream*, int priority);
 Error DeviceGetStreamPriorityRange(int* least, int* greatest);
+Error StreamGetPriority(Stream, int*);
+Error StreamGetId(Stream, unsigned long long*);
+Error StreamQuery(Stream);
+Error PeekAtLastError();
+Error GetLastError();
+Error EventRecordWithFlags(Event, Stream, unsigned flags);
+
+enum class CaptureState { Unknown, Detached, Active, Invalidated };
+Error StreamGetCaptureState(Stream, CaptureState*);
 #ifdef INFINI_RT_HAS_GRAPH_API
-enum class CaptureState { Unknown, Detached, Active };
 struct CaptureResult {
   Error status;
   Graph graph;
   CaptureState state;
 };
 CaptureResult StreamEndCaptureChecked(Stream);
+Error GraphExecUpdate(GraphExec, Graph);
+using GraphTaskGroup = void*;
+Error GraphTaskGroupBegin(Stream);
+Error GraphTaskGroupEnd(Stream, GraphTaskGroup*);
+Error GraphTaskUpdateBegin(Stream, GraphTaskGroup);
+Error GraphTaskUpdateEnd(Stream);
 #endif
 }  // namespace infini::rt::runtime

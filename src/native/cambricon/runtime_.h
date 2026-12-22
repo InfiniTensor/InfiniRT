@@ -2,6 +2,10 @@
 #define INFINI_RT_CAMBRICON_RUNTIME__H_
 
 #include <cnrt.h>
+#if defined(__linux__) && __has_include(<cn_api.h>)
+#include <cn_api.h>
+#include <dlfcn.h>
+#endif
 
 #include <cassert>
 #include <cstddef>
@@ -49,7 +53,13 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto DeviceSynchronize = cnrtSyncDevice;
 
-  static Error AllocationPendingError() { return cnrtPeekAtLastError(); }
+  static bool SupportsLastError() { return true; }
+
+  static Error PeekAtLastError() { return cnrtPeekAtLastError(); }
+
+  static Error GetLastError() { return cnrtGetLastError(); }
+
+  static Error AllocationPendingError() { return PeekAtLastError(); }
 
   static bool AllocationIsOOM(Error error) { return error == cnrtErrorNoMem; }
 
@@ -64,17 +74,30 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto Malloc = cnrtMalloc;
 
-  static Error MallocHost(void**, std::size_t) { return Unsupported(); }
+  static bool SupportsHostAllocation() { return true; }
 
-  static Error MallocAsync(void**, std::size_t, Stream) {
-    return Unsupported();
+  static Error MallocHost(void** ptr, std::size_t bytes) {
+    return cnrtHostMalloc(ptr, bytes);
+  }
+
+  static bool SupportsAsyncAllocation() {
+    int device = 0;
+    cnrtMemPool_t pool = nullptr;
+    return GetDevice(&device) == kSuccess &&
+           cnrtDeviceGetMemPool(&pool, device) == kSuccess && pool;
+  }
+
+  static Error MallocAsync(void** ptr, std::size_t bytes, Stream stream) {
+    return cnrtMemAllocAsync(ptr, bytes, stream);
   }
 
   static constexpr auto Free = cnrtFree;
 
-  static Error FreeHost(void*) { return Unsupported(); }
+  static Error FreeHost(void* ptr) { return cnrtFreeHost(ptr); }
 
-  static Error FreeAsync(void*, Stream) { return Unsupported(); }
+  static Error FreeAsync(void* ptr, Stream stream) {
+    return cnrtMemFreeAsync(ptr, stream);
+  }
 
   static Error MemGetInfo(std::size_t* free, std::size_t* total) {
     return cnrtMemGetInfo(free, total);
@@ -106,11 +129,80 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto StreamCreate = cnrtQueueCreate;
 
+  static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
+    if (!least || !greatest) return cnrtErrorArgsInvalid;
+    return cnrtDeviceGetQueuePriorityRange(least, greatest);
+  }
+
+  static Error StreamCreateWithPriority(Stream* stream, int priority) {
+    if (!stream) return cnrtErrorArgsInvalid;
+    // Flags are reserved. Priority zero need not be the default priority.
+    return cnrtQueueCreateWithPriority(stream, 0, priority);
+  }
+
+  static Error StreamGetPriority(Stream stream, int* priority) {
+    if (!priority) return cnrtErrorArgsInvalid;
+    return cnrtQueueGetPriority(stream, priority);
+  }
+
+  static bool SupportsStreamId() { return true; }
+
+  static Error StreamGetId(Stream stream, unsigned long long* id) {
+    if (!id) return cnrtErrorArgsInvalid;
+    return cnrtQueueGetId(stream, id);
+  }
+
+  static bool SupportsCurrentContext() {
+#if defined(__linux__) && __has_include(<cn_api.h>)
+    return CurrentContextFunction() != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  static bool SupportsStreamContext() {
+#if defined(__linux__) && __has_include(<cn_api.h>)
+    return SupportsCurrentContext() && QueueContextFunction() != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  static Error StreamContext(Stream stream, void** current, void** owner) {
+    if (!current || !owner) return cnrtErrorArgsInvalid;
+    *current = *owner = nullptr;
+#if defined(__linux__) && __has_include(<cn_api.h>)
+    const auto get_current = CurrentContextFunction();
+    if (!get_current) return cnrtErrorNotSupport;
+    CNcontext context = nullptr;
+    const auto status = get_current(&context);
+    if (status != CN_SUCCESS) return static_cast<Error>(status);
+    *current = context;
+    const auto get_owner = QueueContextFunction();
+    if (!get_owner) return kSuccess;
+    CNcontext queue_context = nullptr;
+    const auto queue_status = get_owner(stream, &queue_context);
+    if (queue_status != CN_SUCCESS) return static_cast<Error>(queue_status);
+    *owner = queue_context;
+    return kSuccess;
+#else
+    (void)stream;
+    return cnrtErrorNotSupport;
+#endif
+  }
+
   static constexpr auto StreamDestroy = cnrtQueueDestroy;
 
   static constexpr auto StreamSynchronize = cnrtQueueSync;
 
   static constexpr Error kEventNotReady = cnrtErrorNotReady;
+
+  static bool SupportsStreamQuery() { return true; }
+
+  static Error StreamQuery(Stream stream) {
+    const auto status = cnrtQueueQuery(stream);
+    return status == cnrtErrorBusy ? kEventNotReady : status;
+  }
 
   static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
     return cnrtQueueWaitNotifier(static_cast<cnrtNotifier_t>(event), stream,
@@ -128,6 +220,14 @@ struct Runtime<Device::Type::kCambricon>
 
   static Error EventRecord(Event event, Stream stream) {
     return cnrtPlaceNotifier(static_cast<cnrtNotifier_t>(event), stream);
+  }
+
+  static bool SupportsEventRecordFlags() { return true; }
+
+  static Error EventRecordWithFlags(Event event, Stream stream,
+                                    unsigned int flags) {
+    return cnrtPlaceNotifierWithFlags(static_cast<cnrtNotifier_t>(event),
+                                      stream, flags);
   }
 
   static Error EventQuery(Event event) {
@@ -157,6 +257,29 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto StreamBeginCapture = cnrtQueueBeginCapture;
 
+  static bool SupportsCaptureQuery() { return true; }
+
+  static Error StreamCaptureStatus(Stream stream, int* state) {
+    if (!state) return cnrtErrorArgsInvalid;
+    cnrtQueueCaptureStatus_t status{};
+    const auto error = cnrtQueueIsCapturing(stream, &status);
+    if (error != kSuccess) return error;
+    switch (status) {
+      case cnrtQueueCaptureStatusNone:
+        *state = 0;
+        break;
+      case cnrtQueueCaptureStatusActive:
+        *state = 1;
+        break;
+      case cnrtQueueCaptureStatusInvalidated:
+        *state = 2;
+        break;
+      default:
+        return cnrtErrorNotSupport;
+    }
+    return kSuccess;
+  }
+
   static Error StreamEndCapture(Stream stream, Graph* graph) {
     assert(graph != nullptr);
     return cnrtQueueEndCapture(stream, graph);
@@ -178,8 +301,43 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto GraphLaunch = cnrtTaskTopoEntityInvoke;
 
+  static bool SupportsGraphExecUpdate() { return true; }
+
+  static Error UpdateGraphExec(GraphExec exec, Graph graph) {
+    if (!exec || !graph) return cnrtErrorArgsInvalid;
+    cnrtTaskTopoNode_t node = nullptr;
+    cnrtTaskTopoEntityUpdateResult_t result = cnrtTaskTopoEntityUpdateError;
+    const auto status = cnrtTaskTopoEntityUpdate(exec, graph, &node, &result);
+    if (status != kSuccess) return status;
+    return result == cnrtTaskTopoEntityUpdateSuccess
+               ? kSuccess
+               : cnrtErrorTaskTopoEntityUpdateFailure;
+  }
+
+#if defined(__linux__) && __has_include(<cn_api.h>)
  private:
-  static Error Unsupported() { return static_cast<Error>(1); }
+  // CNRT loads CNDrv locally, so RTLD_DEFAULT may not expose these symbols.
+  // Resolve lazily to keep mixed-backend binaries loadable without a driver.
+  static void* DriverSymbol(const char* name) {
+    static void* const module = [] {
+      auto* handle = dlopen("libcndrv.so", RTLD_LAZY | RTLD_LOCAL);
+      return handle ? handle : dlopen("libcndrv.so.0", RTLD_LAZY | RTLD_LOCAL);
+    }();
+    return module ? dlsym(module, name) : nullptr;
+  }
+
+  static auto CurrentContextFunction() -> decltype(&cnCtxGetCurrent) {
+    static const auto function = reinterpret_cast<decltype(&cnCtxGetCurrent)>(
+        DriverSymbol("cnCtxGetCurrent"));
+    return function;
+  }
+
+  static auto QueueContextFunction() -> decltype(&cnQueueGetContext) {
+    static const auto function = reinterpret_cast<decltype(&cnQueueGetContext)>(
+        DriverSymbol("cnQueueGetContext"));
+    return function;
+  }
+#endif
 };
 
 static_assert(Runtime<Device::Type::kCambricon>::Validate());

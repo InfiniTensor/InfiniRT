@@ -40,6 +40,20 @@ struct Runtime<Device::Type::kMetax>
 
   static constexpr auto DeviceSynchronize = mcDeviceSynchronize;
 
+  static constexpr bool SupportsHostAllocation() { return true; }
+  static bool SupportsAsyncAllocation() {
+    int device = 0, supported = 0;
+    return mcGetDevice(&device) == mcSuccess &&
+           mcDeviceGetAttribute(&supported,
+                                mcDeviceAttributeMemoryPoolsSupported,
+                                device) == mcSuccess &&
+           supported != 0;
+  }
+
+  static constexpr bool SupportsLastError() { return true; }
+  static Error PeekAtLastError() { return mcPeekAtLastError(); }
+  static Error GetLastError() { return mcGetLastError(); }
+
   static Error AllocationPendingError() { return mcPeekAtLastError(); }
 
   // MACA also reports a bad context as mcErrorMemoryAllocation.
@@ -109,6 +123,40 @@ struct Runtime<Device::Type::kMetax>
     return mcStreamCreate(std::forward<decltype(args)>(args)...);
   };
 
+  static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
+    return mcDeviceGetStreamPriorityRange(least, greatest);
+  }
+
+  static Error StreamCreateWithPriority(Stream* stream, int priority) {
+    return mcStreamCreateWithPriority(stream, mcStreamDefault, priority);
+  }
+
+  static Error StreamGetPriority(Stream stream, int* priority) {
+    return mcStreamGetPriority(stream, priority);
+  }
+
+  static constexpr bool SupportsStreamQuery() { return true; }
+  static Error StreamQuery(Stream stream) { return mcStreamQuery(stream); }
+
+  static constexpr bool SupportsStreamId() { return true; }
+  static Error StreamGetId(Stream stream, unsigned long long* id) {
+    return mcStreamGetId(stream, id);
+  }
+
+  static constexpr bool SupportsCurrentContext() { return true; }
+  static constexpr bool SupportsStreamContext() { return true; }
+  static Error StreamContext(Stream stream, void** current, void** owner) {
+    if (!current || !owner) return mcErrorInvalidValue;
+    mcCtx_t active = nullptr, source = nullptr;
+    auto status = mcCtxGetCurrent(&active);
+    if (status != mcSuccess) return status;
+    status = mcStreamGetCtx(stream, &source);
+    if (status != mcSuccess) return status;
+    *current = active;
+    *owner = source;
+    return mcSuccess;
+  }
+
   static constexpr auto StreamDestroy = [](auto&&... args) {
     return mcStreamDestroy(std::forward<decltype(args)>(args)...);
   };
@@ -133,6 +181,12 @@ struct Runtime<Device::Type::kMetax>
     return mcEventRecord(std::forward<decltype(args)>(args)...);
   };
 
+  static constexpr bool SupportsEventRecordFlags() { return true; }
+  static Error EventRecordWithFlags(Event event, Stream stream,
+                                    unsigned flags) {
+    return mcEventRecordWithFlags(event, stream, flags);
+  }
+
   static constexpr auto EventQuery = [](auto&&... args) {
     return mcEventQuery(std::forward<decltype(args)>(args)...);
   };
@@ -156,6 +210,19 @@ struct Runtime<Device::Type::kMetax>
 
   static constexpr auto kStreamCaptureModeRelaxed = mcStreamCaptureModeRelaxed;
 
+  static constexpr bool SupportsCaptureQuery() { return true; }
+  static Error StreamCaptureStatus(Stream stream, int* state) {
+    if (!state) return mcErrorInvalidValue;
+    mcStreamCaptureStatus capture{};
+    auto status = mcStreamIsCapturing(stream, &capture);
+    if (status != mcSuccess) return status;
+    static_assert(mcStreamCaptureStatusNone == 0 &&
+                  mcStreamCaptureStatusActive == 1 &&
+                  mcStreamCaptureStatusInvalidated == 2);
+    *state = static_cast<int>(capture);
+    return mcSuccess;
+  }
+
   static constexpr auto StreamBeginCapture = [](auto&&... args) {
     return mcStreamBeginCapture(std::forward<decltype(args)>(args)...);
   };
@@ -170,6 +237,16 @@ struct Runtime<Device::Type::kMetax>
 
   static Error GraphInstantiate(GraphExec* graph_exec, Graph graph) {
     return mcGraphInstantiate(graph_exec, graph, nullptr, nullptr, 0);
+  }
+
+  static constexpr bool SupportsGraphExecUpdate() { return true; }
+  static Error UpdateGraphExec(GraphExec exec, Graph graph) {
+    mcGraphNode_t error_node = nullptr;
+    mcGraphExecUpdateResult result = mcGraphExecUpdateError;
+    auto status = mcGraphExecUpdate(exec, graph, &error_node, &result);
+    if (status != mcSuccess) return status;
+    return result == mcGraphExecUpdateSuccess ? mcSuccess
+                                              : mcErrorGraphExecUpdateFailure;
   }
 
   static constexpr auto GraphExecDestroy = [](auto&&... args) {

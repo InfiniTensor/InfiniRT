@@ -121,6 +121,7 @@ endif()
 
 if(WITH_CAMBRICON)
     target_compile_definitions(infinirt PRIVATE WITH_CAMBRICON=1)
+    target_link_libraries(infinirt PUBLIC ${CMAKE_DL_LIBS})
     _infinirt_use_backend_runtime(
         "${NEUWARE_HOME}/include"
         "${CAMBRICON_RUNTIME_LIB}")

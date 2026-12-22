@@ -584,12 +584,12 @@ int main() {
 
 #if defined(INFINI_RT_TEST_WITH_CAMBRICON)
   TestDispatch(&context, infini::rt::Device::Type::kCambricon, "CAMBRICON",
-               {true, false, false, true, true, true, true, true});
+               {true, true, true, true, true, true, true, true});
 #endif
 
 #if defined(INFINI_RT_TEST_WITH_ASCEND)
   TestDispatch(&context, infini::rt::Device::Type::kAscend, "ASCEND",
-               {true, false, false, true, true, true, true, true});
+               {true, true, false, true, true, true, true, true});
 #endif
 
   return context.ExitCode();

@@ -89,6 +89,9 @@ plan change. There is no automatic pointer patching or eager retry. An
 unconfirmed end of capture requires retiring the affected stream. Graph
 destruction waits for outstanding launches before releasing their owners.
 
+See [backend extensions](backend_extensions.md) for stream priorities, event
+flags, capture recovery, identity checks and graph updates.
+
 ## Existing consumers
 
 Code using `<infini/rt.h>` can continue to use the original `TensorView`

@@ -34,6 +34,22 @@ struct Runtime<Device::Type::kAscend>
 
   using StreamCaptureMode = int;
 
+ private:
+  // ACL 1.17 (CANN 9.1) declares all of these. Older headers may omit the
+  // declarations even when the loaded C ABI exposes the 32-bit enum slots.
+#if ACL_MAJOR_VERSION > 1 || (ACL_MAJOR_VERSION == 1 && ACL_MINOR_VERSION >= 17)
+  using LastErrorLevel = aclrtLastErrLevel;
+  using StreamState = aclrtStreamStatus;
+  using CaptureMode = aclmdlRICaptureMode;
+  using CaptureStatus = aclmdlRICaptureStatus;
+#else
+  using LastErrorLevel = int;
+  using StreamState = int;
+  using CaptureMode = int;
+  using CaptureStatus = int;
+#endif
+
+ public:
   static constexpr Device::Type kDeviceType = Device::Type::kAscend;
 
   static constexpr Error kSuccess = ACL_SUCCESS;
@@ -57,14 +73,32 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto DeviceSynchronize = aclrtSynchronizeDevice;
 
-  static Error AllocationPendingError() { return kSuccess; }
+  static bool SupportsLastError() {
+    const auto& api = Extensions();
+    return api.PeekAtLastError && api.GetLastError;
+  }
+
+  static Error PeekAtLastError() {
+    const auto peek = Extensions().PeekAtLastError;
+    return peek ? peek(LastErrorLevel{})
+                : Unsupported();  // ACL_RT_THREAD_LEVEL
+  }
+
+  static Error GetLastError() {
+    const auto get = Extensions().GetLastError;
+    return get ? get(LastErrorLevel{}) : Unsupported();  // ACL_RT_THREAD_LEVEL
+  }
+
+  static Error AllocationPendingError() {
+    return SupportsLastError() ? PeekAtLastError() : kSuccess;
+  }
 
   static bool AllocationIsOOM(Error error) {
     return error == ACL_ERROR_RT_DEVICE_OOM;
   }
 
   static Error PrepareAllocationRetry(Error error) {
-    return AllocationIsOOM(error) ? kSuccess : error;
+    return AllocationIsOOM(error) ? ClearAllocationError(error) : error;
   }
 
   // Qualify the ambiguous allocator status only with same-device capacity data.
@@ -73,14 +107,23 @@ struct Runtime<Device::Type::kAscend>
     if (error != ACL_ERROR_RT_MEMORY_ALLOCATION || requested == 0) return error;
     std::size_t free = 0, total = 0;
     if (MemGetInfo(&free, &total) != kSuccess) return error;
-    return free < requested && requested <= total ? kSuccess : error;
+    if (free >= requested || requested > total) return error;
+    return ClearAllocationError(error);
   }
 
   static constexpr auto Malloc = [](void** ptr, std::size_t size) {
     return aclrtMalloc(ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
   };
 
-  static Error MallocHost(void**, std::size_t) { return Unsupported(); }
+  static bool SupportsHostAllocation() { return true; }
+
+  static Error MallocHost(void** ptr, std::size_t size) {
+    return aclrtMallocHost(ptr, size);
+  }
+
+  // The experimental aclrtMemPool* API needs a separate pool lifetime and
+  // may return ACL_ERROR_RT_FEATURE_NOT_SUPPORT even with all symbols present.
+  static bool SupportsAsyncAllocation() { return false; }
 
   static Error MallocAsync(void**, std::size_t, Stream) {
     return Unsupported();
@@ -88,7 +131,7 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto Free = aclrtFree;
 
-  static Error FreeHost(void*) { return Unsupported(); }
+  static Error FreeHost(void* ptr) { return aclrtFreeHost(ptr); }
 
   static Error FreeAsync(void*, Stream) { return Unsupported(); }
 
@@ -126,12 +169,76 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto StreamCreate = aclrtCreateStream;
 
+  static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
+    if (!least || !greatest) return Unsupported();
+    const auto& api = Extensions();
+    if (!api.PriorityRange || !api.CreateStreamWithConfig ||
+        !api.StreamGetPriority)
+      return Unsupported();
+    return api.PriorityRange(least, greatest);
+  }
+
+  static Error StreamGetPriority(Stream stream, int* priority) {
+    const auto get = Extensions().StreamGetPriority;
+    if (!get || !priority) return Unsupported();
+    std::uint32_t actual = 0;
+    const auto status = get(stream, &actual);
+    if (status == kSuccess) *priority = static_cast<int>(actual);
+    return status;
+  }
+
+  static Error StreamCreateWithPriority(Stream* out, int priority) {
+    // The common entry point validates the device range before creation and
+    // checks the resulting priority. ACL silently clamps out-of-range values.
+    const auto create = Extensions().CreateStreamWithConfig;
+    if (!create || !out || priority < 0) return Unsupported();
+    return create(out, static_cast<std::uint32_t>(priority), 0);
+  }
+
+  static bool SupportsStreamId() { return Extensions().StreamGetId != nullptr; }
+
+  static Error StreamGetId(Stream stream, unsigned long long* out) {
+    const auto get = Extensions().StreamGetId;
+    if (!get || !out) return Unsupported();
+    std::int32_t id = 0;
+    const auto status = get(stream, &id);
+    if (status == kSuccess) *out = static_cast<unsigned long long>(id);
+    return status;
+  }
+
+  static bool SupportsStreamContext() { return false; }
+
+  static bool SupportsCurrentContext() { return true; }
+
+  // aclrtStreamGetId also succeeds in a different context. It cannot verify
+  // stream ownership. Report only the explicitly queried thread context.
+  static Error StreamContext(Stream, void** current, void** owner) {
+    if (!current || !owner) return Unsupported();
+    *owner = nullptr;
+    return aclrtGetCurrentContext(current);
+  }
+
   static constexpr auto StreamDestroy = aclrtDestroyStream;
 
   static constexpr auto StreamSynchronize = aclrtSynchronizeStream;
 
   // A private completion sentinel; real ACL failures pass through unchanged.
   static constexpr Error kEventNotReady = static_cast<Error>(-18766);
+
+  static bool SupportsStreamQuery() {
+    return Extensions().StreamQuery != nullptr;
+  }
+
+  static Error StreamQuery(Stream stream) {
+    const auto query = Extensions().StreamQuery;
+    if (!query) return Unsupported();
+    StreamState state{};
+    const auto status = query(stream, &state);
+    if (status != kSuccess) return status;
+    // ACL_STREAM_STATUS_COMPLETE and ACL_STREAM_STATUS_NOT_READY.
+    if (state == 0) return kSuccess;
+    return state == 1 ? kEventNotReady : Unsupported();
+  }
 
   static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
     if (flags != 0) return Unsupported();
@@ -153,6 +260,13 @@ struct Runtime<Device::Type::kAscend>
 
   static Error EventRecord(Event event, Stream stream) {
     return aclrtRecordEvent(static_cast<aclrtEvent>(event), stream);
+  }
+
+  static bool SupportsEventRecordFlags() { return false; }
+
+  static Error EventRecordWithFlags(Event event, Stream stream,
+                                    unsigned int flags) {
+    return flags == 0 ? EventRecord(event, stream) : Unsupported();
   }
 
   static Error EventQuery(Event event) {
@@ -183,27 +297,35 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr StreamCaptureMode kStreamCaptureModeRelaxed = 2;
 
+  static bool SupportsCaptureQuery() {
+    return Extensions().CaptureGetInfo != nullptr;
+  }
+
+  static Error StreamCaptureStatus(Stream stream, int* state) {
+    const auto query = Extensions().CaptureGetInfo;
+    if (!state || !query) return Unsupported();
+    void* model = nullptr;
+    CaptureStatus native{};
+    const auto status = query(stream, &native, &model);
+    if (status == kSuccess) *state = static_cast<int>(native);
+    return status;
+  }
+
   static Error StreamBeginCapture(Stream stream, StreamCaptureMode mode) {
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     if (!api.Available()) {
       return UnsupportedGraphApi();
     }
-    return api.CaptureBegin(stream, mode);
+    return api.CaptureBegin(stream, static_cast<CaptureMode>(mode));
   }
 
   static Error StreamEndCapture(Stream stream, Graph* graph) {
     assert(graph != nullptr);
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     if (!api.Available()) {
       return UnsupportedGraphApi();
     }
-    int capture_status = 0;
-    void* capturing_model_ri = nullptr;
-    const auto info_status =
-        api.CaptureGetInfo(stream, &capture_status, &capturing_model_ri);
-    if (info_status != ACL_SUCCESS) {
-      return info_status;
-    }
+    // Even an invalidated capture must reach CaptureEnd to release the stream.
     void* model_ri = nullptr;
     const auto status = api.CaptureEnd(stream, &model_ri);
     if (status != ACL_SUCCESS) {
@@ -214,7 +336,7 @@ struct Runtime<Device::Type::kAscend>
   }
 
   static Error GraphDestroy(Graph graph) {
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     if (api.Destroy == nullptr || graph == nullptr) {
       return ACL_SUCCESS;
     }
@@ -229,8 +351,14 @@ struct Runtime<Device::Type::kAscend>
 
   static Error GraphExecDestroy(GraphExec) { return ACL_SUCCESS; }
 
+  // aclmdlRIUpdate commits edits to one model. It cannot replace a graph
+  // executable from a different capture.
+  static bool SupportsGraphExecUpdate() { return false; }
+
+  static Error UpdateGraphExec(GraphExec, Graph) { return Unsupported(); }
+
   static Error GraphLaunch(GraphExec graph_exec, Stream stream) {
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     if (!api.Available()) {
       return UnsupportedGraphApi();
     }
@@ -238,38 +366,48 @@ struct Runtime<Device::Type::kAscend>
   }
 
   // Task updates are optional even when whole-graph capture is available.
-  static bool SupportsGraphCapture() { return GraphApi().Available(); }
+  static bool SupportsGraphCapture() { return Extensions().Available(); }
 
   static bool SupportsGraphTaskUpdate() {
-    return GraphApi().TaskUpdateAvailable();
+    return SupportsGraphCapture() && Extensions().TaskUpdateAvailable();
   }
 
   static Error GraphTaskGroupBegin(Stream stream) {
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     return api.TaskUpdateAvailable() ? api.TaskGroupBegin(stream)
                                      : UnsupportedGraphApi();
   }
 
   static Error GraphTaskGroupEnd(Stream stream, GraphTaskGroup* group) {
     assert(group != nullptr);
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     return api.TaskUpdateAvailable() ? api.TaskGroupEnd(stream, group)
                                      : UnsupportedGraphApi();
   }
 
   static Error GraphTaskUpdateBegin(Stream stream, GraphTaskGroup group) {
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     return api.TaskUpdateAvailable() ? api.TaskUpdateBegin(stream, group)
                                      : UnsupportedGraphApi();
   }
 
   static Error GraphTaskUpdateEnd(Stream stream) {
-    const auto& api = GraphApi();
+    const auto& api = Extensions();
     return api.TaskUpdateAvailable() ? api.TaskUpdateEnd(stream)
                                      : UnsupportedGraphApi();
   }
 
  private:
+  // The caller has already ruled out a stale error before its allocation.
+  // Consume only a matching OOM and preserve unrelated thread-local errors.
+  static Error ClearAllocationError(Error error) {
+    if (!SupportsLastError()) return kSuccess;
+    const auto pending = PeekAtLastError();
+    if (pending != error) return pending;
+    const auto consumed = GetLastError();
+    return consumed == error ? kSuccess : consumed;
+  }
+
   static Error EnsureInitialized() {
     // Cache one live epoch; external owners must not finalize while RT is live.
     // No static destructor finalization or post-finalize reinitialization.
@@ -280,9 +418,18 @@ struct Runtime<Device::Type::kAscend>
     return status;
   }
 
-  struct RiApi {
-    using CaptureBeginFn = Error (*)(Stream, int);
-    using CaptureGetInfoFn = Error (*)(Stream, int*, void**);
+  struct OptionalApi {
+    Error (*PeekAtLastError)(LastErrorLevel) = nullptr;
+    Error (*GetLastError)(LastErrorLevel) = nullptr;
+    Error (*PriorityRange)(std::int32_t*, std::int32_t*) = nullptr;
+    Error (*CreateStreamWithConfig)(Stream*, std::uint32_t,
+                                    std::uint32_t) = nullptr;
+    Error (*StreamGetPriority)(Stream, std::uint32_t*) = nullptr;
+    Error (*StreamGetId)(Stream, std::int32_t*) = nullptr;
+    Error (*StreamQuery)(Stream, StreamState*) = nullptr;
+
+    using CaptureBeginFn = Error (*)(Stream, CaptureMode);
+    using CaptureGetInfoFn = Error (*)(Stream, CaptureStatus*, void**);
     using CaptureEndFn = Error (*)(Stream, void**);
     using RiExecuteAsyncFn = Error (*)(void*, Stream);
     using RiDestroyFn = Error (*)(void*);
@@ -312,19 +459,26 @@ struct Runtime<Device::Type::kAscend>
     }
   };
 
-  static const RiApi& GraphApi() {
-    static const RiApi api = [] {
-      RiApi loaded{};
+  static const OptionalApi& Extensions() {
+    static const OptionalApi api = [] {
+      OptionalApi loaded{};
       // Some CANN releases do not expose the aclmdlRI* graph symbols in
       // headers or shared objects. Probe them at runtime so non-RI
       // environments can still build and report graph capture as unsupported.
-      auto load_symbols = [](void* lib, RiApi* api) {
+      auto load_symbols = [](void* lib, OptionalApi* api) {
         auto load = [lib](auto* fn, const char* symbol) {
           if (*fn == nullptr) {
             using Fn = std::remove_reference_t<decltype(*fn)>;
             *fn = reinterpret_cast<Fn>(dlsym(lib, symbol));
           }
         };
+        load(&api->PeekAtLastError, "aclrtPeekAtLastError");
+        load(&api->GetLastError, "aclrtGetLastError");
+        load(&api->PriorityRange, "aclrtDeviceGetStreamPriorityRange");
+        load(&api->CreateStreamWithConfig, "aclrtCreateStreamWithConfig");
+        load(&api->StreamGetPriority, "aclrtStreamGetPriority");
+        load(&api->StreamGetId, "aclrtStreamGetId");
+        load(&api->StreamQuery, "aclrtStreamQuery");
         load(&api->CaptureBegin, "aclmdlRICaptureBegin");
         load(&api->CaptureGetInfo, "aclmdlRICaptureGetInfo");
         load(&api->CaptureEnd, "aclmdlRICaptureEnd");

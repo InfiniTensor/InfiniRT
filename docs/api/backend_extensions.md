@@ -1,0 +1,84 @@
+# Stream, event and graph backend capabilities
+
+Use `infini::rt::capabilities(device)` for the original device-level checks.
+After selecting a device, call `infini::rt::runtime::GetExtensionCapabilities()`
+for the finer-grained flags. This separate query preserves the size and layout
+of the existing public capability and graph-context structures. Check the
+actual return status on every call. Device selection, SDK version, operation
+type and stream capture mode all affect availability.
+
+| Operation | MetaX C500 MACA 3.5 | MLU590 CNRT 7.7 | Ascend 910B2C CANN 9.1 | Hygon DTK 26.04 |
+| --- | --- | --- | --- | --- |
+| Priority range, explicit creation and readback | +1 to -1 | 7 to 0 | 7 to 0 | +1 to -1 |
+| Stream completion, ID, capture state and thread error queries | Yes | Yes | Yes | Yes |
+| Active context and stream owner comparison | Both | Both with CNDrv | Active only | Both |
+| Host allocation | Yes | Yes | Yes | Yes |
+| Stream-ordered allocation | Device pool | Device pool | Unsupported | Device pool |
+| Create event with native flags, timing and cross-stream wait | Yes | Yes | Yes | Yes |
+| External record/wait nodes with nonzero flags | Yes | Yes | Unsupported | Yes |
+| Capture, instantiate, replay and destroy | Yes | Yes | Yes | Yes |
+| Replace compatible executable graph | Yes | Yes | Unsupported | Yes |
+| Begin/end task groups and update a captured task | Unsupported | Unsupported | Supported tasks | Unsupported |
+
+The table describes the tested configurations. It makes no claim about
+an untested SDK or a different board. In particular, the experimental CANN
+pool calls returned 207000 on 910B2C. InfiniRT does not emulate async memory
+with synchronous allocations. The other backends expose whole-graph updates,
+which have different semantics from updating a group of captured tasks.
+
+## Streams and events
+
+- Priority values are native. `DeviceGetStreamPriorityRange` returns least
+  and greatest priority in that order. `StreamCreateWithPriority` checks
+  the requested value and verifies the actual value via `StreamGetPriority`.
+  Use `StreamCreate` for a vendor's default. For example, CNRT's ordinary
+  queue has priority 4 and explicit 0 selects its highest priority.
+- Use `IsEventNotReady` to distinguish an incomplete `StreamQuery` or
+  `EventQuery` from failure. `PeekAtLastError` observes the thread's SDK
+  error and `GetLastError` consumes it. Check each call immediately because
+  a later successful SDK call can change this diagnostic state.
+- `EventCreateWithFlags`, `EventRecordWithFlags` and `StreamWaitEvent` accept
+  backend-specific flags. Zero selects the ordinary operation. Nonzero
+  values have different meanings across SDKs, and external events can
+  require active graph capture. Do not reuse numeric flags across vendors.
+  Record both timing events on an ordered path, wait for completion and
+  read `EventElapsedTime` in milliseconds. Do not time a disabled event.
+- A cross-device event wait orders work only. It does not grant access to
+  another device's memory. Pair all producer and consumer dependencies
+  explicitly before ending a multi-stream capture.
+
+## Capture, updates and recovery
+
+- `StreamGetCaptureState` distinguishes Detached, Active, Invalidated and
+  Unknown. Ordinary completion queues reject submission, polling and drain
+  during capture. Preallocate pool storage before capture. Retain all
+  captured buffers for the graph's lifetime.
+- `StreamEndCaptureChecked` preserves the end status. On error it queries
+  the actual state separately. A detached stream may have produced no
+  valid graph. A failed end with active, invalidated or unknown state
+  requires backend-specific cleanup. Do not replay a failed graph or
+  assume retrying the end operation is sufficient. DTK can retain the
+  invalidated state after status 901. Managed capture quarantines resources
+  when safe release cannot be established.
+- `CurrentGraphContext` reports Native only after matching the stream
+  owner to the active context. Ascend reports Current because it exposes
+  the active context without a reliable owner query. Keep the stream and
+  context alive. Increment the execution generation on replacement, even
+  when the SDK returns the same handle and ID. The managed graph also
+  checks the recorded stream ID and context when available.
+- `GraphExecUpdate` accepts a compatible graph and checks the native update
+  result. Use the raw graph API and ensure previous launches are complete
+  before changing a graph or retiring its resources. For Ascend use
+  `GraphTaskGroupBegin` and `GraphTaskGroupEnd` during capture, then
+  `GraphTaskUpdateBegin` and `GraphTaskUpdateEnd` around the replacement
+  task. Support depends on the operation. The regression exercises ACLNN
+  Neg and verifies replay after changing the input address.
+
+## Verification
+
+Configure one backend with `INFINI_RT_BUILD_TESTING=ON`. Run
+`ctest --test-dir build --output-on-failure`. The common
+`test_extensions` and per-backend extension tests supplement the native
+runtime, graph, dispatch and installed-consumer suites. Use two visible
+devices for peer tests and install ACLNN headers and libraries for the
+Ascend task-update test. The tests report when these prerequisites are absent.

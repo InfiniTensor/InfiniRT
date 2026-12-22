@@ -1,5 +1,6 @@
 #include <infini/rt.h>
 
+#include <algorithm>
 #ifdef WITH_NVIDIA
 #ifdef _WIN32
 #include <windows.h>
@@ -8,11 +9,21 @@
 #endif
 #endif
 
+// CMake selects at most one accelerator alongside the optional CPU backend.
+// Stream and Error are the selected accelerator's native types.
+#if defined(WITH_METAX) || defined(WITH_CAMBRICON) || defined(WITH_ASCEND) || \
+    defined(WITH_HYGON)
+#define INFINI_RT_NATIVE_EXTENSIONS
+#endif
 namespace infini::rt::runtime {
-#ifdef WITH_NVIDIA
 namespace {
-// Keep the optional driver dependency out of a mixed CPU/CUDA SDK's
-// load-time dependencies. The runtime already initialized it via GetDevice.
+using Native = generated_detail::DefaultErrorRuntime;
+using Type = Device::Type;
+constexpr auto unavailable = static_cast<Error>(1);
+[[maybe_unused]] bool selected() {
+  return runtime_device_type() == generated_detail::kDefaultDeviceType;
+}
+#ifdef WITH_NVIDIA
 template <class Function>
 Function driver_function(const char* name) {
 #ifdef _WIN32
@@ -24,92 +35,289 @@ Function driver_function(const char* name) {
   return module ? reinterpret_cast<Function>(dlsym(module, name)) : nullptr;
 #endif
 }
-}  // namespace
+auto current_context() {
+  static auto fn =
+      driver_function<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
+  return fn;
+}
+auto stream_context() {
+  static auto fn = driver_function<decltype(&cuStreamGetCtx)>("cuStreamGetCtx");
+  return fn;
+}
 #endif
+}  // namespace
+
+ExtensionCapabilities GetExtensionCapabilities() {
+  ExtensionCapabilities out;
+  if (runtime_device_type() == Type::kCpu) {
+    out.host_allocation = true;
+    return out;
+  }
+  if (!selected()) return out;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  out.host_allocation = Native::SupportsHostAllocation();
+  out.async_allocation = Native::SupportsAsyncAllocation();
+  out.capture_query = Native::SupportsCaptureQuery();
+  out.current_context = Native::SupportsCurrentContext();
+  out.stream_context = Native::SupportsStreamContext();
+  out.stream_id = Native::SupportsStreamId();
+  out.stream_query = Native::SupportsStreamQuery();
+  out.event_create_flags = true;
+  out.event_record_flags = Native::SupportsEventRecordFlags();
+  out.event_wait_flags = runtime_device_type() != Type::kAscend;
+  out.last_error = Native::SupportsLastError();
+  out.graph_exec_update = Native::SupportsGraphExecUpdate();
+#ifdef WITH_ASCEND
+  out.graph_task_update =
+      Native::SupportsGraphCapture() && Native::SupportsGraphTaskUpdate();
+#endif
+#elif defined(WITH_NVIDIA)
+  out.capture_query = out.stream_query = out.host_allocation = out.last_error =
+      true;
+  out.event_create_flags = true;
+  out.current_context = current_context() != nullptr;
+  out.stream_context = out.current_context && stream_context();
+  int pools = 0, index = 0;
+  out.async_allocation =
+      cudaGetDevice(&index) == cudaSuccess &&
+      cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, index) ==
+          cudaSuccess &&
+      pools;
+#if CUDART_VERSION >= 12000
+  out.stream_id = out.graph_exec_update = true;
+#endif
+#if CUDART_VERSION >= 11010
+  out.event_record_flags = out.event_wait_flags = true;
+#endif
+#endif
+  int lo = 0, hi = 0;
+  out.stream_priority =
+      DeviceGetStreamPriorityRange(&lo, &hi) == kSuccess && lo != hi;
+  return out;
+}
+
 GraphContext CurrentGraphContext(Stream stream) {
   GraphContext result;
   int index = 0;
   result.native_status = GetDevice(&index);
   if (result.native_status) return result;
   result.device = Device(runtime_device_type(), index);
-  if (result.device.type() == Device::Type::kCpu)
+  if (result.device.type() == Type::kCpu) {
     result.scope = GraphContext::Scope::Device;
-#ifdef WITH_NVIDIA
-  if (result.device.type() == Device::Type::kNvidia && stream) {
-    CUcontext current = nullptr, owner = nullptr;
-    static auto current_context =
-        driver_function<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
-    static auto stream_context =
-        driver_function<decltype(&cuStreamGetCtx)>("cuStreamGetCtx");
-    if (!current_context || !stream_context) {
-      result.native_status = CUDA_ERROR_NOT_SUPPORTED;
-      return result;
-    }
-    result.native_status = current_context(&current);
-    if (!result.native_status)
-      result.native_status = stream_context(stream, &owner);
-    if (!result.native_status && current && current == owner) {
-      result.context = current;
-      result.scope = GraphContext::Scope::Native;
-    }
+    return result;
+  }
+  if (!selected() || !stream) return result;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (!Native::SupportsCurrentContext()) return result;
+  void *current = nullptr, *owner = nullptr;
+  result.native_status = Native::StreamContext(stream, &current, &owner);
+  if (result.native_status || !current) return result;
+  if (!Native::SupportsStreamContext()) {
+    result.scope = GraphContext::Scope::Current;
+  } else if (owner == current) {
+    result.scope = GraphContext::Scope::Native;
+  } else {
+    return result;
+  }
+  result.context = current;
+#elif defined(WITH_NVIDIA)
+  CUcontext current = nullptr, owner = nullptr;
+  if (!current_context() || !stream_context()) {
+    result.native_status = CUDA_ERROR_NOT_SUPPORTED;
+    return result;
+  }
+  result.native_status = current_context()(&current);
+  if (!result.native_status)
+    result.native_status = stream_context()(stream, &owner);
+  if (!result.native_status && current && current == owner) {
+    result.context = current;
+    result.scope = GraphContext::Scope::Native;
   }
 #endif
   return result;
 }
 
 Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
-  if (!least || !greatest) return static_cast<Error>(1);
-#ifdef WITH_NVIDIA
-  if (runtime_device_type() == Device::Type::kNvidia)
-    return cudaDeviceGetStreamPriorityRange(least, greatest);
+  if (!least || !greatest) return unavailable;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected()) return Native::DeviceGetStreamPriorityRange(least, greatest);
+#elif defined(WITH_NVIDIA)
+  if (selected()) return cudaDeviceGetStreamPriorityRange(least, greatest);
 #endif
   *least = *greatest = 0;
   return kSuccess;
 }
+Error StreamGetPriority(Stream stream, int* priority) {
+  if (!priority) return unavailable;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected()) return Native::StreamGetPriority(stream, priority);
+#elif defined(WITH_NVIDIA)
+  if (selected()) return cudaStreamGetPriority(stream, priority);
+#endif
+  return unavailable;
+}
 Error StreamCreateWithPriority(Stream* out, int priority) {
-  if (!out) return static_cast<Error>(1);
-  if (!priority) return StreamCreate(out);
-#ifdef WITH_NVIDIA
-  if (runtime_device_type() == Device::Type::kNvidia) {
+  if (!out) return unavailable;
+  *out = nullptr;
+#if defined(INFINI_RT_NATIVE_EXTENSIONS) || defined(WITH_NVIDIA)
+  if (selected()) {
     int lo, hi;
     auto e = DeviceGetStreamPriorityRange(&lo, &hi);
     if (e != kSuccess) return e;
-    if (priority < hi || priority > lo) return cudaErrorNotSupported;
+    if (priority < std::min(lo, hi) || priority > std::max(lo, hi))
+      return unavailable;
     Stream s = nullptr;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+    e = Native::StreamCreateWithPriority(&s, priority);
+#else
     e = cudaStreamCreateWithPriority(&s, cudaStreamDefault, priority);
+#endif
     if (e != kSuccess) return e;
     int actual;
-    e = cudaStreamGetPriority(s, &actual);
+    e = StreamGetPriority(s, &actual);
     if (e != kSuccess || actual != priority) {
-      auto cleanup = cudaStreamDestroy(s);
+      const auto cleanup = StreamDestroy(s);
       if (cleanup != kSuccess) return cleanup;
-      return e == kSuccess ? cudaErrorNotSupported : e;
+      return e == kSuccess ? unavailable : e;
     }
     *out = s;
     return kSuccess;
   }
 #endif
-  return static_cast<Error>(1);
+  return priority ? unavailable : StreamCreate(out);
+}
+
+Error StreamQuery(Stream s) {
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected()) return Native::StreamQuery(s);
+#elif defined(WITH_NVIDIA)
+  if (selected()) return cudaStreamQuery(s);
+#endif
+  return unavailable;
+}
+Error StreamGetId(Stream s, unsigned long long* id) {
+  if (!id) return unavailable;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected()) return Native::StreamGetId(s, id);
+#elif defined(WITH_NVIDIA) && CUDART_VERSION >= 12000
+  if (selected()) return cudaStreamGetId(s, id);
+#endif
+  return unavailable;
+}
+Error PeekAtLastError() {
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected()) return Native::PeekAtLastError();
+#elif defined(WITH_NVIDIA)
+  if (selected()) return cudaPeekAtLastError();
+#endif
+  return unavailable;
+}
+Error GetLastError() {
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected()) return Native::GetLastError();
+#elif defined(WITH_NVIDIA)
+  if (selected()) return cudaGetLastError();
+#endif
+  return unavailable;
+}
+Error EventRecordWithFlags(Event event, Stream s, unsigned flags) {
+  if (!event) return unavailable;
+  if (!flags) return EventRecord(event, s);
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  if (selected())
+    return Native::EventRecordWithFlags(static_cast<Native::Event>(event), s,
+                                        flags);
+#elif defined(WITH_NVIDIA) && CUDART_VERSION >= 11010
+  if (selected())
+    return cudaEventRecordWithFlags(static_cast<cudaEvent_t>(event), s, flags);
+#endif
+  return unavailable;
+}
+
+Error StreamGetCaptureState(Stream s, CaptureState* state) {
+  if (!state) return unavailable;
+  *state = CaptureState::Unknown;
+  if (!selected()) return unavailable;
+  int value = -1;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  const auto e = Native::StreamCaptureStatus(s, &value);
+  if (e != kSuccess) return e;
+#elif defined(WITH_NVIDIA)
+  cudaStreamCaptureStatus native;
+  const auto e = cudaStreamIsCapturing(s, &native);
+  if (e != kSuccess) return e;
+  value = static_cast<int>(native);
+#endif
+  switch (value) {
+    case 0:
+      *state = CaptureState::Detached;
+      break;
+    case 1:
+      *state = CaptureState::Active;
+      break;
+    case 2:
+      *state = CaptureState::Invalidated;
+      break;
+    default:
+      return unavailable;
+  }
+  return kSuccess;
 }
 #ifdef INFINI_RT_HAS_GRAPH_API
 CaptureResult StreamEndCaptureChecked(Stream s) {
-  CaptureResult result{kSuccess, nullptr, CaptureState::Unknown};
-  if (runtime_device_type() == Device::Type::kCpu) {
-    result.status = static_cast<Error>(1);
-    return result;
-  }
+  CaptureResult result{unavailable, nullptr, CaptureState::Unknown};
+  if (runtime_device_type() == Type::kCpu) return result;
   result.status = StreamEndCapture(s, &result.graph);
-  if (result.status == kSuccess) result.state = CaptureState::Detached;
-#ifdef WITH_NVIDIA
-  else if (runtime_device_type() == Device::Type::kNvidia) {
-    cudaStreamCaptureStatus state;
-    if (cudaStreamIsCapturing(s, &state) == cudaSuccess)
-      result.state = state == cudaStreamCaptureStatusNone
-                         ? CaptureState::Detached
-                         : CaptureState::Active;
-  }
-#endif
+  if (result.status == kSuccess)
+    result.state = CaptureState::Detached;
+  else
+    (void)StreamGetCaptureState(s, &result.state);
   return result;
+}
+
+Error GraphExecUpdate(GraphExec exec, Graph graph) {
+  if (!selected() || !exec || !graph) return unavailable;
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+  return Native::UpdateGraphExec(static_cast<Native::GraphExec>(exec),
+                                 static_cast<Native::Graph>(graph));
+#elif defined(WITH_NVIDIA) && CUDART_VERSION >= 12000
+  cudaGraphExecUpdateResultInfo info{};
+  const auto status =
+      cudaGraphExecUpdate(static_cast<cudaGraphExec_t>(exec),
+                          static_cast<cudaGraph_t>(graph), &info);
+  if (status != kSuccess) return status;
+  return info.result == cudaGraphExecUpdateSuccess
+             ? kSuccess
+             : cudaErrorGraphExecUpdateFailure;
+#else
+  return unavailable;
+#endif
+}
+Error GraphTaskGroupBegin(Stream s) {
+#ifdef WITH_ASCEND
+  if (selected()) return Native::GraphTaskGroupBegin(s);
+#endif
+  return unavailable;
+}
+Error GraphTaskGroupEnd(Stream s, GraphTaskGroup* group) {
+  if (!group) return unavailable;
+  *group = nullptr;
+#ifdef WITH_ASCEND
+  if (selected()) return Native::GraphTaskGroupEnd(s, group);
+#endif
+  return unavailable;
+}
+Error GraphTaskUpdateBegin(Stream s, GraphTaskGroup group) {
+#ifdef WITH_ASCEND
+  if (selected() && group) return Native::GraphTaskUpdateBegin(s, group);
+#endif
+  return unavailable;
+}
+Error GraphTaskUpdateEnd(Stream s) {
+#ifdef WITH_ASCEND
+  if (selected()) return Native::GraphTaskUpdateEnd(s);
+#endif
+  return unavailable;
 }
 #endif
 }  // namespace infini::rt::runtime

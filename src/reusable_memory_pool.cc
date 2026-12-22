@@ -134,6 +134,7 @@ struct ReusableMemoryPool::State {
   runtime::Stream allocation_stream_ = nullptr;
   // Only the eager multi-stream pool already waits for every former user.
   bool order_consumers_;
+  bool query_capture_ = false;
   bool pinned_mode_ = false;
   bool recovering_ = false;
   std::thread::id pin_owner_;
@@ -163,24 +164,21 @@ struct ReusableMemoryPool::State {
       stream_ = nullptr;
     }
     check(status, "create pool stream");
+    query_capture_ = runtime::GetExtensionCapabilities().capture_query;
     if (stream_ordered_growth && device_.type() == Device::Type::kNvidia)
       allocation_stream_ = stream_;
   }
 
   runtime::Error allocate_block_(void** ptr, std::size_t size) {
-#if defined(WITH_NVIDIA)
-    if (allocation_stream_ != nullptr) {
-      cudaStreamCaptureStatus status;
-      check(static_cast<runtime::Error>(cudaStreamIsCapturing(
-                reinterpret_cast<cudaStream_t>(allocation_stream_), &status)),
+    if (query_capture_) {
+      runtime::CaptureState status;
+      check(runtime::StreamGetCaptureState(stream_, &status),
             "query pool stream capture");
-      // A captured cudaMallocAsync belongs to the graph, not this pool.
-      if (status != cudaStreamCaptureStatusNone)
+      if (status != runtime::CaptureState::Detached)
         throw std::runtime_error(
-            "pool cannot grow during CUDA stream capture; preallocate blocks "
-            "before capture");
+            "pool cannot grow during capture; preallocate blocks before "
+            "capture");
     }
-#endif
     // A stale CUDA error does not mean this allocation failed. Only
     // classify and consume OOM when it is attributable to this attempt.
     const auto pending = allocation_policy(
@@ -424,16 +422,14 @@ std::byte* ReusableMemoryPool::allocate_on_stream(
     const MemoryPressureHandler& reclaim) {
   DeviceGuard guard(device().type(), device().index(), true);
   auto check_detached = [&] {
-#if defined(WITH_NVIDIA)
-    if (device().type() == Device::Type::kNvidia) {
-      for (auto s : {stream(), consumer}) {
-        cudaStreamCaptureStatus capture;
-        check(cudaStreamIsCapturing(s, &capture), "query capture");
-        if (capture != cudaStreamCaptureStatusNone)
-          throw std::logic_error("consumer allocation during capture");
-      }
+    if (!state_->query_capture_) return;
+    for (auto s : {stream(), consumer}) {
+      if (!s) continue;
+      runtime::CaptureState capture;
+      check(runtime::StreamGetCaptureState(s, &capture), "query capture");
+      if (capture != runtime::CaptureState::Detached)
+        throw std::logic_error("consumer allocation during capture");
     }
-#endif
   };
   if (consumer != stream()) check_detached();
   std::byte* ptr = nullptr;
@@ -489,15 +485,11 @@ bool ReusableMemoryPool::can_reuse_queued(
   if (!ptr || !s || s != stream() || runtime_device_type() != device().type() ||
       !created.matches(runtime::CurrentGraphContext(s)))
     return false;
-#if defined(WITH_NVIDIA)
-  if (device().type() != Device::Type::kNvidia) return false;
-  cudaStreamCaptureStatus capture;
-  if (cudaStreamIsCapturing(s, &capture) != cudaSuccess ||
-      capture != cudaStreamCaptureStatusNone)
+  runtime::CaptureState capture;
+  if (!state_->query_capture_ ||
+      runtime::StreamGetCaptureState(s, &capture) != runtime::kSuccess ||
+      capture != runtime::CaptureState::Detached)
     return false;
-#else
-  return false;
-#endif
   std::lock_guard<std::mutex> lock(state_->mutex_);
   auto it = state_->all_blocks_.find(ptr);
   if (state_->pinned_mode_ || state_->recovering_ ||

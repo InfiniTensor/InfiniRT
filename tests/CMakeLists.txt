@@ -158,7 +158,7 @@ if(WITH_CAMBRICON)
     add_infini_rt_backend_runtime_test(
         CAMBRICON infini::rt::Device::Type::kCambricon
         infini/rt/cambricon/runtime_.h
-        1 0 0 1 1 1 1 1)
+        1 1 1 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
         CAMBRICON infini::rt::Device::Type::kCambricon 1)
 endif()
@@ -168,10 +168,19 @@ if(WITH_ASCEND)
     add_infini_rt_backend_runtime_test(
         ASCEND infini::rt::Device::Type::kAscend
         infini/rt/ascend/runtime_.h
-        1 0 0 1 1 1 1 1)
+        1 1 0 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
         ASCEND infini::rt::Device::Type::kAscend 1)
 endif()
+
+foreach(backend HYGON METAX CAMBRICON ASCEND)
+    if(WITH_${backend})
+        string(TOLOWER "${backend}" backend_lower)
+        add_infini_rt_test(test_extensions test_extensions.cc)
+        add_infini_rt_test(test_${backend_lower}_extensions test_${backend_lower}_extensions.cc)
+        target_link_libraries(test_${backend_lower}_extensions PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+endforeach()
 
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)

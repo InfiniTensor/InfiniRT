@@ -4,6 +4,7 @@
 #include <utility>
 
 // clang-format off
+#include <cuda.h>
 #include <cuda_runtime.h>
 // clang-format on
 
@@ -62,6 +63,81 @@ struct Runtime<Device::Type::kHygon>
   static constexpr auto DeviceSynchronize = [](auto&&... args) {
     return cudaDeviceSynchronize(std::forward<decltype(args)>(args)...);
   };
+
+  static bool SupportsHostAllocation() { return true; }
+  static bool SupportsAsyncAllocation() {
+    int device = 0, pools = 0;
+    return cudaGetDevice(&device) == kSuccess &&
+           cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported,
+                                  device) == kSuccess &&
+           pools;
+  }
+  static bool SupportsCaptureQuery() { return true; }
+  static bool SupportsStreamContext() { return true; }
+  static bool SupportsCurrentContext() { return true; }
+  static bool SupportsGraphExecUpdate() { return true; }
+  static bool SupportsStreamId() { return true; }
+  static bool SupportsStreamQuery() { return true; }
+  static bool SupportsEventRecordFlags() { return true; }
+  static bool SupportsLastError() { return true; }
+
+  static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
+    return cudaDeviceGetStreamPriorityRange(least, greatest);
+  }
+  static Error StreamCreateWithPriority(Stream* out, int priority) {
+    return cudaStreamCreateWithPriority(out, cudaStreamDefault, priority);
+  }
+  static Error StreamGetPriority(Stream stream, int* priority) {
+    return cudaStreamGetPriority(stream, priority);
+  }
+  static Error StreamQuery(Stream stream) { return cudaStreamQuery(stream); }
+  static Error StreamGetId(Stream stream, unsigned long long* id) {
+    return cudaStreamGetId(stream, id);
+  }
+  static Error PeekAtLastError() { return cudaPeekAtLastError(); }
+  static Error GetLastError() { return cudaGetLastError(); }
+  static Error StreamCaptureStatus(Stream stream, int* state) {
+    cudaStreamCaptureStatus status;
+    const auto e = cudaStreamIsCapturing(stream, &status);
+    if (e == kSuccess) *state = static_cast<int>(status);
+    return e;
+  }
+  static Error StreamContext(Stream stream, void** current, void** owner) {
+    CUcontext active = nullptr, source = nullptr;
+    auto result = cuStreamGetCtx(stream, &source);
+    if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    result = cuCtxGetCurrent(&active);
+    if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    // DTK can use the device primary context without a driver context
+    // pushed on this thread. Balance our temporary reference immediately.
+    if (!active) {
+      int index = 0;
+      const auto e = cudaGetDevice(&index);
+      if (e != kSuccess) return e;
+      CUdevice device;
+      result = cuDeviceGet(&device, index);
+      if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+      result = cuDevicePrimaryCtxRetain(&active, device);
+      if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+      result = cuDevicePrimaryCtxRelease(device);
+      if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+    }
+    *current = active;
+    *owner = source;
+    return kSuccess;
+  }
+  static Error EventRecordWithFlags(Event event, Stream stream,
+                                    unsigned flags) {
+    return cudaEventRecordWithFlags(event, stream, flags);
+  }
+  static Error UpdateGraphExec(GraphExec exec, Graph graph) {
+    cudaGraphExecUpdateResultInfo info{};
+    const auto status = cudaGraphExecUpdate(exec, graph, &info);
+    if (status != kSuccess) return status;
+    return info.result == cudaGraphExecUpdateSuccess
+               ? kSuccess
+               : cudaErrorGraphExecUpdateFailure;
+  }
 
   static Error AllocationPendingError() { return cudaPeekAtLastError(); }
 
