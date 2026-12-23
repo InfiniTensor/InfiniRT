@@ -29,4 +29,31 @@ class DeviceScope {
 #else
 using DeviceScope = DeviceGuard;
 #endif
+
+// The last shared allocation can outlive the pool and be dropped on a
+// different thread. A device ordinal alone cannot select a user context.
+class PoolCleanupScope {
+ public:
+  PoolCleanupScope(Device device,
+                   [[maybe_unused]] const runtime::GraphContext& owner)
+      :
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
+        binding_(owner),
+#endif
+        device_(device.type(), device.index(), true) {
+  }
+
+ private:
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
+  struct Binding {
+    explicit Binding(const runtime::GraphContext& owner);
+    ~Binding() noexcept;
+    bool pushed = false;
+#ifdef WITH_HYGON
+    int previous_device = 0;
+#endif
+  } binding_;
+#endif
+  DeviceScope device_;
+};
 }  // namespace infini::rt::detail

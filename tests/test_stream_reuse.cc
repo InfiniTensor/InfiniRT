@@ -3,12 +3,36 @@
 #include <infini/rt/multistream_memory_pool.h>
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <future>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+#include "../src/extension_capabilities.h"
+namespace infini::rt::runtime {
+thread_local bool probe_context = false;
+thread_local long long probe_status = 0;
+ExtensionCapabilities GetExtensionCapabilities() {
+  Error status;
+  auto caps = QueryExtensionCapabilities(&status);
+  caps.stream_context = probe_context;
+  return caps;
+}
+GraphContext PoolContext(Stream stream) {
+  auto result = CurrentGraphContext(stream);
+  if (std::exchange(probe_context, false)) {
+    result.native_status = probe_status;
+    if (!probe_status) result.scope = GraphContext::Scope::Unknown;
+  }
+  return result;
+}
+}  // namespace infini::rt::runtime
+#endif
 
 #if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
 // Make the dependency path deterministic even when the device finishes a
@@ -22,7 +46,24 @@ struct Trace {
   std::vector<std::pair<Stream, Stream>> edges;
 };
 thread_local Trace trace;
+thread_local std::function<void()> on_wait;
 }  // namespace
+
+Error EventSynchronize(Event event) {
+  if (on_wait) std::exchange(on_wait, {})();
+  return Backend::EventSynchronize(static_cast<Backend::Event>(event));
+}
+
+#ifdef WITH_NVIDIA
+thread_local bool inject_oom = false;
+Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
+  if (std::exchange(inject_oom, false)) {
+    *ptr = nullptr;
+    return cudaErrorMemoryAllocation;
+  }
+  return cudaMallocAsync(ptr, size, stream);
+}
+#endif
 
 #if defined(WITH_NVIDIA) || defined(WITH_HYGON) || defined(WITH_METAX) || \
     defined(WITH_ASCEND) || defined(WITH_CAMBRICON)
@@ -150,8 +191,59 @@ void concurrent(Device device, r::Stream a, r::Stream b) {
   pool.trim();
 }
 
+#if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+void invalid_context() {
+  for (auto status : {0, 801}) {
+    r::probe_context = true;
+    r::probe_status = status;
+    try {
+      MultiStreamMemoryPool pool(Device{});
+    } catch (const std::runtime_error& error) {
+      check(!r::probe_context &&
+                std::string(error.what()).find(std::to_string(status)) !=
+                    std::string::npos,
+            "pool lost its context probe status");
+      continue;
+    }
+    throw std::runtime_error("pool accepted an invalid stream identity");
+  }
+}
+#endif
+
 #ifdef INFINI_RT_HAS_GRAPH_API
 #ifdef __linux__
+// A real checkpoint wait may depend on another thread dropping an unrelated
+// alias. Trigger that release exactly at the wait, with a bounded watchdog.
+void release_during_drain(Device device, r::Stream a, r::Stream b,
+                          bool pressure) {
+  MultiStreamMemoryPool pool(device);
+  auto owner = pool.allocate_shared(bytes, a);
+  pool.release(pool.allocate(bytes, b));
+  std::future<void> worker;
+  bool released = false;
+  r::on_wait = [&] {
+    worker = std::async(std::launch::async, [&] { owner.reset(); });
+    released =
+        worker.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  };
+  std::shared_ptr<std::byte> grown;
+  if (pressure) {
+#ifdef WITH_NVIDIA
+    r::inject_oom = true;
+    grown = pool.allocate_shared(1 << 20, b);
+    check(!r::inject_oom, "allocation did not reach the OOM path");
+#endif
+  } else {
+    pool.trim();
+  }
+  if (worker.valid()) worker.get();
+  check(released, "pool blocked an independent release while waiting");
+  r::trace.sources.clear();
+  pool.trim();
+  check(r::trace.sources.size() == 1 && r::trace.sources.begin()->second == a,
+        "concurrent release was not sealed by a fresh event");
+}
+
 void expect_waits(
     std::initializer_list<std::pair<r::Stream, r::Stream>> edges) {
   check(std::is_permutation(edges.begin(), edges.end(), r::trace.edges.begin(),
@@ -305,6 +397,9 @@ void graph_owner(Device device, r::Stream stream, r::Stream other) {
 int main() {
   if (DeviceEnabled<Device::Type::kCpu>::value) {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
+#if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+    invalid_context();
+#endif
     ownership(Device{}, nullptr);
     owner_outlives_pool(Device{}, nullptr);
     concurrent(Device{}, nullptr, nullptr);
@@ -319,6 +414,13 @@ int main() {
   ownership(device, a);
   owner_outlives_pool(device, a);
   concurrent(device, a, b);
+#ifdef __linux__
+  release_during_drain(device, a, b, false);
+#ifdef WITH_NVIDIA
+  if (r::GetExtensionCapabilities().async_allocation)
+    release_during_drain(device, a, b, true);
+#endif
+#endif
   dependencies(device, a, b, c);
 #ifdef WITH_ASCEND
   pending_writes(device, a, b);

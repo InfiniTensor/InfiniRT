@@ -2,6 +2,7 @@
 #define INFINI_RT_MULTISTREAM_MEMORY_POOL_H_
 
 #include <infini/rt.h>
+#include <infini/rt/reusable_memory_pool.h>
 
 #include <cstddef>
 #include <memory>
@@ -47,6 +48,9 @@ class MultiStreamMemoryPool {
   // Wait for retired allocations and return unused backing blocks. Live
   // allocations stay valid. Release all raw allocations before destruction.
   void trim();
+
+  // Failures whose release status could not be established by the SDK.
+  PoolFreeDiagnostics free_diagnostics() const;
 
  private:
   struct State;

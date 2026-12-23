@@ -2,12 +2,14 @@
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <infini/rt.h>
+#include <infini/rt/multistream_memory_pool.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -261,11 +263,27 @@ void partial_primary() {
   OK(cuDevicePrimaryCtxRetain(&primary, device));
   {
     Replay replay(cudaStreamNonBlocking);
+    const infini::rt::Device gpu(infini::rt::Device::Type::kHygon, 0);
+    if (!r::CurrentGraphContext(replay.stream).valid()) {
+      CHECK(hide_retain);
+      bool rejected = false;
+      try {
+        infini::rt::MultiStreamMemoryPool pool(gpu);
+      } catch (const std::runtime_error&) {
+        rejected = true;
+      }
+      CHECK(rejected);
+    }
     void* unrelated{};
     OK(r::Malloc(&unrelated, 64));
     OK(r::Memset(unrelated, 36, 64));
     OK(r::DeviceSynchronize());
     OK(cuCtxPushCurrent(primary));
+    {
+      infini::rt::MultiStreamMemoryPool pool(gpu);
+      pool.release(pool.allocate(4096, replay.stream));
+      pool.trim();
+    }
     watched = replay.stream;
     attempts = launches = 0;
     OK(r::GraphLaunch(replay.exec, watched));

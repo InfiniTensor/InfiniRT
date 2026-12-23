@@ -117,7 +117,10 @@ can reclaim completed allocations on a recognized out-of-memory error.
 ## Stream-ordered reuse
 
 `MultiStreamMemoryPool` manages one device/context. Pass live explicit streams
-from that context, or null for synchronous CPU. Keep them alive through
+from that context, or null for synchronous CPU. On backends with native
+stream ownership checks, construction fails if the pool stream's identity
+cannot be established. Restore the context and construct a new pool.
+Keep the streams and their context alive through
 `trim()` after the last release or destruction of the pool and all owners.
 The pool serializes metadata changes. The application must finish submitting
 uses before handing off a pointer, including across host threads.
@@ -149,16 +152,30 @@ does not guarantee cross-stream memory visibility. Both pools therefore
 use an event on every foreign handoff on that backend. To avoid repeatedly
 moving the same block back and forth, the Ascend multi-stream cache keeps
 one idle block per size class and stream. Other streams may borrow excess
-blocks. Trim and memory pressure reclaim the idle reserves. Growth uses the backend async allocator
-when available, otherwise synchronous allocation. Explicit trim, recovery
-from out-of-memory and final destruction can wait. If a trim wait fails,
-retry trim after correcting the error. An unconfirmed final wait retains
-storage to prevent premature frees.
+blocks. Trim and memory pressure reclaim the idle reserves. Growth uses
+the backend async allocator when available, otherwise synchronous allocation.
+Explicit trim, recovery from out-of-memory and final destruction can wait.
+While waiting, the pool detaches the retired blocks and allows independent
+releases. A release during this wait may require a subsequent trim. If a
+wait fails, retry trim after correcting the error. An unconfirmed final
+wait retains storage to prevent premature frees.
+
+Both pools report uncertain native releases via `free_diagnostics()`.
+An error detected before calling the native free leaves the block available
+for retry. If the native free itself returns an error, it may already have
+consumed the address. The pool excludes the block from reuse and further
+free attempts. Check the cumulative `ambiguous_blocks`, `ambiguous_bytes`
+and `last_error` fields. Subsequent trims process other idle blocks and
+continue to report the uncertainty. These counters do not measure actual
+leaked memory.
 
 Release raw blocks before pool destruction. For async work or graph capture,
 call `auto owner = pool.allocate_shared(bytes, stream);` before recording,
 pass `owner` to `Resources::hold`, and use `owner.get()` as the fixed address.
-The last alias retires the block and may outlive the pool object. Never
+The last alias retires the block and may outlive the pool object. On NVIDIA
+and Hygon, final cleanup can temporarily enter the pool's native context
+when the driver provides context identity and stack operations. On other
+backends, make the owning context usable on the cleanup thread. Never
 manually release that pointer. Serialize capture transitions with pool
 operations. Keep eager operations outside capture, including native capture
 on backends without capture queries.
@@ -213,6 +230,10 @@ done.release();
   Call `poll()` or `drain()` to reclaim discarded work and queue entries.
   There is no background worker. If enqueueing or recording the event fails,
   drain the queue before reusing resources. Never repeat a partial submission.
+  The queue records any missing submission marker before accepting a new
+  callback. A failed marker retry rejects that callback and keeps the
+  original resources. A drain that encounters a query error still checks
+  independent batches without blocking on the failed item.
   If destroying an event fails after completion was confirmed, each copy
   of its handle keeps reporting the error. The queue retires that entry,
   continues collecting completed work and reports the cleanup error before

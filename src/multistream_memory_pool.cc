@@ -6,7 +6,9 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -55,7 +57,13 @@ struct MultiStreamMemoryPool::State::Cache {
       : pool(device, ReusableMemoryPool::Growth::Adaptive) {
     detail::DeviceScope guard(device.type(), device.index(), true);
     caps = runtime::GetExtensionCapabilities();
-    if (caps.stream_context) context = runtime::PoolContext(pool.stream());
+    if (caps.stream_context) {
+      context = runtime::PoolContext(pool.stream());
+      if (!context.valid())
+        throw std::runtime_error(
+            "cannot identify pool stream context, status=" +
+            std::to_string(context.native_status));
+    }
   }
 
   void validate(Stream stream) const {
@@ -95,10 +103,19 @@ struct MultiStreamMemoryPool::State::Cache {
     auto device = pool.device();
     RequireEager(device);
     detail::RequireExplicitStream(device, stream);
-    detail::DeviceScope guard(device.type(), device.index(), true);
-    std::lock_guard<std::mutex> lock(mutex);
+    // A cache hit runs no user callback and never selects another device.
+    // Avoid setting the current device again on return. Growth has its
+    // own device scope, and validate still checks the native stream owner.
+    std::optional<detail::DeviceScope> guard;
+    int current = -1;
+    if (runtime_device_type() != device.type() ||
+        runtime::GetDevice(&current) != runtime::kSuccess ||
+        current != device.index())
+      guard.emplace(device.type(), device.index(), true);
+    std::unique_lock<std::mutex> lock(mutex);
     validate(stream);
-    auto& bin = bins[ReusableMemoryPool::bucket_size_(bytes)];
+    const auto size = ReusableMemoryPool::bucket_size_(bytes);
+    auto& bin = bins[size];
     auto& target = bin[stream];
     Lane* source = &target;
     if (!source->head) {
@@ -127,9 +144,15 @@ struct MultiStreamMemoryPool::State::Cache {
       return block->ptr;
     }
 
+    // Growth may reclaim idle blocks and wait for device work. A concurrent
+    // trim can clear the empty bins, so look up the lane again afterwards.
+    lock.unlock();
     auto* data = pool.allocate_on_stream(bytes, stream, [this] { drain(); });
     try {
-      blocks.emplace(data, Block{data, &bin, &target, stream, shared});
+      lock.lock();
+      auto& current = bins[size];
+      blocks.emplace(data,
+                     Block{data, &current, &current[stream], stream, shared});
     } catch (...) {
       pool.deallocate(data);
       throw;
@@ -202,38 +225,67 @@ struct MultiStreamMemoryPool::State::Cache {
     }
   }
 
-  // A retirement after a failed drain requires a fresh checkpoint, even
-  // when reusing the same address on the same stream.
+  // Serialize checkpoint retries, but leave the cache available while
+  // waiting. Only blocks detached before recording belong to this drain.
   void drain(bool disposing = false) {
     RequireEager(pool.device());
+    std::lock_guard<std::mutex> drain_lock(drain_mutex);
     if (!checkpoints.empty()) finish_checkpoints(disposing);
+    std::unique_lock<std::mutex> lock(mutex);
     if (dirty && pool.device().type() != Device::Type::kCpu) {
+      decltype(checkpoints) next;
       for (auto& entry : blocks) {
         auto& block = entry.second;
         if (block.live) continue;
-        checkpoints.try_emplace(block.primary);
-        for (auto reader : block.readers) checkpoints.try_emplace(reader);
+        next.try_emplace(block.primary);
+        for (auto reader : block.readers) next.try_emplace(reader);
       }
-      dirty = false;
-      finish_checkpoints(disposing);
+      checkpoints.swap(next);
     }
+    dirty = false;
+    Block* pending = nullptr;
     for (auto& bin : bins) {
       for (auto& entry : bin.second) {
         auto& head = entry.second.head;
         while (head) {
-          auto* ptr = head->ptr;
-          pool.deallocate(ptr);
-          head = head->next;
-          blocks.erase(ptr);
+          auto* block = head;
+          head = block->next;
+          block->next = pending;
+          pending = block;
         }
       }
+    }
+    try {
+      if (!checkpoints.empty()) {
+        lock.unlock();
+        finish_checkpoints(disposing);
+        lock.lock();
+      }
+      while (pending) {
+        auto* ptr = pending->ptr;
+        pool.deallocate(ptr);
+        pending = pending->next;
+        blocks.erase(ptr);
+      }
+      if (blocks.empty()) bins.clear();
+    } catch (...) {
+      // Restore reuse without allocating. Keep unfinished events for retry.
+      // Every subsequent release, including during the wait, sets dirty.
+      if (!lock.owns_lock()) lock.lock();
+      while (pending) {
+        auto* block = pending;
+        pending = block->next;
+        block->next = block->lane->head;
+        block->lane->head = block;
+      }
+      throw;
     }
   }
 
   static void dispose(Cache* state) noexcept {
     try {
       auto device = state->pool.device();
-      detail::DeviceScope guard(device.type(), device.index(), true);
+      detail::PoolCleanupScope guard(device, state->context);
       state->drain(true);
       if (!state->blocks.empty())
         throw std::logic_error("pool still has live allocations");
@@ -254,6 +306,7 @@ struct MultiStreamMemoryPool::State::Cache {
   std::mutex mutex;
   std::map<std::size_t, Bin> bins;
   std::unordered_map<std::byte*, Block> blocks;
+  std::mutex drain_mutex;
   std::map<Stream, runtime::Event> checkpoints;
   bool dirty = false;
 };
@@ -297,10 +350,12 @@ void MultiStreamMemoryPool::release(std::byte* ptr) {
 void MultiStreamMemoryPool::trim() {
   auto device = state_->cache->pool.device();
   detail::DeviceScope guard(device.type(), device.index(), true);
-  std::lock_guard<std::mutex> lock(state_->cache->mutex);
   state_->cache->drain();
   state_->cache->pool.trim();
-  if (state_->cache->blocks.empty()) state_->cache->bins.clear();
+}
+
+PoolFreeDiagnostics MultiStreamMemoryPool::free_diagnostics() const {
+  return state_->cache->pool.free_diagnostics();
 }
 
 }  // namespace infini::rt

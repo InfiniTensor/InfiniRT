@@ -187,6 +187,14 @@ struct CompletionQueue::State {
   };
   std::deque<Checkpoint> tracked;
   std::size_t retirements = 0;
+  // Only the most recent submission can lack a marker. Its checkpoint
+  // owns this state and no external handle has escaped yet.
+  Completion::State* unrecorded = nullptr;
+
+  void record_submission() {
+    unrecorded->record();
+    unrecorded = nullptr;
+  }
 
   void track(const Completion& completion, std::size_t retained,
              bool retirement = false) {
@@ -202,11 +210,14 @@ struct CompletionQueue::State {
     auto scan = [&](bool block) {
       for (auto it = tracked.begin(); it != tracked.end();) {
         try {
-          auto result = it->completion.state_->finish(block);
+          auto* checkpoint = it->completion.state_.get();
+          if (checkpoint == unrecorded) record_submission();
+          auto result = checkpoint->finish(block);
           if (!result) {
-            // Only opportunistic collection on submit may stop early.
-            // A graph can be handed off after a later submission.
-            if (!force && !wait) break;
+            // A failed submission must be sealed before any new work,
+            // even behind a pending event. Otherwise FIFO waits can
+            // block on a marker recorded after a later submission.
+            if (!force && !wait && !unrecorded) break;
             ++it;
             continue;
           }
@@ -237,16 +248,17 @@ struct CompletionQueue::State {
         delay = std::min(delay * 2, std::chrono::microseconds(1000));
         scan(false);
       }
-      if (failure) std::rethrow_exception(failure);
     }
     try {
-      queue.collect(wait, force);
+      // An unconfirmed checkpoint may need a ready batch's deleter, or
+      // vice versa. Harvest independent batches without blocking on error.
+      queue.collect(wait && !failure, force || failure);
     } catch (...) {
       // Independent completions have their own events, including graphs
       // whose last external handle has already been dropped.
       if (!failure) failure = std::current_exception();
     }
-    scan(wait);
+    if (!wait || !failure) scan(wait);
     if (failure) std::rethrow_exception(failure);
     Check(status, "destroy completion event");
   }
@@ -340,15 +352,16 @@ Completion CompletionQueue::submit_impl(Resources incoming,
   result.state_->prepare();
   result.state_->owner = std::make_shared<Resources>(std::move(resources));
   // Reserve before work. A callback can enqueue a prefix and then throw.
-  // On failure poll/drain records the missing marker without repeating work.
+  // On failure the next collection records the marker without repeating work.
   s.track(result, bytes);
+  s.unrecorded = result.state_.get();
   {
     detail::DeviceScope callback(s.ctx.device.type(), s.ctx.device.index(),
                                  true);
     work();
   }
   require_eager(s.query_capture, s.ctx);
-  result.state_->record();
+  s.record_submission();
   return result;
 }
 

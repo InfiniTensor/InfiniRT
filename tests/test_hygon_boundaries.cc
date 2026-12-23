@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <infini/rt.h>
+#include <infini/rt/multistream_memory_pool.h>
 
 #include <algorithm>
 #include <array>
@@ -183,6 +184,26 @@ void retry_context() {
   CHECK(popped == b && a != b);
   {
     CopyGraph copy(cudaStreamDefault);
+    // Final cleanup must record the tail in the pool's own context and
+    // leave the worker's original context on top of the driver stack.
+    std::shared_ptr<std::byte> allocation;
+    {
+      infini::rt::MultiStreamMemoryPool pool(
+          infini::rt::Device(infini::rt::Device::Type::kHygon, 0));
+      allocation = pool.allocate_shared(4096, copy.stream);
+      OK(r::MemsetAsync(allocation.get(), 23, 4096, copy.stream));
+    }
+    std::thread worker([&] {
+      infini::rt::set_runtime_device_type(infini::rt::Device::Type::kHygon);
+      OK(r::SetDevice(0));
+      OK(cuCtxPushCurrent(b));
+      allocation.reset();
+      CHECK(records == 1 && last_context == a);
+      CUcontext previous{};
+      OK(cuCtxPopCurrent(&previous));
+      CHECK(previous == b);
+    });
+    worker.join();
     for (cudaStream_t s : std::array<cudaStream_t, 3>{nullptr, cudaStreamLegacy,
                                                       cudaStreamPerThread}) {
       OK(r::Memset(copy.src, 83, copy.bytes.size()));

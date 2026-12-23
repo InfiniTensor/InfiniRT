@@ -31,6 +31,7 @@ constexpr Error injected_error = static_cast<Error>(
 thread_local bool pending = false, fail_destroy = false, fail_query = false;
 thread_local bool fail_wait = false, fail_create = false, fail_record = false;
 thread_local int frees = 0, streams_destroyed = 0, events_destroyed = 0;
+thread_local int record_attempts = 0;
 std::atomic<bool> hold_wait{false}, entered_wait{false};
 }  // namespace
 
@@ -53,6 +54,7 @@ Error EventRecord(Event event, Stream stream) {
                           reinterpret_cast<Host::Stream>(stream)));
   }
 #endif
+  ++record_attempts;
   if (std::exchange(fail_record, false)) return injected_error;
   return Backend::EventRecord(reinterpret_cast<Backend::Event>(event), stream);
 }
@@ -445,6 +447,31 @@ void user_context(ExecutionContext ctx, int devices) {
   };
   check(capabilities(ctx.device).graph, "user context capabilities");
   verify();
+  for (bool bind_primary : {false, true}) {
+    std::shared_ptr<std::byte> data;
+    {
+      MultiStreamMemoryPool pool(ctx.device);
+      data = pool.allocate_shared(256, ctx.stream);
+      check(r::MemsetAsync(data.get(), 7, 256, ctx.stream) == r::kSuccess &&
+                r::StreamSynchronize(ctx.stream) == r::kSuccess,
+            "user context pool write");
+    }
+    std::async(std::launch::async, [&] {
+      if (bind_primary)
+        check(select(primary) == CUDA_SUCCESS, "select primary context");
+      CUcontext before{}, after{};
+      check(current(&before) == CUDA_SUCCESS &&
+                before == (bind_primary ? primary : nullptr),
+            "unexpected initial thread context");
+      const int frees = r::frees, streams = r::streams_destroyed;
+      data.reset();
+      check(current(&after) == CUDA_SUCCESS && after == before,
+            "pool cleanup changed the worker context");
+      check(r::frees == frees + 1 && r::streams_destroyed == streams + 1,
+            "last owner failed to release the user context pool");
+    }).get();
+    verify();
+  }
   if (devices > 1) {
     check(capabilities(Device(ctx.device.type(), 1)).device_available,
           "other device capabilities");
@@ -494,6 +521,76 @@ void user_context(ExecutionContext ctx, int devices) {
 #endif
 
 #ifdef __linux__
+void delayed_marker(ExecutionContext ctx) {
+  for (bool callback_error : {false, true}) {
+    for (bool batched : {false, true}) {
+      CompletionQueue queue(ctx);
+      std::weak_ptr<int> first, partial, last;
+      r::pending = true;
+      queue.submit_async(tracked(first), [] {}).release();
+      int runs = 0;
+      r::fail_record = !callback_error;
+      failed([&] {
+        queue
+            .submit_async(tracked(partial),
+                          [&] {
+                            ++runs;
+                            if (callback_error)
+                              throw std::runtime_error("partial work");
+                          })
+            .release();
+      });
+      check(!r::fail_record && runs == 1, "initial submission failure");
+
+      // The pending head used to hide the missing marker. A failed
+      // retry must reject the next callback, including ordinary submit.
+      int marker = r::record_attempts;
+      auto submit = [&] {
+        auto work = [&] {
+          ++runs;
+          check(r::record_attempts == marker + 1, "late marker");
+        };
+        if (batched)
+          queue.submit(tracked(last), work);
+        else
+          queue.submit_async(tracked(last), work).release();
+      };
+      r::fail_record = true;
+      failed(submit);
+      check(
+          !r::fail_record && runs == 1 && !partial.expired() && last.expired(),
+          "failed marker retry admitted work or lost ownership");
+      marker = r::record_attempts;
+      submit();
+      check(runs == 2 && !first.expired() && !partial.expired() &&
+                !last.expired(),
+            "pending work replayed or released");
+      r::pending = false;
+      queue.drain();
+      check(first.expired() && partial.expired() && last.expired(),
+            "missing marker recovery");
+    }
+  }
+}
+
+void drain_query_failure(ExecutionContext ctx) {
+  CompletionQueue queue(ctx);
+  std::weak_ptr<int> batch, single;
+  r::pending = true;
+  queue.submit(tracked(batch), [] {});
+  queue.poll();  // Seal the ordinary batch before synchronizing.
+  queue.submit_async(tracked(single), [] {}).release();
+  check(r::StreamSynchronize(ctx.stream) == r::kSuccess, "sync drain test");
+  r::pending = false;
+  r::fail_query = r::fail_wait = true;
+  failed([&] { queue.drain(); });
+  check(!r::fail_query && r::fail_wait && batch.expired() && !single.expired(),
+        "drain failed to isolate a query error");
+  r::fail_wait = false;
+  queue.drain();
+  check(single.expired(), "drain query retry");
+}
+
 void pool_cleanup(ExecutionContext ctx) {
   for (auto* fault : {&r::fail_create, &r::fail_record, &r::fail_wait}) {
     MultiStreamMemoryPool pool(ctx.device);
@@ -752,6 +849,8 @@ int main() {
 #endif
 #ifdef INFINI_RT_HAS_GRAPH_API
 #ifdef __linux__
+  delayed_marker(ctx);
+  drain_query_failure(ctx);
   pool_cleanup(ctx);
 #endif
   if (capabilities(ctx.device).graph) {

@@ -135,6 +135,14 @@ struct ReusableMemoryPool::State {
   struct SizeClass {
     std::size_t block_size;
     std::vector<std::shared_ptr<Block>> free_blocks;
+    std::size_t block_count = 0;
+
+    // Reserve a return slot for every outstanding block before acquiring
+    // backing memory. A checkout rollback must work under sustained host OOM.
+    void reserve_return_slot() {
+      if (block_count == free_blocks.capacity())
+        free_blocks.reserve(2 * block_count + 1);
+    }
   };
   Device device_;
   runtime::Stream stream_ = nullptr;
@@ -142,6 +150,8 @@ struct ReusableMemoryPool::State {
   bool order_consumers_ = false;
   bool query_stream_ = false;
   bool query_capture_ = false;
+  bool query_error_ = false;
+  PoolFreeDiagnostics free_diagnostics_;
   bool pinned_mode_ = false;
   bool recovering_ = false;
   std::thread::id pin_owner_;
@@ -166,6 +176,7 @@ struct ReusableMemoryPool::State {
     check(status, "create pool stream");
     const auto caps = runtime::GetExtensionCapabilities();
     query_capture_ = caps.capture_query;
+    query_error_ = caps.last_error;
     query_stream_ = caps.stream_query;
     // The public single-stream allocator also orders previous uses on its
     // stream. The multi-stream cache orders those itself and only needs a
@@ -209,10 +220,18 @@ struct ReusableMemoryPool::State {
     }
     return retry;
   }
-  runtime::Error free_block_(void* ptr) {
-    return allocation_stream_ != nullptr
-               ? runtime::FreeAsync(ptr, allocation_stream_)
-               : runtime::Free(ptr);
+  void free_block_(const Block& block) {
+    const auto status = allocation_stream_ != nullptr
+                            ? runtime::FreeAsync(block.ptr, allocation_stream_)
+                            : runtime::Free(block.ptr);
+    // CUDA can report errors from earlier work. Even querying pointer
+    // attributes after cudaFreeAsync is undefined. Never infer ownership
+    // from the error code, or retry an address the SDK may have recycled.
+    if (status != runtime::kSuccess) {
+      ++free_diagnostics_.ambiguous_blocks;
+      free_diagnostics_.ambiguous_bytes += block.size;
+      free_diagnostics_.last_error = status;
+    }
   }
   void freeze_for_capture_(const std::shared_ptr<Block>& block) {
     if (pinned_mode_ && pin_owner_ == std::this_thread::get_id() &&
@@ -265,6 +284,7 @@ struct ReusableMemoryPool::State {
           block->use_count = 1;
           return reinterpret_cast<std::byte*>(block->ptr);
         }
+        cls.reserve_return_slot();
         block = std::make_shared<Block>();
         block->size = cls.block_size;
         block->kind = Block::Kind::SizeClass;
@@ -277,10 +297,11 @@ struct ReusableMemoryPool::State {
           all_blocks_.emplace(block->ptr, block);
           freeze_for_capture_(block);
           block->allocation_capture_generation = generation;
+          ++cls.block_count;
         } catch (...) {
           if (block->ptr) {
             all_blocks_.erase(block->ptr);
-            (void)free_block_(block->ptr);
+            free_block_(*block);
           }
           throw;
         }
@@ -323,7 +344,7 @@ struct ReusableMemoryPool::State {
             std::remove(large_blocks_.begin(), large_blocks_.end(), block),
             large_blocks_.end());
         all_blocks_.erase(block->ptr);
-        (void)free_block_(block->ptr);
+        free_block_(*block);
       }
       throw;
     }
@@ -377,8 +398,14 @@ struct ReusableMemoryPool::State {
       }
       std::lock_guard<std::mutex> lock(mutex_);
       for (auto& entry : all_blocks_)
-        if (entry.second->ptr)
-          warn(free_block_(entry.second->ptr), "free block");
+        if (entry.second->ptr) free_block_(*entry.second);
+      if (free_diagnostics_.ambiguous_blocks)
+        std::fprintf(stderr,
+                     "ReusableMemoryPool uncertain free outcome for %zu "
+                     "blocks (%zu bytes), last error=%lld\n",
+                     free_diagnostics_.ambiguous_blocks,
+                     free_diagnostics_.ambiguous_bytes,
+                     static_cast<long long>(free_diagnostics_.last_error));
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
@@ -586,6 +613,10 @@ std::size_t ReusableMemoryPool::pinned_bytes() {
     if (entry.second->pin_count > 0) bytes += entry.second->size;
   return bytes;
 }
+PoolFreeDiagnostics ReusableMemoryPool::free_diagnostics() const {
+  std::lock_guard<std::mutex> lock(state_->mutex_);
+  return state_->free_diagnostics_;
+}
 void ReusableMemoryPool::trim() {
   if (device().type() != Device::Type::kCpu && detail::managed_capture_active())
     throw std::logic_error("pool trim during managed capture");
@@ -598,27 +629,31 @@ void ReusableMemoryPool::trim() {
       throw std::logic_error("pool trim during capture");
   }
   std::lock_guard<std::mutex> lock(state_->mutex_);
-  for (auto& cls : state_->size_classes_) {
-    for (auto it = cls.free_blocks.begin(); it != cls.free_blocks.end();) {
-      if ((*it)->pin_count == 0) {
-        auto block = *it;
-        it = cls.free_blocks.erase(it);
-        state_->all_blocks_.erase(block->ptr);
-        check(state_->free_block_(block->ptr), "trim size-class block");
-      } else
-        ++it;
-    }
-  }
-  for (auto it = state_->large_blocks_.begin();
-       it != state_->large_blocks_.end();) {
-    if ((*it)->pin_count == 0 && !(*it)->in_use) {
+  auto trim_blocks = [&](auto& blocks, State::SizeClass* cls) {
+    for (auto it = blocks.begin(); it != blocks.end();) {
       auto block = *it;
-      it = state_->large_blocks_.erase(it);
+      if (block->pin_count || block->in_use) {
+        ++it;
+        continue;
+      }
+      // Preserve both indexes and the caller's pending error until a free
+      // can actually be submitted. Never consume prior asynchronous errors.
+      if (state_->query_error_)
+        check(runtime::PeekAtLastError(), "pending error before pool free");
+      it = blocks.erase(it);
+      if (cls) --cls->block_count;
       state_->all_blocks_.erase(block->ptr);
-      check(state_->free_block_(block->ptr), "trim large/exact block");
-    } else
-      ++it;
-  }
+      state_->free_block_(*block);
+    }
+  };
+  for (auto& cls : state_->size_classes_) trim_blocks(cls.free_blocks, &cls);
+  trim_blocks(state_->large_blocks_, nullptr);
+  const auto& diag = state_->free_diagnostics_;
+  if (diag.ambiguous_blocks)
+    throw std::runtime_error(
+        "uncertain pool free outcome for " +
+        std::to_string(diag.ambiguous_blocks) + " blocks, last error=" +
+        std::to_string(static_cast<long long>(diag.last_error)));
 }
 
 }  // namespace infini::rt

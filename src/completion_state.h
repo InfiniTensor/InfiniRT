@@ -19,7 +19,6 @@ struct Completion::State {
 
   ExecutionContext ctx;
   runtime::Event event{};
-  bool recorded = false;
   // A blocking waiter serializes event access but must never obstruct
   // graph retirement. Only final publication takes both locks.
   std::mutex observer;

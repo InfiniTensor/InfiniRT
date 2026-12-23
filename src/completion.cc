@@ -19,7 +19,6 @@ void Completion::State::prepare() { event = detail::EventOps{}.create(); }
 // Until this succeeds the queue owns the entry and no handle escapes.
 void Completion::State::record() {
   detail::EventOps{}.record(event, ctx.stream);
-  recorded = true;
 }
 
 Completion::State::~State() noexcept {
@@ -41,7 +40,6 @@ std::optional<r::Error> Completion::State::finish(bool block) {
     throw std::logic_error("completion during graph capture");
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
   detail::EventOps ops;
-  if (!recorded) record();
   if (block) {
     ops.wait(event);
   } else if (!ops.ready(event)) {

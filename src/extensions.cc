@@ -2,9 +2,9 @@
 
 #include <algorithm>
 
+#include "device_scope.h"
 #include "extension_capabilities.h"
 #ifdef WITH_NVIDIA
-#include "device_scope.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -46,6 +46,16 @@ auto current_context() {
 auto set_context() {
   static auto fn =
       driver_function<decltype(&cuCtxSetCurrent)>("cuCtxSetCurrent");
+  return fn;
+}
+auto push_context() {
+  static auto fn =
+      driver_function<decltype(&cuCtxPushCurrent)>("cuCtxPushCurrent_v2");
+  return fn;
+}
+auto pop_context() {
+  static auto fn =
+      driver_function<decltype(&cuCtxPopCurrent)>("cuCtxPopCurrent_v2");
   return fn;
 }
 auto stream_context() {
@@ -382,6 +392,59 @@ Error GraphTaskUpdateEnd(Stream s) {
 }
 #endif
 }  // namespace infini::rt::runtime
+
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
+namespace infini::rt::detail {
+PoolCleanupScope::Binding::Binding(const runtime::GraphContext& owner) {
+  if (owner.scope != runtime::GraphContext::Scope::Native) return;
+  CUcontext current = nullptr;
+#ifdef WITH_NVIDIA
+  const auto get = runtime::current_context();
+  const auto push = runtime::push_context();
+  const auto pop = runtime::pop_context();
+#else
+  const auto& driver = runtime::Runtime<Device::Type::kHygon>::Driver();
+  const auto get = driver.current;
+  const auto push = driver.push;
+  const auto pop = driver.pop;
+#endif
+  if (!get || get(&current) != CUDA_SUCCESS)
+    throw std::runtime_error("cannot inspect pool cleanup context");
+  if (current == owner.context) return;
+#ifdef WITH_HYGON
+  if (cudaGetDevice(&previous_device) != cudaSuccess)
+    throw std::runtime_error("cannot inspect pool cleanup device");
+  // DTK also exposes a primary context through an empty driver stack.
+  void* implicit = nullptr;
+  if (!current &&
+      runtime::Runtime<Device::Type::kHygon>::ActiveContext(&implicit) ==
+          cudaSuccess &&
+      implicit == owner.context)
+    return;
+#endif
+  if (!push || !pop ||
+      push(static_cast<CUcontext>(owner.context)) != CUDA_SUCCESS)
+    throw std::runtime_error("cannot enter pool cleanup context");
+  pushed = true;
+}
+
+PoolCleanupScope::Binding::~Binding() noexcept {
+  if (!pushed) return;
+  CUcontext previous = nullptr;
+#ifdef WITH_NVIDIA
+  const auto pop = runtime::pop_context();
+#else
+  const auto pop = runtime::Runtime<Device::Type::kHygon>::Driver().pop;
+#endif
+  if (pop(&previous) != CUDA_SUCCESS)
+    std::fputs("InfiniRT pool context restoration failed\n", stderr);
+#ifdef WITH_HYGON
+  if (cudaSetDevice(previous_device) != cudaSuccess)
+    std::fputs("InfiniRT pool device restoration failed\n", stderr);
+#endif
+}
+}  // namespace infini::rt::detail
+#endif
 
 #ifdef WITH_NVIDIA
 namespace infini::rt::detail {

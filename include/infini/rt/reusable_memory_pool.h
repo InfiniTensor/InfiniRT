@@ -11,6 +11,15 @@ namespace infini::rt {
 
 class MultiStreamMemoryPool;
 
+// Cumulative native free calls whose outcome could not be determined.
+// These blocks may already have been freed. Their addresses are never
+// retried or reused by the pool without a fresh native allocation.
+struct PoolFreeDiagnostics {
+  std::size_t ambiguous_blocks = 0;
+  std::size_t ambiguous_bytes = 0;
+  runtime::Error last_error = runtime::kSuccess;
+};
+
 // Block reuse and capture retention, independent of models/requests. The pool
 // owns one ordinary execution stream; consumers borrow stream(), never destroy
 // it. Raw allocation pointers require a live pool or a committed pin lease.
@@ -68,6 +77,10 @@ class ReusableMemoryPool {
   // True if the logical allocation predates this pin transaction.
   bool retain_for_capture(void* ptr);
   std::size_t pinned_bytes();
+  PoolFreeDiagnostics free_diagnostics() const;
+  // A failure before calling the native free leaves the block retryable.
+  // After an ambiguous free, trim continues to report the uncertainty
+  // even when it has successfully reclaimed all other unused blocks.
   void trim();
 
  private:
