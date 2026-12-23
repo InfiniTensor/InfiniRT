@@ -206,7 +206,11 @@ struct CompletionQueue::State {
     bytes += retained;
   }
 
-  void collect(bool wait, bool force = false) {
+  enum class Collection { Opportunistic, Poll, Capacity, Drain };
+  void collect(Collection mode) {
+    const bool final = mode == Collection::Drain;
+    const bool wait = final || mode == Collection::Capacity;
+    const bool force = mode != Collection::Opportunistic;
     detail::Reclaimer::Scope retire(reclaimer.get());
     std::exception_ptr failure;
     auto scan = [&](bool block) {
@@ -251,7 +255,15 @@ struct CompletionQueue::State {
       scan(false);
       while (!failure && !tracked.empty() && count > 1 &&
              (retirements || !queue.empty())) {
-        if (!queue.empty()) queue.collect(false, true);
+        if (!queue.empty()) {
+          try {
+            queue.collect_known(false, true);
+          } catch (...) {
+            failure = std::current_exception();
+            scan(false);
+            break;
+          }
+        }
         if (count <= 1) break;
         std::this_thread::sleep_for(delay);
         delay = std::min(delay * 2, std::chrono::microseconds(1000));
@@ -261,14 +273,30 @@ struct CompletionQueue::State {
     try {
       // An unconfirmed checkpoint may need a ready batch's deleter, or
       // vice versa. Harvest independent batches without blocking on error.
-      queue.collect(wait && !failure, force || failure);
+      queue.collect_known(wait && !failure, force || failure);
     } catch (...) {
       // Independent completions have their own events, including graphs
       // whose last external handle has already been dropped.
       if (!failure) failure = std::current_exception();
     }
     if (!wait || !failure) scan(wait);
+    // Capacity collection only recycles events. A drain closes them once
+    // all observable logical owners, including graph owners, have retired.
+    if (final && !failure) {
+      try {
+        queue.close_events();
+      } catch (...) {
+        failure = std::current_exception();
+      }
+    }
+    queue.check();
     if (failure) std::rethrow_exception(failure);
+  }
+
+  void maintain(bool wait) {
+    if (!reclaimer) return;
+    Check(reclaimer->collect_handles(wait), "retire SDK handles");
+    if (!wait) reclaimer->check_pressure(max_batches, max_bytes);
   }
 
   bool full(std::size_t incoming) const {
@@ -279,12 +307,14 @@ struct CompletionQueue::State {
   // A callback may drop the last queue owner. The active operation keeps
   // State alive until the scope and any local resources have been released.
   static void dispose(State* s) noexcept {
-    if (!s->queue.drained() || !s->tracked.empty()) {
+    if (!s->queue.drained() || !s->tracked.empty() ||
+        (s->reclaimer && s->reclaimer->has_handles())) {
       try {
         detail::DeviceScope guard(s->ctx.device.type(), s->ctx.device.index(),
                                   true);
         require_eager(s->query_capture, s->ctx);
-        s->collect(true);
+        s->collect(Collection::Drain);
+        s->maintain(true);
       } catch (...) {
         if (!s->queue.drained() || !s->tracked.empty()) {
           // Quarantine only unconfirmed owners. An already retired
@@ -352,8 +382,10 @@ Completion CompletionQueue::submit_impl(Resources incoming,
   }
 
   const auto bytes = resources.bytes_;
-  s.collect(false, s.full(bytes));
-  if (s.count && s.full(bytes)) s.collect(true);
+  s.collect(s.full(bytes) ? State::Collection::Poll
+                          : State::Collection::Opportunistic);
+  if (s.count && s.full(bytes)) s.collect(State::Collection::Capacity);
+  s.maintain(false);
   if (!track) {
     s.queue.retire(s.ctx.stream,
                    std::make_shared<State::Entry>(s, std::move(resources)));
@@ -383,14 +415,17 @@ void CompletionQueue::poll() {
   State::Scope scope(s);
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   require_eager(s.query_capture, s.ctx);
-  s.collect(false, true);
+  s.collect(State::Collection::Poll);
+  if (s.reclaimer)
+    Check(s.reclaimer->collect_handles(false), "retire SDK handles");
 }
 void CompletionQueue::drain() {
   auto& s = state();
   State::Scope scope(s);
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   require_eager(s.query_capture, s.ctx);
-  s.collect(true);
+  s.collect(State::Collection::Drain);
+  s.maintain(true);
   if (s.reclaimer) s.reclaimer->drain();
 }
 CompletionQueue::State& CompletionQueue::state() const {
@@ -409,7 +444,9 @@ CompletionQueue::~CompletionQueue() noexcept {
 }
 
 #ifdef INFINI_RT_HAS_GRAPH_API
-struct detail::GraphState {
+struct detail::GraphState : detail::HandleNode {
+  GraphState(ExecutionContext c, Resources inputs)
+      : ctx(c), resources(std::move(inputs)) {}
   ExecutionContext ctx;
   Resources resources;
   r::GraphContext native = r::CurrentGraphContext(ctx.stream);
@@ -435,6 +472,16 @@ struct detail::GraphState {
   r::GraphExec exec = nullptr;
   bool submitted = false, failed = false;
   Completion last;
+  // Untransferred replays have no queue yet. Their native events must
+  // observe the same close/free exclusion as submitted work.
+  std::shared_ptr<Reclaimer> replay_cleanup;
+  std::shared_ptr<Reclaimer> replay_destination() {
+    if (!replay_cleanup)
+      replay_cleanup = std::make_shared<Reclaimer>();
+    else
+      Check(replay_cleanup->collect_handles(false), "retire replay events");
+    return replay_cleanup;
+  }
   // While recording, own graphs retired by the callback without allocating
   // in a destructor. On an unconfirmed end the whole chain stays quarantined.
   std::unique_ptr<GraphState> retired;
@@ -458,6 +505,19 @@ struct detail::GraphState {
       retired = std::move(item->retired);
       dispose(std::move(item));
     }
+  }
+  static void retire(GraphState* state) noexcept {
+    // Never hold a completion or a logical owner in the native teardown list.
+    state->last.release();
+    {
+      DeviceScope guard(state->ctx.device.type(), state->ctx.device.index());
+      state->resources = Resources{};
+    }
+    state->close = [](HandleNode* node) noexcept {
+      delete static_cast<GraphState*>(node);
+      return r::kSuccess;
+    };
+    Reclaimer::Scope::retire(state);
   }
   ~GraphState() {
     if (exec && r::GraphExecDestroy(exec) != r::kSuccess)
@@ -529,6 +589,7 @@ Completion CapturedGraph::launch_impl(const ExecutionContext& c, bool track) {
   Completion result;
   if (track) {
     result = Completion(s.ctx);
+    result.state_->reclaimer = s.replay_destination();
     result.state_->prepare();
   }
   s.last.release();
@@ -551,6 +612,7 @@ Completion CapturedGraph::last_completion() {
   if (!s.replay_stream_ready())
     throw std::logic_error("foreign or capturing graph context");
   Completion result(s.ctx);
+  result.state_->reclaimer = s.replay_destination();
   result.state_->prepare();
   result.state_->record();
   s.last = result;
@@ -569,12 +631,13 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   if (!s.replay_stream_ready())
     throw std::logic_error("foreign or capturing graph context");
   q.queue.check();
+  q.maintain(false);
   detail::Reclaimer::Scope retire(q.reclaimer.get());
   Completion result = s.submitted ? last_completion() : Completion(s.ctx);
   // Once the event has completed the graph is safe to retire. Preserve
   // any destruction error on the returned handle and all replay copies.
   if (result.state_->finish(false).has_value()) {
-    state_.reset();
+    State::retire(state_.release());
     return result;
   }
 
@@ -587,15 +650,16 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   std::unique_lock<std::mutex> lock(checkpoint.ownership);
   if (!checkpoint.event) {
     lock.unlock();
-    state_.reset();
+    State::retire(state_.release());
     return result;
   }
   // Reserve both allocations before moving the graph. Do not create a
   // graph -> checkpoint -> graph ownership cycle.
-  auto retired = std::make_shared<std::unique_ptr<State>>();
+  using Retirement = std::unique_ptr<State, decltype(&State::retire)>;
+  auto retired = std::make_shared<Retirement>(nullptr, State::retire);
   q.track(result, bytes, true);
   s.last.release();
-  *retired = std::move(state_);
+  retired->reset(state_.release());
   checkpoint.owner = std::move(retired);
   return result;
 }

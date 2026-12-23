@@ -80,10 +80,13 @@ submission. Otherwise the checkpoint may follow the work waiting for the
 signal. Sealing alone does not release owners. Keep polling for completion
 or drain the queue while the dependent work is pending.
 
-Batch and retained byte thresholds apply to pending submissions. They
-trigger collection and can block. They do not limit memory waiting for
-physical reclamation. Call `drain()` periodically at a safe boundary,
-especially in loops that drop the last storage reference. Regions
+Batch and retained byte thresholds apply to pending submissions and
+can trigger a blocking collection. The same thresholds serve as high
+water marks for retired items and cached storage bytes. An individual
+retirement or an in-flight batch can exceed them. While above either
+mark the next submission or graph transfer throws before invoking the
+callback or consuming the graph. A successful `drain()` at a safe boundary
+clears the backlog. Observation and polling remain available. Regions
 of the same allocation count once per submission at the full retained size.
 Separate imports count independently. One large submission can exceed the
 byte threshold. Raw shared owners have no byte charge.
@@ -95,9 +98,9 @@ cannot be established. Log and handle errors from an explicit drain.
 If querying or waiting on a recorded batch event fails, the queue keeps the
 event and its owners. A later `poll()` or `drain()` retries observation without
 repeating the submission. If creating or recording a batch event fails, the
-queue rejects new work and retains the unconfirmed batches. In either case,
-collection still checks independent completion and graph events before
-reporting the error.
+queue rejects new work and retains the unconfirmed open batch. A sticky
+record error does not prevent earlier sealed batches, independent completions
+or graphs from retiring. A failed record is never queried or replayed.
 
 For cross-stream access, record a producer event, call the consumer context's
 `wait(producer_device, event)` and retain the allocation through the final
@@ -255,10 +258,13 @@ done.release();
 
 An event confirms device work through that checkpoint. A single observer
 detaches the event and owners and publishes device readiness. It releases
-both locks before destroying the SDK handle. A concurrent handle can see
-readiness during destruction. Once a destruction error is known it is
-reported by all copies. The queue keeps the entry until it knows that
-outcome. No observation retries destruction of a consumed handle.
+both locks before dropping logical owners. Native handle cleanup follows
+independently. During physical reclamation on another queue, observation
+hands off SDK handles to the queue or graph instead of entering a potentially
+blocking destructor. Polling and later submissions can advance this cleanup.
+A concurrent copy can see readiness before cleanup. Once known, an event
+destruction error is sticky for every copy. A deferred error can first surface
+on a later collection. No observation retries a consumed native handle.
 
 An imported owner can run arbitrary code on the observing thread.
 Keep such deleters nonblocking. In particular, do not wait for later work
@@ -273,7 +279,14 @@ stream and context alive through reclamation. Each finalizer selects the
 resource's device and, on NVIDIA and Hygon when available, its saved
 native context. The caller supplies usable contexts on other backends.
 
-Only an explicit successful drain or destruction runs these finalizers.
+An expired storage owner makes its backing allocation eligible for reuse.
+`Storage::allocate` may take an exact-size block, including from another
+queue, only with a matching device and verified current native context.
+The new allocation has a fresh identity and ownership control block. Unknown
+contexts never match. Closed pools cannot be reused this way. Logical owners
+and physical releases therefore need not have a one-to-one count.
+
+Only an explicit successful drain or destruction runs physical finalizers.
 No background thread starts a synchronous free, which could block even
 the destruction of an unrelated completed event inside the SDK. If
 queue destruction must quarantine unconfirmed submissions, already
@@ -282,9 +295,9 @@ retired finalizers can still run independently.
 Keep the queue, streams and contexts alive until all observers return.
 Then drain the queue before destroying streams or contexts. A concurrent
 drain may finish before an observer hands off its resources. Drain
-periodically to release deferred memory. Drain processes device
-checkpoints and independent owners before
-finishing physical reclamation. Do not make unrelated work wait for the
+to return idle memory to the SDK or relieve pressure from changing sizes
+and closed pools. Drain processes device checkpoints and independent
+owners before finishing physical reclamation. Do not make unrelated work wait for the
 drain or queue destructor that must reclaim its resources. On a failed
 wait, collection switches to polling, keeps the failed item and returns
 the first error for retry without resubmission.

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 #include "reclamation.h"
 
@@ -12,7 +13,8 @@ namespace infini::rt {
 
 // A checkpoint never reuses its native event for another submission.
 // Queue mutation is serialized separately from observation through handles.
-struct Completion::State {
+struct Completion::State : detail::HandleNode,
+                           std::enable_shared_from_this<State> {
   explicit State(const ExecutionContext& c) : ctx(c) {}
   ~State() noexcept;
   void prepare();
@@ -21,13 +23,16 @@ struct Completion::State {
   std::optional<runtime::Error> finish(bool block, bool collecting = false);
 
   ExecutionContext ctx;
-  runtime::Event event{};
+  runtime::Event event{}, consumed{};
+  std::shared_ptr<State> keeper;
+  static runtime::Error destroy(detail::HandleNode*) noexcept;
   // A blocking waiter serializes event access but must never obstruct
   // graph retirement. Only final publication takes both locks.
   std::mutex observer;
   std::mutex ownership;
-  // A null event publishes readiness. Only collectors need the final
-  // handle status before erasing an entry, even for a concurrent observer.
+  // A collector waits only until ownership and native cleanup have
+  // been handed off. A delayed close can still publish a sticky error.
+  std::thread::id publishing;
   std::condition_variable finalized;
   std::optional<runtime::Error> cleanup = runtime::kSuccess;
   std::shared_ptr<detail::Reclaimer> reclaimer;

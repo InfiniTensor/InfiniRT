@@ -4,6 +4,7 @@
 #include <deque>
 #include <exception>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -26,7 +27,13 @@ class CompletionQueue {
     if (failure_) std::rethrow_exception(failure_);
   }
 
-  bool empty() const { return !pending_; }
+  // Quarantined owners cannot make progress but prevent a full drain.
+  bool empty() const { return failure_ ? !has_sealed() : !pending_; }
+  bool has_sealed() const noexcept {
+    for (const auto& item : lanes_)
+      if (!item.second.sealed.empty()) return true;
+    return false;
+  }
   bool drained() const noexcept {
     return lanes_.empty() && reusable_.empty() && !failure_;
   }
@@ -37,15 +44,34 @@ class CompletionQueue {
 
   template <class Validate>
   void collect(bool wait, bool force, Validate validate) {
+    try {
+      collect_known(wait, force, validate);
+      if (wait) close_events();
+    } catch (...) {
+      check();
+      throw;
+    }
     check();
-    if (!wait && !force && ++ticks_ % 16 != 0) return;
+  }
+
+  void collect_known(bool wait, bool force = false) {
+    collect_known(wait, force, [](Stream) {});
+  }
+
+  // Let the outer queue progress independent completions before reporting
+  // a sticky marker failure. Observation errors still interrupt a wait.
+  template <class Validate>
+  void collect_known(bool wait, bool force, Validate validate) {
+    if (!wait && !force && !failure_ && ++ticks_ % 16 != 0) return;
     // Preflight every affected lane before recording or querying any event.
     // A temporarily captured stream can be retried after capture ends.
     for (const auto& [stream, lane] : lanes_)
       if (!lane.open.empty() || !lane.sealed.empty()) validate(stream);
     bool pending = false;
     for (auto& [stream, lane] : lanes_) {
-      if (!lane.open.empty()) {
+      if (!failure_ && !lane.open.empty()) {
+        const auto previous = lane.sealed.size();
+        bool acquired = false;
         try {
           auto& batch = lane.sealed.emplace_back();
           if (reusable_.empty()) {
@@ -54,12 +80,15 @@ class CompletionQueue {
             batch.event = reusable_.back();
             reusable_.pop_back();
           }
+          acquired = true;
           ops_.record(batch.event, stream);
           batch.resources.swap(lane.open);
         } catch (...) {
-          // Never query a partially created or unrecorded checkpoint.
+          // Keep the open owners quarantined. Only successful records
+          // belong to the FIFO, even when creation or allocation failed.
           failure_ = std::current_exception();
-          throw;
+          if (acquired) unrecorded_ = lane.sealed.back().event;
+          if (lane.sealed.size() != previous) lane.sealed.pop_back();
         }
       }
       // An observation error leaves the recorded fence and its owners in
@@ -77,19 +106,32 @@ class CompletionQueue {
       if (!lane.sealed.empty()) pending = true;
     }
     pending_ = pending;
-    if (!wait) return;
+    if (wait && !failure_) lanes_.clear();
+  }
+
+  // Do not close a spare event while a later logical owner might still
+  // have to signal a stream. The SDK can serialize even an idle event's
+  // destruction with a synchronous free in another queue.
+  void close_events() {
     // Every fence has been observed. A destroy error can follow a successful
     // native free, so never retry that handle or poison future submissions.
-    lanes_.clear();
     std::exception_ptr cleanup;
-    while (!reusable_.empty()) {
-      auto event = reusable_.back();
-      reusable_.pop_back();
+    auto destroy = [&](Event event) {
       try {
         ops_.destroy(event);
       } catch (...) {
         if (!cleanup) cleanup = std::current_exception();
       }
+    };
+    if (unrecorded_) {
+      auto event = *unrecorded_;
+      unrecorded_.reset();
+      destroy(event);
+    }
+    while (!reusable_.empty()) {
+      auto event = reusable_.back();
+      reusable_.pop_back();
+      destroy(event);
     }
     if (cleanup) std::rethrow_exception(cleanup);
   }
@@ -108,6 +150,7 @@ class CompletionQueue {
   std::map<Stream, Lane> lanes_;
 
   std::vector<Event> reusable_;
+  std::optional<Event> unrecorded_;
 
   unsigned ticks_ = 0;
   bool pending_ = false;

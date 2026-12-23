@@ -89,16 +89,13 @@ Layout layout(const TensorView& v) {
           v.dtype(),
           {v.strides().begin(), v.strides().end()}};
 }
-struct DeviceAllocation : detail::ReclaimNode {
+struct DeviceAllocation : detail::ReadyStorage {
   explicit DeviceAllocation(Device d) : device(d) {}
   Device device;
-  runtime::GraphContext context;
-  void* address = nullptr;
 
   static void release(DeviceAllocation* allocation) noexcept {
     allocation->destroy = reclaim;
-    if (!allocation->address ||
-        !detail::Reclaimer::Scope::defer(allocation, allocation->device))
+    if (!allocation->address || !detail::Reclaimer::Scope::cache(allocation))
       reclaim(allocation);
   }
   static void reclaim(detail::ReclaimNode* node) noexcept {
@@ -169,19 +166,26 @@ Storage Storage::import(Device d, void* p, Size n, std::shared_ptr<void> owner,
 }
 Storage Storage::allocate(Device d, Size n) {
   detail::DeviceScope guard(d.type(), d.index(), true);
-  // Reserve cleanup metadata before allocating device memory.
-  std::shared_ptr<DeviceAllocation> allocation(new DeviceAllocation(d),
-                                               DeviceAllocation::release);
-  void* p = nullptr;
-  if (n) {
-    auto e = runtime::Malloc(&p, n);
+  // Each checkout gets a fresh control block. A weak reference to a retired
+  // allocation can never lock a subsequent tenant of the same address.
+  DeviceAllocation* recycled = nullptr;
+  if (n && d.type() != Device::Type::kCpu)
+    recycled = static_cast<DeviceAllocation*>(
+        detail::Reclaimer::take(runtime::AllocationContext(d), n));
+  std::shared_ptr<DeviceAllocation> allocation(
+      recycled ? recycled : new DeviceAllocation(d), DeviceAllocation::release);
+  if (n && !recycled) {
+    void* ptr = nullptr;
+    auto e = runtime::Malloc(&ptr, n);
     if (e != runtime::kSuccess)
       throw std::runtime_error("Malloc: " +
                                std::to_string(static_cast<long long>(e)));
+    if (d.type() != Device::Type::kCpu)
+      allocation->context = runtime::AllocationContext(d);
+    allocation->capacity = n;
+    allocation->address = ptr;
   }
-  if (p && d.type() != Device::Type::kCpu)
-    allocation->context = runtime::AllocationContext(d);
-  allocation->address = p;
+  auto* p = allocation->address;
   std::shared_ptr<void> owner(allocation, p);
   return Storage(
       d, p, n, std::move(owner),

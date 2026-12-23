@@ -39,13 +39,18 @@ std::optional<r::Error> Completion::State::finish(bool block, bool collecting) {
   if (!event) {
     if (collecting && !cleanup) {
       if (!block) return std::nullopt;
+      if (publishing == std::this_thread::get_id())
+        throw std::logic_error("recursive drain during completion publication");
       finalized.wait(lock, [&] { return cleanup.has_value(); });
     }
     return cleanup.value_or(r::kSuccess);
   }
   if (detail::managed_capture_active())
     throw std::logic_error("completion during graph capture");
-  detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
+  // Queue collectors already selected this device. A public handle may
+  // instead be observed from an arbitrary thread.
+  std::optional<detail::DeviceScope> guard;
+  if (!collecting) guard.emplace(ctx.device.type(), ctx.device.index(), true);
   detail::EventOps ops;
   if (block) {
     ops.wait(event);
@@ -54,25 +59,41 @@ std::optional<r::Error> Completion::State::finish(bool block, bool collecting) {
   }
   // Commit once. Release both locks before entering any SDK destructor.
   std::unique_lock<std::mutex> transfer(ownership);
-  auto handle = std::exchange(event, nullptr);
+  consumed = std::exchange(event, nullptr);
   cleanup.reset();
+  publishing = std::this_thread::get_id();
   auto destination = std::move(reclaimer);
   auto retired = std::move(owner);
   transfer.unlock();
   lock.unlock();
 
-  // An error cannot undo completion or authorize a second destroy. Publish
-  // it for every copy and wake any queue collecting this checkpoint.
-  const auto status = r::EventDestroy(handle);
+  // Ownership is independent of both native cleanup phases. A user
+  // deleter can signal another stream while a peer queue is freeing memory.
+  detail::Reclaimer::Scope retire(destination.get());
+  if (retired) {
+    detail::DeviceScope restore(ctx.device.type(), ctx.device.index());
+    retired.reset();
+  }
+  keeper = shared_from_this();
+  close = destroy;
+  auto status = detail::Reclaimer::Scope::retire(this);
   lock.lock();
-  cleanup = status;
+  // Deferred cleanup can have completed on another thread by now.
+  if (!cleanup) cleanup = status;
+  status = *cleanup;
   lock.unlock();
   finalized.notify_all();
+  return status;
+}
 
-  // Drop logical owners now, but transfer blocking physical finalizers to
-  // the explicit reclamation boundary. Deleters can re-enter the API.
-  detail::Reclaimer::Scope retire(destination.get());
-  retired.reset();
+r::Error Completion::State::destroy(detail::HandleNode* node) noexcept {
+  auto& state = *static_cast<State*>(node);
+  auto owner = std::move(state.keeper);
+  auto status = r::EventDestroy(std::exchange(state.consumed, nullptr));
+  if (status != r::kSuccess) {
+    std::lock_guard<std::mutex> lock(state.observer);
+    state.cleanup = status;
+  }
   return status;
 }
 

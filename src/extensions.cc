@@ -208,6 +208,31 @@ GraphContext AllocationContext(Device device) noexcept {
   if (device.type() == Type::kHygon &&
       Native::ActiveContext(&result.context) == kSuccess && result.context)
     result.scope = GraphContext::Scope::Native;
+#elif defined(WITH_ASCEND)
+  if (device.type() == Type::kAscend &&
+      aclrtGetCurrentContext(&result.context) == ACL_SUCCESS && result.context)
+    result.scope = GraphContext::Scope::Current;
+#elif defined(WITH_METAX)
+  mcCtx_t current = nullptr;
+  if (device.type() == Type::kMetax && mcCtxGetCurrent(&current) == mcSuccess &&
+      current) {
+    result.context = current;
+    result.scope = GraphContext::Scope::Current;
+  }
+#elif defined(WITH_CAMBRICON) && defined(__linux__) && __has_include(<cn_api.h>)
+  CNcontext current = nullptr;
+  static const auto get = [] {
+    auto* driver = dlopen("libcndrv.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!driver) driver = dlopen("libcndrv.so.0", RTLD_LAZY | RTLD_LOCAL);
+    return driver ? reinterpret_cast<decltype(&cnCtxGetCurrent)>(
+                        dlsym(driver, "cnCtxGetCurrent"))
+                  : nullptr;
+  }();
+  if (device.type() == Type::kCambricon && get && get(&current) == CN_SUCCESS &&
+      current) {
+    result.context = current;
+    result.scope = GraphContext::Scope::Current;
+  }
 #endif
   return result;
 }

@@ -214,6 +214,74 @@ void batched_cleanup() {
   check(destroyed == 3, "destroyed event retried");
 }
 
+void sealed_before_marker_failure() {
+  struct Marker {};
+  struct Counts {
+    int created = 0, records = 0, polls = 0, waits = 0, destroyed = 0;
+    bool complete = false;
+  };
+  struct Ops {
+    Counts& c;
+    bool fail_create;
+    int create() {
+      if (++c.created == 2 && fail_create) throw Marker{};
+      return c.created;
+    }
+    void record(int event, int) {
+      ++c.records;
+      if (event == 2) throw Marker{};
+    }
+    bool ready(int event) {
+      check(event == 1, "queried unrecorded event");
+      ++c.polls;
+      return c.complete;
+    }
+    void wait(int event) {
+      check(event == 1, "waited on unrecorded event");
+      ++c.waits;
+    }
+    void destroy(int event) {
+      check(event == 1 || (event == 2 && !fail_create), "invalid destroy");
+      check(!(c.destroyed & event), "repeated destroy");
+      c.destroyed |= event;
+    }
+  };
+  auto expect_marker = [](auto operation) {
+    try {
+      operation();
+    } catch (const Marker&) {
+      return;
+    }
+    throw std::runtime_error("lost marker failure");
+  };
+  for (bool create : {false, true}) {
+    for (int ready_at : {0, 1, 2}) {
+      Counts c;
+      detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops> queue(
+          Ops{c, create});
+      auto earlier = std::make_shared<int>(0);
+      auto later = std::make_shared<int>(1);
+      queue.retire(1, earlier);
+      queue.collect(false, true);
+      queue.retire(1, later);
+      for (int i = 0; i < 3; ++i) {
+        c.complete = i == ready_at;
+        expect_marker([&] { queue.collect(i == 2, true); });
+        check(earlier.use_count() == (i < ready_at ? 2 : 1) &&
+                  queue.empty() == (i >= ready_at),
+              "sealed batch did not progress");
+      }
+      expect_marker([&] { queue.retire(1, earlier); });
+      expect_marker([&] { queue.collect(true); });
+      check(!queue.drained() && later.use_count() == 2 && c.created == 2 &&
+                c.records == (create ? 1 : 2) && c.waits == (ready_at == 2) &&
+                c.polls == (ready_at == 0 ? 2 : 3) &&
+                c.destroyed == (create ? 1 : 3),
+            "failed batch retried or released");
+    }
+  }
+}
+
 void empty_handle() {
   Completion empty;
   check(!empty.valid(), "default handle");
@@ -877,6 +945,7 @@ void graphs(ExecutionContext ctx) {
 
 int main() {
   batched_cleanup();
+  sealed_before_marker_failure();
   empty_handle();
   if (DeviceEnabled<Device::Type::kCpu>::value) {
     destroy_in_callback();
