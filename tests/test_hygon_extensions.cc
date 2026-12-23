@@ -240,8 +240,9 @@ int join_after_replay() {
   r::GraphExec exec{};
   OK(r::GraphInstantiate(&exec, copy.graph));
 
-  for (bool flags : {false, true}) {
-    const unsigned char value = flags ? 47 : 83;
+  for (int trial = 0; trial < 6; ++trial) {
+    const bool flags = trial % 2;
+    const unsigned char value = 47 + trial;
     OK(r::MemsetAsync(src, value, out.size(), b));
     watched_stream = b;
     markers = 0;
@@ -255,6 +256,13 @@ int join_after_replay() {
       OK(r::EventRecordWithFlags(external, b, cudaEventRecordExternal));
     OK(r::EventRecord(done, b));
     OK(r::StreamWaitEvent(a, done, 0));
+    if (trial >= 2) {
+      const auto status =
+          trial < 4 ? r::StreamQuery(b) : r::StreamSynchronize(b);
+      CHECK(status == cudaErrorStreamCaptureUnsupported);
+      (void)r::GetLastError();
+    }
+    CHECK(markers == 0);
     auto joined = r::StreamEndCaptureChecked(a);
     OK(joined.status);
     // Do not launch the newly captured graph. Its event on B cannot

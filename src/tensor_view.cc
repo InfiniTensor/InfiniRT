@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 #include "dispatcher.h"
 
@@ -85,6 +86,8 @@ bool TensorView::HasBroadcastDim() const {
   const ShapeView shape_view = shape();
   const StridesView strides_view = strides();
 
+  if (shape_view.size() != strides_view.size())
+    throw std::invalid_argument("shape/stride rank mismatch");
   for (Size i = 0; i < shape_view.size(); ++i) {
     if (shape_view[i] != 1 && strides_view[i] == 0) return true;
   }

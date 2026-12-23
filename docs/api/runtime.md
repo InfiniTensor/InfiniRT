@@ -176,17 +176,13 @@ header. See [Backends](../backends.md) for current support.
 ## Multi-Stream Memory Pool
 
 `<infini/rt/multistream_memory_pool.h>` provides `MultiStreamMemoryPool` for
-eager execution. Allocate on an explicit stream, register any additional
-streams with `record_use`, then call `release` after submitting all uses.
-Continue to order data dependencies with stream waits. The pool defers reuse
-until every registered stream has completed its work.
-
-The caller supplies streams on the pool device and keeps them alive through
-`trim()` or pool destruction after release. The CPU backend uses its
-synchronous null stream. Call `trim()` to wait for released allocations and
-return unused backing blocks. The new pool uses synchronous device allocation
-when growing and batched event polling for steady-state reuse. Use the existing
-`ReusableMemoryPool` contract for graph capture.
+eager execution. A released block can be reused immediately on its original
+stream. Register readers with `record_use` before their first use and call
+`acquire` before writing again. Cross-stream handoffs wait on the device only
+for outstanding dependencies when the backend can reliably confirm memory visibility.
+Ascend uses events for all foreign handoffs.
+See [stream-ordered reuse](managed.md#stream-ordered-reuse) for ownership,
+capture and synchronization rules.
 
 ## Backend-Specific Runtime Templates
 

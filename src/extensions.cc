@@ -4,6 +4,7 @@
 
 #include "extension_capabilities.h"
 #ifdef WITH_NVIDIA
+#include "device_scope.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -40,6 +41,11 @@ Function driver_function(const char* name) {
 auto current_context() {
   static auto fn =
       driver_function<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
+  return fn;
+}
+auto set_context() {
+  static auto fn =
+      driver_function<decltype(&cuCtxSetCurrent)>("cuCtxSetCurrent");
   return fn;
 }
 auto stream_context() {
@@ -125,7 +131,7 @@ ExtensionCapabilities QueryExtensionCapabilities(Error* status) {
 #endif
 }
 
-GraphContext CurrentGraphContext(Stream stream) {
+static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   GraphContext result;
   int index = 0;
   result.native_status = GetDevice(&index);
@@ -140,6 +146,11 @@ GraphContext CurrentGraphContext(Stream stream) {
   if (!Native::SupportsCurrentContext()) return result;
   void *current = nullptr, *owner = nullptr;
   result.native_status = Native::StreamContext(stream, &current, &owner);
+  if (bind && !result.native_status && !current) {
+    result.native_status = SetDevice(index);
+    if (!result.native_status)
+      result.native_status = Native::StreamContext(stream, &current, &owner);
+  }
   if (result.native_status || !current) return result;
   if (!Native::SupportsStreamContext()) {
     result.scope = GraphContext::Scope::Current;
@@ -156,6 +167,11 @@ GraphContext CurrentGraphContext(Stream stream) {
     return result;
   }
   result.native_status = current_context()(&current);
+  if (bind && !result.native_status && !current) {
+    result.native_status = SetDevice(index);
+    if (!result.native_status)
+      result.native_status = current_context()(&current);
+  }
   if (!result.native_status)
     result.native_status = stream_context()(stream, &owner);
   if (!result.native_status && current && current == owner) {
@@ -165,6 +181,12 @@ GraphContext CurrentGraphContext(Stream stream) {
 #endif
   return result;
 }
+
+GraphContext CurrentGraphContext(Stream stream) {
+  return ResolveContext(stream, false);
+}
+
+GraphContext PoolContext(Stream stream) { return ResolveContext(stream, true); }
 
 Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
   if (!least || !greatest) return unavailable;
@@ -360,3 +382,30 @@ Error GraphTaskUpdateEnd(Stream s) {
 }
 #endif
 }  // namespace infini::rt::runtime
+
+#ifdef WITH_NVIDIA
+namespace infini::rt::detail {
+DeviceScope::Context::Context(Device::Type target) noexcept {
+  constexpr auto gpu = Device::Type::kNvidia;
+  if (previous != gpu && target != gpu) return;
+  // A CPU dispatch selection does not imply there is no CUDA context.
+  // Let DeviceGuard compare the actual CUDA device before switching it.
+  if (target == gpu && previous != gpu) set_runtime_device_type(gpu);
+  if (auto get = runtime::current_context(); get && runtime::set_context()) {
+    if (get(&saved) != CUDA_SUCCESS) saved = nullptr;
+  }
+}
+
+DeviceScope::Context::~Context() noexcept {
+  if (runtime_device_type() != previous) set_runtime_device_type(previous);
+  if (!saved) return;
+  CUcontext current = nullptr;
+  if (runtime::current_context()(&current) == CUDA_SUCCESS && current == saved)
+    return;
+  const auto status = runtime::set_context()(saved);
+  if (status != CUDA_SUCCESS)
+    std::fprintf(stderr, "InfiniRT restore CUDA context error=%d\n",
+                 static_cast<int>(status));
+}
+}  // namespace infini::rt::detail
+#endif

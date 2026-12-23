@@ -8,15 +8,49 @@ namespace {
 int allocations = 0;
 int waits = 0;
 bool correct_backend = false;
+bool inject = false, fail_get = false, fail_set = false;
+int frees = 0;
 }  // namespace
 
 namespace infini::rt::runtime {
+Error GetDevice(int* index) {
+  if (fail_get) {
+    fail_get = false;
+    fail_set = true;
+    return cudaErrorUnknown;
+  }
+  if (runtime_device_type() == Device::Type::kCpu) {
+    *index = 0;
+    return kSuccess;
+  }
+  return cudaGetDevice(index);
+}
+
+Error SetDevice(int index) {
+  if (fail_set) {
+    fail_set = false;
+    return cudaErrorUnknown;
+  }
+  return runtime_device_type() == Device::Type::kCpu ? kSuccess
+                                                     : cudaSetDevice(index);
+}
+
+Error StreamQuery(Stream) { return cudaErrorNotReady; }
+
+Error FreeAsync(void* ptr, Stream stream) {
+  auto status = cudaFreeAsync(ptr, stream);
+  if (status == cudaSuccess) ++frees;
+  return status;
+}
+
 Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
   if (++allocations == 1) {
     *ptr = nullptr;
     return cudaErrorMemoryAllocation;
   }
-  return cudaMallocAsync(ptr, size, stream);
+  auto status = cudaMallocAsync(ptr, size, stream);
+  fail_get = inject && status == cudaSuccess;
+  return status;
 }
 
 Error StreamWaitEvent(Stream stream, Event event, unsigned flags) {
@@ -43,5 +77,23 @@ int main() {
       cudaStreamSynchronize(consumer) != cudaSuccess)
     return 3;
   pool.deallocate(ptr);
+  pool.trim();
+  if (frees != 1) return 5;
+  // Fail device selection after allocation, before the readiness event.
+  inject = true;
+  try {
+    (void)pool.allocate_on_stream(4096, consumer);
+    return 6;
+  } catch (const std::runtime_error&) {
+  }
+  inject = false;
+  if (allocations != 3 || fail_get || fail_set) return 7;
+  pool.trim();
+  if (frees != 2) return 8;
+  ptr = pool.allocate_on_stream(4096, consumer);
+  if (cudaStreamSynchronize(consumer) != cudaSuccess) return 9;
+  pool.deallocate(ptr);
+  pool.trim();
+  if (allocations != 4 || frees != 3) return 10;
   return cudaStreamDestroy(consumer) == cudaSuccess ? 0 : 4;
 }

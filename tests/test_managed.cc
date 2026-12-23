@@ -121,6 +121,10 @@ int main() {
     reject([&] { (void)x.view(); });
     auto broadcast = y.broadcast_to({1, 4});
     CHECK(broadcast.view().HasBroadcastDim());
+    reject([&] {
+      TensorView invalid{nullptr, {1, 4}, f, cpu, {1}};
+      (void)invalid.HasBroadcastDim();
+    });
     auto one = Tensor::bind(y.storage(), 0, {{1}, f, {PTRDIFF_MIN}});
     auto slice = one.slice(0, 0, 1);
     CHECK(slice.view().stride(0) == PTRDIFF_MIN);

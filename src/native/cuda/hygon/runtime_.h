@@ -262,9 +262,10 @@ struct Runtime<Device::Type::kHygon>
 
   static Error StreamSynchronize(Stream stream);
 
-  static Error StreamWaitEvent(Stream stream, Event event, unsigned flags = 0) {
+  static constexpr auto StreamWaitEvent = [](Stream stream, Event event,
+                                             unsigned flags = 0) {
     return cudaStreamWaitEvent(stream, event, flags);
-  }
+  };
 
   static constexpr auto EventCreate = [](auto&&... args) {
     return cudaEventCreate(std::forward<decltype(args)>(args)...);

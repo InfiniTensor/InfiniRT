@@ -1,4 +1,3 @@
-#include <infini/rt/device_guard.h>
 #include <infini/rt/tensor.h>
 
 #include <algorithm>
@@ -6,6 +5,8 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+
+#include "device_scope.h"
 
 namespace infini::rt {
 namespace {
@@ -139,7 +140,7 @@ Storage Storage::import(Device d, void* p, Size n, std::shared_ptr<void> owner,
   return Storage(d, p, n, std::move(owner), kind, a);
 }
 Storage Storage::allocate(Device d, Size n) {
-  DeviceGuard guard(d.type(), d.index(), true);
+  detail::DeviceScope guard(d.type(), d.index(), true);
   void* p = nullptr;
   if (n) {
     auto e = runtime::Malloc(&p, n);
@@ -149,7 +150,7 @@ Storage Storage::allocate(Device d, Size n) {
   }
   std::shared_ptr<void> owner(p, [d](void* data) noexcept {
     if (!data) return;
-    DeviceGuard guard(d.type(), d.index());
+    detail::DeviceScope guard(d.type(), d.index());
     if (!guard.active() || runtime::Free(data) != runtime::kSuccess)
       std::fputs("InfiniRT storage cleanup failed\n", stderr);
   });

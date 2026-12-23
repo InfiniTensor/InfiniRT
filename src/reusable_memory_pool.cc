@@ -1,4 +1,3 @@
-#include <infini/rt/device_guard.h>
 #include <infini/rt/reusable_memory_pool.h>
 
 #include <algorithm>
@@ -15,6 +14,8 @@
 #include <vector>
 
 #include "capture_scope.h"
+#include "device_scope.h"
+#include "stream_dependency.h"
 
 namespace infini::rt {
 namespace {
@@ -34,6 +35,10 @@ std::size_t align_up(std::size_t size, std::size_t alignment) {
     throw std::length_error("allocator request exceeds addressable size");
   return (size + alignment - 1) / alignment * alignment;
 }
+constexpr std::size_t kMiB = 1024 * 1024;
+constexpr std::size_t kBuckets[] = {32 * 1024, 256 * 1024, kMiB,      2 * kMiB,
+                                    4 * kMiB,  8 * kMiB,   16 * kMiB, 32 * kMiB,
+                                    64 * kMiB, 128 * kMiB, 256 * kMiB};
 // Optional native policies stay in InfiniRT. Unqualified backends fail closed.
 template <class Native, class = void>
 struct AllocationPolicy {
@@ -134,8 +139,8 @@ struct ReusableMemoryPool::State {
   Device device_;
   runtime::Stream stream_ = nullptr;
   runtime::Stream allocation_stream_ = nullptr;
-  // Only the eager multi-stream pool already waits for every former user.
-  bool order_consumers_;
+  bool order_consumers_ = false;
+  bool query_stream_ = false;
   bool query_capture_ = false;
   bool pinned_mode_ = false;
   bool recovering_ = false;
@@ -148,27 +153,30 @@ struct ReusableMemoryPool::State {
   std::unordered_set<Block*> capture_frozen_block_set_;
   std::mutex mutex_;
 
-  State(Device device, bool stream_ordered_growth)
-      : device_(device),
-        order_consumers_(stream_ordered_growth &&
-                         device.type() != Device::Type::kCpu) {
-    size_classes_ = {
-        {32 * 1024, {}},         {256 * 1024, {}},       {1 * 1024 * 1024, {}},
-        {2 * 1024 * 1024, {}},   {4 * 1024 * 1024, {}},  {8 * 1024 * 1024, {}},
-        {16 * 1024 * 1024, {}},  {32 * 1024 * 1024, {}}, {64 * 1024 * 1024, {}},
-        {128 * 1024 * 1024, {}}, {256 * 1024 * 1024, {}}};
+  State(Device device, Growth growth) : device_(device) {
+    for (auto bytes : kBuckets) size_classes_.push_back({bytes, {}});
     if (device_.type() == Device::Type::kCount)
       throw std::invalid_argument("invalid pool device type");
-    DeviceGuard guard{device_.type(), device_.index(), true};
+    detail::DeviceScope guard{device_.type(), device_.index(), true};
     const auto status = runtime::StreamCreate(&stream_);
     if (status != runtime::kSuccess && stream_ != nullptr) {
       warn(runtime::StreamDestroy(stream_), "partial stream destroy");
       stream_ = nullptr;
     }
     check(status, "create pool stream");
-    query_capture_ = runtime::GetExtensionCapabilities().capture_query;
-    if (stream_ordered_growth && device_.type() == Device::Type::kNvidia)
+    const auto caps = runtime::GetExtensionCapabilities();
+    query_capture_ = caps.capture_query;
+    query_stream_ = caps.stream_query;
+    // The public single-stream allocator also orders previous uses on its
+    // stream. The multi-stream cache orders those itself and only needs a
+    // bridge on a cold asynchronous allocation.
+    if (growth == Growth::PoolStream) {
+      order_consumers_ = device_.type() != Device::Type::kCpu;
+      if (device_.type() == Device::Type::kNvidia) allocation_stream_ = stream_;
+    } else if (caps.async_allocation) {
       allocation_stream_ = stream_;
+      order_consumers_ = true;
+    }
   }
 
   runtime::Error allocate_block_(void** ptr, std::size_t size) {
@@ -228,8 +236,7 @@ struct ReusableMemoryPool::State {
     } catch (...) {
     }
   }
-  std::byte* allocate_impl_(std::size_t size, bool exact,
-                            bool cache_only = false) {
+  std::byte* allocate_impl_(std::size_t size, bool exact) {
     if (size == 0) {
       if (exact)
         throw std::invalid_argument("exact allocator request must be nonzero");
@@ -258,7 +265,6 @@ struct ReusableMemoryPool::State {
           block->use_count = 1;
           return reinterpret_cast<std::byte*>(block->ptr);
         }
-        if (cache_only) return nullptr;
         block = std::make_shared<Block>();
         block->size = cls.block_size;
         block->kind = Block::Kind::SizeClass;
@@ -299,7 +305,6 @@ struct ReusableMemoryPool::State {
       block->use_count = 1;
       return reinterpret_cast<std::byte*>(block->ptr);
     }
-    if (cache_only) return nullptr;
     block = std::make_shared<Block>();
     block->size = size;
     block->kind = exact ? Block::Kind::Exact : Block::Kind::Large;
@@ -362,7 +367,7 @@ struct ReusableMemoryPool::State {
     // The final shared owner, not the user-facing pool object, closes the
     // queue. Never free backing storage if completion cannot be established.
     try {
-      DeviceGuard guard{device_.type(), device_.index(), true};
+      detail::DeviceScope guard{device_.type(), device_.index(), true};
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
@@ -409,19 +414,23 @@ ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
 ReusableMemoryPool::ReusableMemoryPool(Device device)
     : ReusableMemoryPool(device, Growth::PoolStream) {}
 ReusableMemoryPool::ReusableMemoryPool(Device device, Growth growth)
-    : state_(std::make_shared<State>(device, growth == Growth::PoolStream)) {}
+    : state_(std::make_shared<State>(device, growth)) {}
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
-std::byte* ReusableMemoryPool::try_allocate_cached_(std::size_t size) {
-  return state_->allocate_impl_(size, false, true);
+std::size_t ReusableMemoryPool::bucket_size_(std::size_t size) {
+  for (auto bytes : kBuckets)
+    if (size <= bytes) return bytes;
+  return align_up(size, 256);
 }
 std::byte* ReusableMemoryPool::allocate(std::size_t size) {
-  DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
+  detail::DeviceScope guard{state_->device_.type(), state_->device_.index(),
+                            true};
   return state_->allocate_impl_(size, false);
 }
 std::byte* ReusableMemoryPool::allocate_exact(std::size_t size) {
-  DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
+  detail::DeviceScope guard{state_->device_.type(), state_->device_.index(),
+                            true};
   return state_->allocate_impl_(size, true);
 }
 std::byte* ReusableMemoryPool::allocate_on_stream(std::size_t size,
@@ -431,7 +440,7 @@ std::byte* ReusableMemoryPool::allocate_on_stream(std::size_t size,
 std::byte* ReusableMemoryPool::allocate_on_stream(
     std::size_t size, runtime::Stream consumer,
     const MemoryPressureHandler& reclaim) {
-  DeviceGuard guard(device().type(), device().index(), true);
+  detail::DeviceScope guard(device().type(), device().index(), true);
   auto check_detached = [&] {
     if (device().type() != Device::Type::kCpu &&
         detail::managed_capture_active())
@@ -464,28 +473,20 @@ std::byte* ReusableMemoryPool::allocate_on_stream(
     } reset{*state_};
     check_detached();
     if (reclaim) {
-      DeviceGuard callback(device().type(), device().index(), true);
+      detail::DeviceScope callback(device().type(), device().index(), true);
       reclaim();
     }
     // Re-select the pool device before retrying and before bridging streams.
-    DeviceGuard restore(device().type(), device().index(), true);
+    detail::DeviceScope restore(device().type(), device().index(), true);
     check_detached();
     trim();
     ptr = state_->allocate_impl_(size, false);
   }
   if (ptr && state_->order_consumers_ && consumer != stream()) {
-    DeviceGuard bridge(device().type(), device().index(), true);
-    runtime::Event ready = nullptr;
     try {
-      check(runtime::EventCreate(&ready), "allocation readiness");
-      check(runtime::EventRecord(ready, stream()), "record allocation");
-      check(runtime::StreamWaitEvent(consumer, ready, 0),
-            "wait for allocation");
-      check(runtime::EventDestroy(std::exchange(ready, nullptr)),
-            "destroy readiness event");
+      detail::DeviceScope bridge(device().type(), device().index(), true);
+      detail::OrderAfter(consumer, stream(), state_->query_stream_);
     } catch (...) {
-      if (ready)
-        warn(runtime::EventDestroy(ready), "destroy allocation readiness");
       deallocate(ptr);
       throw;
     }
@@ -588,7 +589,8 @@ std::size_t ReusableMemoryPool::pinned_bytes() {
 void ReusableMemoryPool::trim() {
   if (device().type() != Device::Type::kCpu && detail::managed_capture_active())
     throw std::logic_error("pool trim during managed capture");
-  DeviceGuard guard{state_->device_.type(), state_->device_.index(), true};
+  detail::DeviceScope guard{state_->device_.type(), state_->device_.index(),
+                            true};
   if (state_->query_capture_) {
     runtime::CaptureState capture;
     check(runtime::StreamGetCaptureState(stream(), &capture), "query capture");

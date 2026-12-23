@@ -1,3 +1,4 @@
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <infini/rt.h>
@@ -21,21 +22,40 @@ namespace r = infini::rt::runtime;
 #define OK(call) CHECK(static_cast<int>(call) == 0)
 
 thread_local bool hide_driver = false;
+thread_local const char* partial_driver = nullptr;
+thread_local bool hide_retain = false;
+thread_local int retain_queries = 0;
 thread_local bool fail_table = false;
 thread_local int launches = 0;
 thread_local cudaStream_t watched = nullptr;
 thread_local int attempts = 0;
 thread_local int failures = 0;
+thread_local bool fail_capture = false;
 }  // namespace
 
 // Bind InfiniRT to its immediate-marker fallback without replacing the SDK.
 extern "C" void* dlopen(const char* name, int flags) noexcept {
-  if (hide_driver && name && std::strcmp(name, "libcuda.so.1") == 0)
-    return nullptr;
+  if (hide_driver && name && std::strcmp(name, "libcuda.so.1") == 0) {
+    if (!partial_driver) return nullptr;
+    name = partial_driver;
+  }
   static auto open =
       reinterpret_cast<decltype(&dlopen)>(dlsym(RTLD_NEXT, "dlopen"));
   CHECK(open);
   return open(name, flags);
+}
+
+extern "C" cudaError_t cudaGetDriverEntryPoint(
+    const char* name, void** fn, unsigned long long flags,
+    cudaDriverEntryPointQueryResult* result) {
+  if (std::strcmp(name, "cuDevicePrimaryCtxRetain") == 0) {
+    ++retain_queries;
+    if (hide_retain) return cudaErrorNotSupported;
+  }
+  static auto get = reinterpret_cast<decltype(&cudaGetDriverEntryPoint)>(
+      dlsym(RTLD_NEXT, "cudaGetDriverEntryPoint"));
+  CHECK(get);
+  return get(name, fn, flags, result);
 }
 
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
@@ -57,6 +77,18 @@ extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t exec,
   CHECK(launch);
   ++launches;
   return launch(exec, stream);
+}
+
+extern "C" cudaError_t cudaStreamIsCapturing(cudaStream_t stream,
+                                             cudaStreamCaptureStatus* state) {
+  if (watched && watched == stream && fail_capture) {
+    fail_capture = false;
+    return cudaErrorUnknown;
+  }
+  static auto query = reinterpret_cast<decltype(&cudaStreamIsCapturing)>(
+      dlsym(RTLD_NEXT, "cudaStreamIsCapturing"));
+  CHECK(query);
+  return query(stream, state);
 }
 
 extern "C" cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
@@ -93,7 +125,7 @@ struct Replay {
     OK(r::GraphExecDestroy(exec));
     OK(r::GraphDestroy(graph));
     OK(r::Free(data));
-    OK(r::StreamDestroy(stream));
+    if (stream) OK(r::StreamDestroy(stream));
   }
 };
 
@@ -156,11 +188,126 @@ void retry_marker(Replay& replay, bool blocking, bool device_sync) {
   watched = nullptr;
   OK(r::Free(unrelated));
 }
+
+void return_after_event(bool flags) {
+  Replay replay(cudaStreamNonBlocking);
+  watched = replay.stream;
+  attempts = launches = 0;
+  failures = 2;
+  CHECK(r::GraphLaunch(replay.exec, watched) == cudaErrorMemoryAllocation);
+  r::Event event{};
+  OK(r::EventCreate(&event));
+  fail_capture = true;
+  CHECK(r::StreamQuery(watched) == cudaErrorUnknown);
+  CHECK(!fail_capture && attempts == 1);
+  fail_capture = true;
+  CHECK(r::EventRecord(event, watched) == cudaErrorUnknown);
+  CHECK(!fail_capture && attempts == 1);
+  CHECK(r::EventRecord(event, watched) == cudaErrorMemoryAllocation);
+  CHECK(attempts == 2 && launches == 1);
+  if (flags)
+    OK(r::EventRecordWithFlags(event, watched, 0));
+  else
+    OK(r::EventRecord(event, watched));
+  OK(r::EventSynchronize(event));
+  OK(r::EventDestroy(event));
+  OK(cudaStreamDestroy(watched));
+  replay.stream = watched = nullptr;
+  for (int i = 0; i < 3; ++i) {
+    OK(r::DeviceSynchronize());
+    OK(r::StreamSynchronize(nullptr));
+    unsigned char value = 0;
+    OK(r::Memcpy(&value, replay.data, 1, r::kMemcpyDeviceToHost));
+    CHECK(value == 77 && launches == 1);
+  }
+}
+
+void captured_retry(Replay& replay) {
+  r::Event ready{}, done{};
+  r::Stream root{};
+  OK(r::StreamCreate(&root));
+  OK(r::EventCreate(&ready));
+  OK(r::EventCreate(&done));
+  watched = replay.stream;
+  attempts = launches = 0;
+  failures = 1;
+  CHECK(r::GraphLaunch(replay.exec, watched) == cudaErrorMemoryAllocation);
+  OK(r::StreamBeginCapture(
+      root, r::StreamCaptureMode::kStreamCaptureModeThreadLocal));
+  OK(r::EventRecord(ready, root));
+  OK(r::StreamWaitEvent(watched, ready, 0));
+  OK(r::MemsetAsync(replay.data, 88, 64, watched));
+  OK(r::EventRecord(done, watched));
+  OK(r::StreamWaitEvent(root, done, 0));
+  CHECK(r::StreamSynchronize(watched) == cudaErrorStreamCaptureUnsupported);
+  CHECK(attempts == 2);
+  const auto capture = r::StreamEndCaptureChecked(root);
+  OK(capture.status);
+  OK(r::StreamSynchronize(watched));
+  CHECK(attempts == 3);
+  OK(r::DeviceSynchronize());
+  CHECK(attempts == 3 && launches == 1);
+  watched = nullptr;
+  OK(r::GraphDestroy(capture.graph));
+  OK(r::EventDestroy(ready));
+  OK(r::EventDestroy(done));
+  OK(r::StreamDestroy(root));
+}
+
+void partial_primary() {
+  CUdevice device{};
+  CUcontext primary{}, popped{};
+  OK(cuDeviceGet(&device, 0));
+  OK(cuDevicePrimaryCtxRetain(&primary, device));
+  {
+    Replay replay(cudaStreamNonBlocking);
+    void* unrelated{};
+    OK(r::Malloc(&unrelated, 64));
+    OK(r::Memset(unrelated, 36, 64));
+    OK(r::DeviceSynchronize());
+    OK(cuCtxPushCurrent(primary));
+    watched = replay.stream;
+    attempts = launches = 0;
+    OK(r::GraphLaunch(replay.exec, watched));
+    CHECK(launches == 1 && attempts == (hide_retain ? 1 : 0));
+    OK(cuCtxPopCurrent(&popped));
+    CHECK(popped == primary);
+    unsigned char value = 0;
+    OK(r::StreamSynchronize(nullptr));
+    OK(r::StreamSynchronize(cudaStreamLegacy));
+    OK(r::Memcpy(&value, unrelated, 1, r::kMemcpyDeviceToHost));
+    CHECK(value == 36 && attempts == (hide_retain ? 1 : 0));
+    OK(r::DeviceSynchronize());
+    OK(r::StreamSynchronize(watched));
+    CHECK(attempts == 1 && launches == 1);
+    OK(r::Free(unrelated));
+    watched = nullptr;
+    if (hide_retain) {
+      retry_marker(replay, false, false);
+      retry_marker(replay, false, true);
+      return_after_event(false);
+    } else {
+      CHECK(r::CurrentGraphContext(replay.stream).context == primary);
+    }
+  }
+  OK(cuDevicePrimaryCtxRelease(device));
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   infini::rt::set_runtime_device_type(infini::rt::Device::Type::kHygon);
+  OK(cuInit(0));
   OK(r::SetDevice(0));
+  if (argc == 3) {
+    partial_driver = argv[1];
+    hide_retain = std::strcmp(argv[2], "missing") == 0;
+    hide_driver = true;
+    CHECK(r::GetExtensionCapabilities().stream_context);
+    hide_driver = false;
+    CHECK(retain_queries == 1);
+    partial_primary();
+    return 0;
+  }
   hide_driver = true;
   CHECK(!r::GetExtensionCapabilities().current_context);
   hide_driver = false;
@@ -169,4 +316,7 @@ int main() {
   retry_marker(a, false, false);
   retry_marker(a, false, true);
   retry_marker(b, true, false);
+  captured_retry(a);
+  return_after_event(false);
+  return_after_event(true);
 }

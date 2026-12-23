@@ -7,6 +7,11 @@
 #include <stdexcept>
 
 namespace infini::rt {
+#ifdef WITH_NVIDIA
+namespace detail {
+class DeviceScope;
+}
+#endif
 
 // Select the owning resource's device and restore this thread's prior
 // selection.
@@ -50,6 +55,9 @@ class DeviceGuard {
   bool active() const noexcept { return active_; }
 
  private:
+#ifdef WITH_NVIDIA
+  friend class detail::DeviceScope;
+#endif
   template <Device::Type... types>
   static bool enabled(Device::Type type, List<types...>) noexcept {
     return ((type == types && DeviceEnabled<types>::value) || ...);

@@ -97,6 +97,15 @@ if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_infini_rt_test(test_hygon_recovery test_hygon_recovery.cc)
     target_link_libraries(test_hygon_recovery PRIVATE Threads::Threads
                                                      ${CMAKE_DL_LIBS})
+    add_library(hygon_partial_driver MODULE hygon_partial_driver.cc)
+    target_link_libraries(hygon_partial_driver PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(test_hygon_recovery hygon_partial_driver)
+    foreach(mode sdk missing)
+        add_test(NAME test_hygon_partial_${mode}
+                 COMMAND test_hygon_recovery $<TARGET_FILE:hygon_partial_driver>
+                         ${mode})
+        set_tests_properties(test_hygon_partial_${mode} PROPERTIES TIMEOUT 90)
+    endforeach()
     set_tests_properties(test_hygon_boundaries test_hygon_recovery
                          PROPERTIES TIMEOUT 90)
 endif()
@@ -104,6 +113,7 @@ endif()
 if(WITH_NVIDIA)
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_infini_rt_test(test_pool_retry test_pool_retry.cc)
+        set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
     endif()
     add_infini_rt_test(test_reusable_memory_pool_capture
                       test_reusable_memory_pool_capture.cc)
@@ -244,9 +254,14 @@ endif()
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
     add_infini_rt_test(test_completion test_completion.cc)
-    target_link_libraries(test_completion PRIVATE Threads::Threads)
+    target_link_libraries(test_completion PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_infini_rt_test(test_stream_reuse test_stream_reuse.cc)
+    target_link_libraries(test_stream_reuse PRIVATE Threads::Threads)
+    set_tests_properties(test_stream_reuse PROPERTIES
+                         TIMEOUT 120
+                         FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        set_target_properties(test_completion PROPERTIES ENABLE_EXPORTS ON)
+        set_target_properties(test_completion test_stream_reuse PROPERTIES ENABLE_EXPORTS ON)
         if(WITH_HYGON)
             set_target_properties(test_hygon_boundaries test_hygon_extensions
                                   test_hygon_recovery

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -12,6 +13,10 @@
 #include <utility>
 
 #include "../src/completion_queue.h"
+
+#if defined(__linux__) && defined(WITH_NVIDIA)
+#include <dlfcn.h>
+#endif
 
 #if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
 // Interpose only the generic entry points in this test executable. Force a
@@ -24,10 +29,33 @@ using Backend = generated_detail::DefaultErrorRuntime;
 constexpr Error injected_error = static_cast<Error>(
     Backend::kEventNotReady == static_cast<Error>(1) ? 2 : 1);
 thread_local bool pending = false, fail_destroy = false, fail_query = false;
-thread_local bool fail_wait = false;
+thread_local bool fail_wait = false, fail_create = false, fail_record = false;
 thread_local int frees = 0, streams_destroyed = 0, events_destroyed = 0;
 std::atomic<bool> hold_wait{false}, entered_wait{false};
 }  // namespace
+
+Error EventCreate(Event* event) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(Runtime<Device::Type::kCpu>::EventCreate(
+        reinterpret_cast<Runtime<Device::Type::kCpu>::Event*>(event)));
+#endif
+  if (std::exchange(fail_create, false)) return injected_error;
+  return Backend::EventCreate(reinterpret_cast<Backend::Event*>(event));
+}
+
+Error EventRecord(Event event, Stream stream) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu) {
+    using Host = Runtime<Device::Type::kCpu>;
+    return static_cast<Error>(
+        Host::EventRecord(reinterpret_cast<Host::Event>(event),
+                          reinterpret_cast<Host::Stream>(stream)));
+  }
+#endif
+  if (std::exchange(fail_record, false)) return injected_error;
+  return Backend::EventRecord(reinterpret_cast<Backend::Event>(event), stream);
+}
 
 // Stop a real waiter while it owns the observation lock, including on
 // devices without a stream host callback. Never replace the SDK wait.
@@ -76,6 +104,18 @@ Error Free(void* ptr) {
     return static_cast<Error>(Runtime<Device::Type::kCpu>::Free(ptr));
 #endif
   auto status = Backend::Free(ptr);
+  if (status == kSuccess && ptr) ++frees;
+  return status;
+}
+
+Error FreeAsync(void* ptr, Stream stream) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(Runtime<Device::Type::kCpu>::FreeAsync(
+        ptr, reinterpret_cast<Runtime<Device::Type::kCpu>::Stream>(stream)));
+#endif
+  auto status =
+      Backend::FreeAsync(ptr, reinterpret_cast<Backend::Stream>(stream));
   if (status == kSuccess && ptr) ++frees;
   return status;
 }
@@ -304,8 +344,175 @@ void timeout(ExecutionContext ctx) {
 #endif
 
 #ifdef INFINI_RT_HAS_GRAPH_API
+#ifdef WITH_NVIDIA
+void reverse_retirement(ExecutionContext ctx) {
+  auto scratch = ctx.workspace(256);
+  enum class Mode { Poll, Batch, Tracked };
+  for (auto mode : {Mode::Poll, Mode::Batch, Mode::Tracked}) {
+    const bool drain = mode != Mode::Poll;
+    static std::atomic<bool> entered, released, timed_out;
+    open = entered = released = timed_out = false;
+    CompletionQueue queue(ctx);
+    std::weak_ptr<int> earlier, later;
+    auto batch = tracked(earlier);
+    batch.hold(scratch);
+    if (drain)
+      batch.hold(
+          std::shared_ptr<void>(nullptr, [](void*) { released = true; }));
+    auto graph = CapturedGraph::capture(ctx, std::move(batch), [&] {
+      check(cudaMemsetAsync(const_cast<void*>(scratch.data()), 7, 256,
+                            ctx.stream) == cudaSuccess,
+            "reverse retirement capture");
+    });
+    check(cudaLaunchHostFunc(ctx.stream, gate, nullptr) == cudaSuccess,
+          "first retirement gate");
+    graph.launch_async(ctx).release();
+    cudaEvent_t marker{};
+    check(cudaEventCreate(&marker) == cudaSuccess &&
+              cudaEventRecord(marker, ctx.stream) == cudaSuccess,
+          "mark graph completion");
+    auto block = [&] {
+      check(cudaLaunchHostFunc(
+                ctx.stream,
+                [](void*) {
+                  entered = true;
+                  const auto limit = std::chrono::steady_clock::now() + 5s;
+                  while (!released && std::chrono::steady_clock::now() < limit)
+                    std::this_thread::sleep_for(1ms);
+                  timed_out = !released;
+                },
+                nullptr) == cudaSuccess,
+            "second retirement gate");
+    };
+    if (mode == Mode::Batch)
+      queue.submit(tracked(later), block);
+    else
+      queue.submit_async(tracked(later), block).release();
+    graph.release_async(queue).release();
+    check(!earlier.expired(), "graph retired before replay");
+    if (drain) {
+      // Neither event is ready when drain enters. Only retiring the
+      // earlier graph can unblock the later task.
+      auto opener = std::async(std::launch::async, [] {
+        std::this_thread::sleep_for(50ms);
+        open = true;
+      });
+      queue.drain();
+      opener.get();
+    } else {
+      open = true;
+      const auto limit = std::chrono::steady_clock::now() + 2s;
+      while (!entered && std::chrono::steady_clock::now() < limit)
+        std::this_thread::sleep_for(1ms);
+      check(entered && cudaEventQuery(marker) == cudaSuccess,
+            "graph was not ready at second gate");
+      queue.poll();
+      check(earlier.expired() && !later.expired(), "reverse queue poll");
+      released = true;
+      queue.drain();
+    }
+    check(!timed_out && earlier.expired() && later.expired(),
+          "reverse queue drain");
+    check(cudaEventDestroy(marker) == cudaSuccess, "destroy graph marker");
+  }
+}
+
+#ifdef __linux__
+void user_context(ExecutionContext ctx, int devices) {
+  // The test executable, like the library, must load without libcuda.
+  auto driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  check(driver != nullptr, "load CUDA driver");
+  using Create = CUresult (*)(CUcontext*, unsigned, CUdevice);
+  auto create = reinterpret_cast<Create>(dlsym(driver, "cuCtxCreate_v2"));
+  auto destroy = reinterpret_cast<decltype(&cuCtxDestroy)>(
+      dlsym(driver, "cuCtxDestroy_v2"));
+  auto select = reinterpret_cast<decltype(&cuCtxSetCurrent)>(
+      dlsym(driver, "cuCtxSetCurrent"));
+  auto current = reinterpret_cast<decltype(&cuCtxGetCurrent)>(
+      dlsym(driver, "cuCtxGetCurrent"));
+  check(create && destroy && select && current, "CUDA context entry points");
+  CUcontext primary{}, owner{};
+  check(current(&primary) == CUDA_SUCCESS && primary &&
+            create(&owner, 0, 0) == CUDA_SUCCESS && owner != primary,
+        "create user context");
+  check(!r::CurrentGraphContext(ctx.stream).valid(), "accepted foreign stream");
+  check(r::StreamCreate(&ctx.stream) == r::kSuccess, "user context stream");
+  auto verify = [&] {
+    CUcontext active{};
+    check(current(&active) == CUDA_SUCCESS && active == owner &&
+              r::CurrentGraphContext(ctx.stream).valid(),
+          "lost user context");
+  };
+  check(capabilities(ctx.device).graph, "user context capabilities");
+  verify();
+  if (devices > 1) {
+    check(capabilities(Device(ctx.device.type(), 1)).device_available,
+          "other device capabilities");
+    verify();
+  }
+  {
+    CompletionQueue queue(ctx);
+    verify();
+    auto scratch = ctx.workspace(256);
+    verify();
+    auto graph = CapturedGraph::capture(ctx, {}, [&] {
+      check(cudaMemsetAsync(const_cast<void*>(scratch.data()), 5, 256,
+                            ctx.stream) == cudaSuccess,
+            "user context capture");
+    });
+    graph.launch_async(ctx).wait();
+    verify();
+    queue
+        .submit_async({},
+                      [&] {
+                        check(select(primary) == CUDA_SUCCESS,
+                              "change context in callback");
+                      })
+        .wait();
+    verify();
+    bool changed = false;
+    failed([&] {
+      queue
+          .submit_async({},
+                        [&] {
+                          changed = cudaSetDevice(devices - 1) == cudaSuccess;
+                          throw std::runtime_error("partial submission");
+                        })
+          .release();
+    });
+    check(changed, "change device");
+    verify();
+    queue.drain();
+  }
+  verify();
+  check(r::StreamDestroy(ctx.stream) == r::kSuccess &&
+            destroy(owner) == CUDA_SUCCESS && select(primary) == CUDA_SUCCESS,
+        "destroy user context");
+  dlclose(driver);
+}
+#endif
+#endif
+
 #ifdef __linux__
 void pool_cleanup(ExecutionContext ctx) {
+  for (auto* fault : {&r::fail_create, &r::fail_record, &r::fail_wait}) {
+    MultiStreamMemoryPool pool(ctx.device);
+    auto* ptr = pool.allocate(256, ctx.stream);
+    pool.release(ptr);
+    *fault = true;
+    r::frees = 0;
+    failed([&] { pool.trim(); });
+    check(!*fault && !r::frees, "premature pool free");
+    // The failed checkpoint cannot cover a later retirement.
+    auto* next = pool.allocate(256, ctx.stream);
+    check(next == ptr, "lost block after trim failure");
+    check(r::MemsetAsync(next, 9, 256, ctx.stream) == r::kSuccess,
+          "write after trim failure");
+    pool.release(next);
+    r::events_destroyed = 0;
+    pool.trim();
+    check(r::frees == 1 && r::events_destroyed == 2, "pool trim retry");
+  }
   enum class Fault { None, Destroy, TrimDestroy, TrimWait };
   for (auto fault :
        {Fault::None, Fault::Destroy, Fault::TrimDestroy, Fault::TrimWait}) {
@@ -334,6 +541,24 @@ void pool_cleanup(ExecutionContext ctx) {
 
 void graph_cleanup(ExecutionContext ctx) {
   auto scratch = ctx.workspace(256);
+  {
+    CompletionQueue queue(ctx);
+    std::weak_ptr<int> token;
+    auto graph = CapturedGraph::capture(ctx, tracked(token), [&] {
+      check(r::MemsetAsync(const_cast<void*>(scratch.data()), 1, 256,
+                           ctx.stream) == r::kSuccess,
+            "capture immediate retirement test");
+    });
+    auto replay = graph.launch_async(ctx);
+    check(r::StreamSynchronize(ctx.stream) == r::kSuccess, "sync replay");
+    r::fail_destroy = true;
+    auto retired = graph.release_async(queue);
+    check(token.expired() && !r::fail_destroy, "completed graph retained");
+    rejected([&] { graph.launch(ctx); });
+    failed([&] { retired.query(); });
+    failed([&] { replay.wait(); });
+    queue.drain();
+  }
   enum class Fault { Destroy, BatchDestroy, Query, BatchQuery, BatchWait };
   for (auto fault : {Fault::Destroy, Fault::BatchDestroy, Fault::Query,
                      Fault::BatchQuery, Fault::BatchWait}) {
@@ -531,6 +756,12 @@ int main() {
 #endif
   if (capabilities(ctx.device).graph) {
     graphs(ctx);
+#ifdef WITH_NVIDIA
+    reverse_retirement(ctx);
+#ifdef __linux__
+    user_context(ctx, devices);
+#endif
+#endif
 #ifdef __linux__
     graph_cleanup(ctx);
 #endif

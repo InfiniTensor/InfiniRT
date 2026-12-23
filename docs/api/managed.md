@@ -114,11 +114,56 @@ pool work, including cache hits. Join any outstanding consumer work back
 to the pool stream before returning that block. The optional third argument
 can reclaim completed allocations on a recognized out-of-memory error.
 
-For a `MultiStreamMemoryPool`, release all live blocks before destruction.
-An event destruction error after all consumers finish is reported by `trim()`
-or logged during destruction. The pool still releases its backing storage
-when all blocks have been recycled. An unconfirmed wait or a failed block
-recycle during destruction leaves the pool quarantined.
+## Stream-ordered reuse
+
+`MultiStreamMemoryPool` manages one device/context. Pass live explicit streams
+from that context, or null for synchronous CPU. Keep them alive through
+`trim()` after the last release or destruction of the pool and all owners.
+The pool serializes metadata changes. The application must finish submitting
+uses before handing off a pointer, including across host threads.
+
+```cpp
+MultiStreamMemoryPool pool(device);
+auto* p = pool.allocate(bytes, producer);
+// Submit writes on producer.
+pool.record_use(p, reader);  // Submit reads on reader after this call.
+pool.record_use(p, second);  // These two readers can overlap.
+pool.acquire(p, producer);   // Join readers before writing again.
+pool.release(p);             // No more submissions using p.
+auto* next = pool.allocate(bytes, producer);
+pool.release(next);
+pool.trim();
+```
+
+The primary stream is recorded automatically. Additional readers depend
+on the primary stream at first registration. Repeat registration does
+nothing until an exclusive `acquire` starts a new set of uses. Do not write
+while other readers may be active. Dependencies are inserted at handoff
+and can include later work already submitted to those streams. Avoid
+queuing work that itself needs the handoff to make progress.
+
+Logical release is host bookkeeping. Same-stream reuse without other users
+needs no event. A foreign stream uses a wait only if the source is busy
+or readiness cannot be established. On Ascend, a successful stream query
+does not guarantee cross-stream memory visibility. Both pools therefore
+use an event on every foreign handoff on that backend. To avoid repeatedly
+moving the same block back and forth, the Ascend multi-stream cache keeps
+one idle block per size class and stream. Other streams may borrow excess
+blocks. Trim and memory pressure reclaim the idle reserves. Growth uses the backend async allocator
+when available, otherwise synchronous allocation. Explicit trim, recovery
+from out-of-memory and final destruction can wait. If a trim wait fails,
+retry trim after correcting the error. An unconfirmed final wait retains
+storage to prevent premature frees.
+
+Release raw blocks before pool destruction. For async work or graph capture,
+call `auto owner = pool.allocate_shared(bytes, stream);` before recording,
+pass `owner` to `Resources::hold`, and use `owner.get()` as the fixed address.
+The last alias retires the block and may outlive the pool object. Never
+manually release that pointer. Serialize capture transitions with pool
+operations. Keep eager operations outside capture, including native capture
+on backends without capture queries.
+
+## Managed graphs
 
 With `INFINI_RT_HAS_GRAPH_API`, capture only supported work on a dedicated
 stream and provide all fixed resources to `CapturedGraph::capture`. Launch
@@ -197,6 +242,9 @@ Waiting for replay alone leaves fixed inputs alive for future replays.
 use. Supply a queue on the same device, stream and generation. A completed
 or unused graph can retire immediately. Otherwise the queue and completion
 own its executable, graph and resources until completion is observed.
+Polling checks for completed graphs even behind newer pending work. If
+completion is confirmed but event destruction fails, retirement consumes
+the graph and returns a completion reporting that error.
 If the queue is full, release throws without consuming the graph. Poll or
 drain and retry retirement. A released graph cannot be reused. Serialize
 operations on a graph and keep observation and release outside capture.

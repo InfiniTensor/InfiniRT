@@ -11,8 +11,30 @@
 namespace infini::rt::runtime {
 using Hygon = Runtime<Device::Type::kHygon>;
 
+namespace {
+
+template <class F>
+void ResolveMissing(F& entry, const char* name) {
+  if (entry) return;
+  void* fn = nullptr;
+  if (cudaGetDriverEntryPoint(name, &fn, 0) == cudaSuccess)
+    entry = reinterpret_cast<F>(fn);
+}
+
+void ResolvePrimary(Hygon::ContextDriver& d) {
+  ResolveMissing(d.device, "cuDeviceGet");
+  ResolveMissing(d.retain, "cuDevicePrimaryCtxRetain");
+  ResolveMissing(d.release, "cuDevicePrimaryCtxRelease");
+}
+
+}  // namespace
+
 const Hygon::ContextDriver& Hygon::Driver() {
-  static const ContextDriver driver;
+  static const ContextDriver driver = [] {
+    ContextDriver d;
+    if (d.current) ResolvePrimary(d);
+    return d;
+  }();
   return driver;
 }
 
@@ -21,12 +43,27 @@ namespace {
 // A single copy lives in libinfinirt even when a consumer compiles the
 // backend headers with hidden visibility or loads multiple local plugins.
 struct GraphReplay : Hygon {
+  // A wait can join a capture after replay. Captured event nodes cannot
+  // complete earlier work, even if the SDK accepts the record.
+  static Error CheckMarker(Stream stream, bool* captured = nullptr) {
+    cudaStreamCaptureStatus capture{};
+    const auto status = cudaStreamIsCapturing(stream, &capture);
+    if (status != kSuccess) return status;
+    if (capture == cudaStreamCaptureStatusNone) return kSuccess;
+    if (captured) *captured = true;
+    return capture == cudaStreamCaptureStatusInvalidated
+               ? cudaErrorStreamCaptureInvalidated
+               : cudaErrorStreamCaptureUnsupported;
+  }
+
   // DTK 26.04 can report a completed graph while its final D2D copy still
   // contains stale data, even without a preceding wait. Close each batch
   // with a device marker before observing completion. No host wait is added.
   static Error RecordTail(Stream stream) {
+    auto status = CheckMarker(stream);
+    if (status != kSuccess) return status;
     Event tail = nullptr;
-    auto status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
+    status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
     if (status != kSuccess) return status;
     status = cudaEventRecord(tail, stream);
     const auto cleanup = cudaEventDestroy(tail);
@@ -93,25 +130,22 @@ struct GraphReplay : Hygon {
            stream == cudaStreamPerThread;
   }
 
-  template <class F>
-  static void ResolveMissing(F& entry, const char* name) {
-    if (entry) return;
-    void* fn = nullptr;
-    if (cudaGetDriverEntryPoint(name, &fn, 0) == kSuccess)
-      entry = reinterpret_cast<F>(fn);
+  static bool HasPrimary(const ContextDriver& d) {
+    return d.device && d.retain && d.release;
   }
 
   static Error RetryContext(void** context) {
-    // Normalize an empty driver stack to the device primary context, just
-    // as for batched launches. Keep DTK's fallback private to recovery.
+    // A missing optional driver can still support recovery via the SDK.
+    // Require the same identity for pushed and implicit primary contexts.
     static const auto driver = [] {
       auto d = Driver();
-      ResolveMissing(d.current, "cuCtxGetCurrent");
-      ResolveMissing(d.device, "cuDeviceGet");
-      ResolveMissing(d.retain, "cuDevicePrimaryCtxRetain");
-      ResolveMissing(d.release, "cuDevicePrimaryCtxRelease");
+      if (!d.current) {
+        ResolveMissing(d.current, "cuCtxGetCurrent");
+        ResolvePrimary(d);
+      }
       return d;
     }();
+    if (!HasPrimary(driver)) return cudaErrorNotSupported;
     return ResolveContext(driver, context, nullptr);
   }
 
@@ -149,7 +183,7 @@ struct GraphReplay : Hygon {
     return status == kSuccess ? MarkOrDefer(stream, device, spare, context)
                               : status;
   }
-  enum class Scope { kDevice, kDefault, kStream };
+  enum class Scope { kDevice, kDefault, kStream, kEvent };
   enum class StreamOrder { kSkip, kBlocking, kNonBlocking };
 
   // Resolve flags at the boundary. An SDK stream may reuse the same address
@@ -167,8 +201,14 @@ struct GraphReplay : Hygon {
     return kSuccess;
   }
 
-  static Error RetryMarkers(Scope scope, Stream stream = nullptr) {
-    if (!retry_pending.load(std::memory_order_acquire)) return kSuccess;
+  // A user record and a retry on the same stream must agree on device,
+  // context, PTDS thread and legacy aliasing. Hold the retry lock across
+  // submission so a later launch cannot be retired by an earlier record.
+  template <class Record>
+  static Error CoverRetries(Scope scope, Stream stream, Record record) {
+    const bool single = scope == Scope::kStream || scope == Scope::kEvent;
+    const auto target = stream == cudaStreamLegacy ? nullptr : stream;
+    bool recorded = false;
     int device = 0;
     auto status = cudaGetDevice(&device);
     if (status != kSuccess) return status;
@@ -177,11 +217,11 @@ struct GraphReplay : Hygon {
     auto& retries = pending->retries;
     void* context = nullptr;
     for (auto it = retries.begin(); it != retries.end();) {
-      if (scope == Scope::kStream && it->stream != stream) {
+      if (single && it->stream != target) {
         ++it;
         continue;
       }
-      const bool exact = scope == Scope::kStream && !IsSpecial(stream);
+      const bool exact = single && !IsSpecial(stream);
       if (it->device != device) {
         if (exact) return cudaErrorInvalidDevice;
         ++it;
@@ -213,12 +253,20 @@ struct GraphReplay : Hygon {
           continue;
         }
       }
-      status = RecordTail(it->stream);
-      if (status != kSuccess) return status;
+      if (!single || !recorded) {
+        status = record(it->stream);
+        if (status != kSuccess) return status;
+        recorded = true;
+      }
       it = retries.erase(it);
     }
     retry_pending.store(!retries.empty(), std::memory_order_release);
-    return kSuccess;
+    return scope == Scope::kEvent && !recorded ? record(stream) : kSuccess;
+  }
+
+  static Error RetryMarkers(Scope scope, Stream stream = nullptr) {
+    if (!retry_pending.load(std::memory_order_acquire)) return kSuccess;
+    return CoverRetries(scope, stream, RecordTail);
   }
 
   // Each handle belongs to exactly one shard, including when the caller
@@ -394,20 +442,25 @@ struct GraphReplay : Hygon {
   // the native record and retirement with launches on the same stream.
   template <class Record>
   static Error RecordEvent(Stream stream, Record record) {
-    if (!stream || !PendingGraphs::active_slots.load(std::memory_order_acquire))
+    const bool retry = retry_pending.load(std::memory_order_acquire);
+    if (!retry && (IsSpecial(stream) || !PendingGraphs::active_slots.load(
+                                            std::memory_order_acquire)))
       return record();
-    auto& shard = GraphBatches()->For(stream);
+    auto* pending = GraphBatches();
+    auto& shard = pending->For(stream);
+    // Launch can publish a retry while holding its shard. Keep that order.
     std::lock_guard<std::mutex> lock(shard.mutex);
     auto it = shard.streams.find(stream);
-    if (it == shard.streams.end()) return record();
+    if (!retry && it == shard.streams.end()) return record();
+    bool captured = false;
+    const auto check = CheckMarker(stream, &captured);
+    if (captured) return record();
+    if (check != kSuccess) return check;
 
-    // A wait may have joined another stream's capture since the last
-    // replay. Captured events describe dependencies, not device markers.
-    cudaStreamCaptureStatus capture{};
-    const auto queried = cudaStreamIsCapturing(stream, &capture);
-    const auto status = record();
-    if (status == kSuccess && queried == kSuccess &&
-        capture == cudaStreamCaptureStatusNone) {
+    const auto status = retry ? CoverRetries(Scope::kEvent, stream,
+                                             [&](Stream) { return record(); })
+                              : record();
+    if (status == kSuccess && it != shard.streams.end()) {
       shard.Complete(it->second);
       shard.streams.erase(it);
     }
@@ -418,7 +471,8 @@ struct GraphReplay : Hygon {
     auto* pending = GraphBatches();
     if (!pending) return cudaErrorMemoryAllocation;
     const auto& d = Driver();
-    if (IsSpecial(stream) || !d.current || !d.owner || !d.push || !d.pop)
+    if (IsSpecial(stream) || !d.current || !d.owner || !d.push || !d.pop ||
+        !HasPrimary(d))
       return LaunchImmediate(exec, stream);
 
     auto& shard = pending->For(stream);

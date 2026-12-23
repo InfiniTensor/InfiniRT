@@ -8,13 +8,12 @@
 
 namespace infini::rt {
 
-// An eager memory pool for one device. Pass explicit, live streams belonging to
-// that device (null for synchronous CPU). Keep them alive until all allocations
-// using them are released and trim() or pool destruction completes.
-// The caller orders producer/consumer work and submits all uses before release.
-// Serialize capture transitions with pool operations on all recorded streams.
-// Collection may reject a captured historical stream. Retry after capture.
-// On backends without capture queries, keep native captures outside pool use.
+// Thread-safe eager pool for one device/context. Use explicit live streams
+// from this context (null on CPU). Keep streams and context alive through
+// trim or final pool/owner destruction. Serialize capture transitions with
+// pool calls. Without native capture queries, exclude native captures.
+// Submit all uses before release or exclusive handoff. Dependencies are
+// inserted at handoff, so do not queue work waiting for that handoff first.
 class MultiStreamMemoryPool {
  public:
   explicit MultiStreamMemoryPool(Device device);
@@ -28,13 +27,25 @@ class MultiStreamMemoryPool {
   // The allocation stream is automatically recorded. Zero bytes returns null.
   std::byte* allocate(std::size_t bytes, runtime::Stream stream);
 
+  // Hold this owner in Resources for the entire lifetime of a captured
+  // graph. The final alias retires the allocation, even on another thread.
+  std::shared_ptr<std::byte> allocate_shared(std::size_t bytes,
+                                             runtime::Stream stream);
+
+  // Register a reader before its first use, after submitting producer
+  // writes. Readers may overlap. Re-registering a reader is a no-op.
   void record_use(std::byte* ptr, runtime::Stream stream);
 
-  // Use of the pointer after release is invalid. Null is a no-op.
+  // Join outstanding readers and the producer before exclusive access.
+  // This starts a new epoch, including when re-acquiring the original stream.
+  void acquire(std::byte* ptr, runtime::Stream stream);
+
+  // Logical release of a raw allocation. No work may use it afterwards.
+  // Null is a no-op. Never release a pointer from allocate_shared manually.
   void release(std::byte* ptr);
 
   // Wait for retired allocations and return unused backing blocks. Live
-  // allocations stay valid. Release all live allocations before destruction.
+  // allocations stay valid. Release all raw allocations before destruction.
   void trim();
 
  private:

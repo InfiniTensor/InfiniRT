@@ -173,6 +173,17 @@ int main() {
   static_assert(std::is_invocable_v<decltype(record), Event>);
   static_assert(
       std::is_invocable_v<decltype(record), Event, HygonRuntime::Stream>);
+  auto wait = HygonRuntime::StreamWaitEvent;
+  Event event{};
+  if (HygonRuntime::EventCreate(&event) != HygonRuntime::kSuccess ||
+      record(event) != HygonRuntime::kSuccess ||
+      HygonRuntime::StreamWaitEvent(nullptr, event) != HygonRuntime::kSuccess ||
+      HygonRuntime::StreamWaitEvent(nullptr, event, 0) !=
+          HygonRuntime::kSuccess ||
+      wait(nullptr, event) != HygonRuntime::kSuccess ||
+      wait(nullptr, event, 0) != HygonRuntime::kSuccess ||
+      HygonRuntime::EventDestroy(event) != HygonRuntime::kSuccess)
+    return 1;
   auto* volatile launch = &HygonRuntime::GraphLaunch;
   if (!launch) return 1;
   driver_entry_point =

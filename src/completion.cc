@@ -1,11 +1,10 @@
-#include <infini/rt/device_guard.h>
-
 #include <algorithm>
 #include <cstdio>
 #include <thread>
 
 #include "capture_scope.h"
 #include "completion_state.h"
+#include "device_scope.h"
 #include "event_ops.h"
 
 namespace infini::rt {
@@ -25,7 +24,7 @@ void Completion::State::record() {
 
 Completion::State::~State() noexcept {
   if (!event) return;
-  DeviceGuard guard(ctx.device.type(), ctx.device.index());
+  detail::DeviceScope guard(ctx.device.type(), ctx.device.index());
   if (!guard.active() || r::EventDestroy(event) != r::kSuccess)
     std::fputs("InfiniRT completion event destruction failed\n", stderr);
 }
@@ -40,7 +39,7 @@ std::optional<r::Error> Completion::State::finish(bool block) {
   if (!event) return cleanup;
   if (detail::managed_capture_active())
     throw std::logic_error("completion during graph capture");
-  DeviceGuard guard(ctx.device.type(), ctx.device.index(), true);
+  detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
   detail::EventOps ops;
   if (!recorded) record();
   if (block) {
