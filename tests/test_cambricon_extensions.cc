@@ -202,7 +202,14 @@ void Run() {
     return;
   }
   Success(rt::SetDevice(0));
+  cnrtMemPool_t pool = nullptr;
+  Success(cnrtDeviceGetMemPool(&pool, 0));
   const auto caps = rt::GetExtensionCapabilities();
+  Check(caps.async_allocation == (pool != nullptr),
+        "Async allocation disagrees with the device memory pool");
+#ifdef INFINI_RT_TEST_REQUIRE_CAMBRICON_POOL
+  Check(pool != nullptr, "Expected a CNRT device memory pool");
+#endif
   Check(caps.stream_id && caps.stream_query && caps.capture_query &&
             caps.event_record_flags && caps.last_error &&
             caps.graph_exec_update && caps.host_allocation,
@@ -233,7 +240,13 @@ void Run() {
   Success(rt::EventCreateWithFlags(
       &ready, CNRT_NOTIFIER_SYNC_WAIT | CNRT_NOTIFIER_DISABLE_TIMING));
   CheckPendingStream(a);
-  if (caps.async_allocation) CheckOrderedMemory(a, b, ready);
+  if (caps.async_allocation) {
+    CheckOrderedMemory(a, b, ready);
+  } else {
+    void* ptr = nullptr;
+    Check(rt::MallocAsync(&ptr, kBytes, a) != rt::kSuccess && !ptr,
+          "Async allocation succeeded without a device pool");
+  }
   CheckRecovery(a);
   void *src = nullptr, *dst = nullptr;
   Success(rt::Malloc(&src, kBytes));

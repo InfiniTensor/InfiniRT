@@ -15,7 +15,6 @@ using Runtime = infini::rt::runtime::Runtime<INFINI_RT_TEST_DEVICE_TYPE>;
 constexpr bool kExpectAsyncMemcpySuccess =
     INFINI_RT_TEST_EXPECT_ASYNC_MEMCPY_SUCCESS != 0;
 constexpr bool kSupportsHostMemory = INFINI_RT_TEST_SUPPORTS_HOST_MEMORY != 0;
-constexpr bool kSupportsAsyncMemory = INFINI_RT_TEST_SUPPORTS_ASYNC_MEMORY != 0;
 constexpr bool kSupportsMemGetInfo = INFINI_RT_TEST_SUPPORTS_MEM_GET_INFO != 0;
 constexpr bool kSupportsMemsetAsync = INFINI_RT_TEST_SUPPORTS_MEMSET_ASYNC != 0;
 constexpr bool kSupportsStreamWaitEvent =
@@ -125,6 +124,15 @@ void TestHostMemory(infini::rt::test::TestContext* context) {
 }
 
 void TestAsyncMemory(infini::rt::test::TestContext* context) {
+#ifdef INFINI_RT_TEST_PROBE_ASYNC_MEMORY
+  auto status = Runtime::kSuccess;
+  const bool supported = Runtime::SupportsAsyncAllocation(&status);
+  if (!context->Expect(status == Runtime::kSuccess,
+                       "Failed to probe the device memory pool."))
+    return;
+#else
+  constexpr bool supported = INFINI_RT_TEST_SUPPORTS_ASYNC_MEMORY != 0;
+#endif
   typename Runtime::Stream stream{};
   if (!CreateStream(context, &stream)) {
     return;
@@ -132,11 +140,11 @@ void TestAsyncMemory(infini::rt::test::TestContext* context) {
 
   void* ptr = nullptr;
   const auto malloc_status = Runtime::MallocAsync(&ptr, 16, stream);
-  ExpectStatus(context, malloc_status, kSupportsAsyncMemory,
+  ExpectStatus(context, malloc_status, supported,
                INFINI_RT_TEST_BACKEND_NAME
                " runtime should report expected async allocation support.");
 
-  if constexpr (kSupportsAsyncMemory) {
+  if (supported) {
     context->Expect(ptr != nullptr, INFINI_RT_TEST_BACKEND_NAME
                     " runtime async allocation should produce a pointer.");
     if (ptr != nullptr) {
@@ -148,6 +156,7 @@ void TestAsyncMemory(infini::rt::test::TestContext* context) {
                     " runtime should synchronize async memory operations.");
     }
   } else if (ptr != nullptr) {
+    context->Expect(false, "Unsupported async allocation returned a pointer.");
     ExpectSuccess(context, Runtime::Free(ptr),
                   INFINI_RT_TEST_BACKEND_NAME
                   " runtime should free unexpected async allocation.");

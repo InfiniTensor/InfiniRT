@@ -30,17 +30,14 @@ Completion::State::~State() noexcept {
     std::fputs("InfiniRT completion event destruction failed\n", stderr);
 }
 
-bool Completion::State::finish(bool block) {
+std::optional<r::Error> Completion::State::finish(bool block) {
   std::unique_lock<std::mutex> lock(observer, std::defer_lock);
   if (block) {
     lock.lock();
   } else if (!lock.try_lock()) {
-    return false;
+    return std::nullopt;
   }
-  if (!event) {
-    detail::Check(cleanup, "destroy completion event");
-    return true;
-  }
+  if (!event) return cleanup;
   if (detail::managed_capture_active())
     throw std::logic_error("completion during graph capture");
   DeviceGuard guard(ctx.device.type(), ctx.device.index(), true);
@@ -49,7 +46,7 @@ bool Completion::State::finish(bool block) {
   if (block) {
     ops.wait(event);
   } else if (!ops.ready(event)) {
-    return false;
+    return std::nullopt;
   }
   cleanup = r::EventDestroy(event);
   std::unique_lock<std::mutex> transfer(ownership);
@@ -58,14 +55,16 @@ bool Completion::State::finish(bool block) {
   auto retired = std::move(owner);
   transfer.unlock();
   lock.unlock();
-  detail::Check(cleanup, "destroy completion event");
-  return true;
+  return cleanup;
 }
 
 bool Completion::finish(bool block) const {
   auto state = state_;
   if (!state) throw std::logic_error("empty completion");
-  return state->finish(block);
+  auto result = state->finish(block);
+  if (!result) return false;
+  detail::Check(*result, "destroy completion event");
+  return true;
 }
 bool Completion::query() const { return finish(false); }
 void Completion::wait() const { finish(true); }

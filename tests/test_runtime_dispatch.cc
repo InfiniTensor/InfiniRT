@@ -9,6 +9,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,7 +24,7 @@ namespace runtime = infini::rt::runtime;
 struct RuntimeApiExpectations {
   bool async_memcpy;
   bool host_memory;
-  bool async_memory;
+  std::optional<bool> async_memory;  // Unset for device-dependent pools.
   bool mem_get_info;
   bool memset_async;
   bool stream_wait_event;
@@ -173,8 +174,7 @@ void TestHostMemory(infini::rt::test::TestContext* context,
 }
 
 void TestAsyncMemory(infini::rt::test::TestContext* context,
-                     const char* backend_name,
-                     const RuntimeApiExpectations& expectations) {
+                     const char* backend_name, bool supported) {
   runtime::Stream stream{};
   if (!CreateStream(context, backend_name, &stream)) {
     return;
@@ -183,10 +183,10 @@ void TestAsyncMemory(infini::rt::test::TestContext* context,
   void* ptr = nullptr;
   const auto malloc_status = runtime::MallocAsync(&ptr, 16, stream);
   ExpectStatus(
-      context, malloc_status, expectations.async_memory,
+      context, malloc_status, supported,
       Message(backend_name, "report expected async allocation support"));
 
-  if (expectations.async_memory) {
+  if (supported) {
     context->Expect(
         ptr != nullptr,
         Message(backend_name, "produce a pointer from async allocation"));
@@ -198,6 +198,7 @@ void TestAsyncMemory(infini::rt::test::TestContext* context,
           Message(backend_name, "synchronize async memory operations"));
     }
   } else if (ptr != nullptr) {
+    context->Expect(false, "Unsupported async allocation returned a pointer.");
     ExpectSuccess(context, runtime::Free(ptr),
                   Message(backend_name, "free unexpected async allocation"));
   }
@@ -534,9 +535,11 @@ void TestDispatch(infini::rt::test::TestContext* context,
   }
 
   const auto caps = infini::rt::capabilities({device_type, 0});
+  if (!context->Expect(caps.status == runtime::kSuccess,
+                       Message(backend_name, "probe device capabilities")))
+    return;
   const auto features = runtime::GetExtensionCapabilities();
-  context->Expect(caps.status == runtime::kSuccess && caps.device_available &&
-                      caps.events == expectations.event &&
+  context->Expect(caps.device_available && caps.events == expectations.event &&
                       caps.memory_info == expectations.mem_get_info &&
                       caps.async_allocation == features.async_allocation &&
                       caps.stream_priority == features.stream_priority &&
@@ -560,7 +563,8 @@ void TestDispatch(infini::rt::test::TestContext* context,
   }
   TestCoreDispatch(context, backend_name, expectations);
   TestHostMemory(context, backend_name, expectations);
-  TestAsyncMemory(context, backend_name, expectations);
+  TestAsyncMemory(context, backend_name,
+                  expectations.async_memory.value_or(caps.async_allocation));
   TestMemGetInfo(context, backend_name, expectations);
   TestMemsetAsync(context, backend_name, expectations);
   TestStream(context, backend_name);
@@ -600,7 +604,7 @@ int main() {
 
 #if defined(INFINI_RT_TEST_WITH_HYGON)
   TestDispatch(&context, infini::rt::Device::Type::kHygon, "HYGON",
-               {true, true, true, true, true, true, true, true});
+               {true, true, std::nullopt, true, true, true, true, true});
 #endif
 
 #if defined(INFINI_RT_TEST_WITH_THEAD)
@@ -610,7 +614,7 @@ int main() {
 
 #if defined(INFINI_RT_TEST_WITH_METAX)
   TestDispatch(&context, infini::rt::Device::Type::kMetax, "METAX",
-               {true, true, true, true, true, true, true, true});
+               {true, true, std::nullopt, true, true, true, true, true});
 #endif
 
 #if defined(INFINI_RT_TEST_WITH_MARS)
@@ -625,7 +629,7 @@ int main() {
 
 #if defined(INFINI_RT_TEST_WITH_CAMBRICON)
   TestDispatch(&context, infini::rt::Device::Type::kCambricon, "CAMBRICON",
-               {true, true, true, true, true, true, true, true});
+               {true, true, std::nullopt, true, true, true, true, true});
 #endif
 
 #if defined(INFINI_RT_TEST_WITH_ASCEND)

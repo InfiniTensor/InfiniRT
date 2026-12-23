@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 
@@ -8,6 +9,27 @@
 #include <iostream>
 #include <thread>
 #include <vector>
+
+namespace {
+// Checking the copy alone can miss a lost marker when replay happens to
+// finish in time. Count actual device records independently of captured nodes.
+thread_local cudaStream_t watched_stream = nullptr;
+thread_local unsigned markers = 0;
+}  // namespace
+
+extern "C" cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
+  static auto record = reinterpret_cast<decltype(&cudaEventRecord)>(
+      dlsym(RTLD_NEXT, "cudaEventRecord"));
+  if (!record) return cudaErrorNotSupported;
+  const auto status = record(event, stream);
+  if (status == cudaSuccess && stream && watched_stream == stream) {
+    cudaStreamCaptureStatus capture{};
+    if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+        capture == cudaStreamCaptureStatusNone)
+      ++markers;
+  }
+  return status;
+}
 
 namespace {
 using namespace infini::rt;
@@ -124,7 +146,15 @@ void run(int id, int cards) {
         auto stream = boundary == 2 ? b : nullptr;
         if (boundary == 8) stream = cudaStreamLegacy;
         auto status = r::StreamQuery(stream);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (r::IsEventNotReady(status)) {
+          if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "thread %d iteration %d query timeout\n", id,
+                         j);
+            failed.store(true);
+            return;
+          }
           std::this_thread::yield();
           status = r::StreamQuery(stream);
         }
@@ -190,6 +220,67 @@ void run(int id, int cards) {
 }
 
 #undef THREAD_OK
+int join_after_replay() {
+  std::array<unsigned char, 65536> out{};
+  void *src = nullptr, *dst = nullptr;
+  OK(r::Malloc(&src, out.size()));
+  OK(r::Malloc(&dst, out.size()));
+  r::Stream a{}, b{};
+  OK(r::StreamCreate(&a));
+  OK(r::StreamCreate(&b));
+  r::Event ready{}, done{}, external{};
+  OK(r::EventCreate(&ready));
+  OK(r::EventCreate(&done));
+  OK(r::EventCreate(&external));
+  constexpr auto mode = r::StreamCaptureMode::kStreamCaptureModeThreadLocal;
+  OK(r::StreamBeginCapture(b, mode));
+  OK(r::MemcpyAsync(dst, src, out.size(), r::kMemcpyDeviceToDevice, b));
+  auto copy = r::StreamEndCaptureChecked(b);
+  OK(copy.status);
+  r::GraphExec exec{};
+  OK(r::GraphInstantiate(&exec, copy.graph));
+
+  for (bool flags : {false, true}) {
+    const unsigned char value = flags ? 47 : 83;
+    OK(r::MemsetAsync(src, value, out.size(), b));
+    watched_stream = b;
+    markers = 0;
+    OK(r::GraphLaunch(exec, b));
+    OK(r::StreamBeginCapture(a, mode));
+    OK(r::MemsetAsync(src, 17, out.size(), a));
+    OK(r::EventRecord(ready, a));
+    OK(r::StreamWaitEvent(b, ready, 0));
+    OK(r::MemcpyAsync(dst, src, out.size(), r::kMemcpyDeviceToDevice, b));
+    if (flags)
+      OK(r::EventRecordWithFlags(external, b, cudaEventRecordExternal));
+    OK(r::EventRecord(done, b));
+    OK(r::StreamWaitEvent(a, done, 0));
+    auto joined = r::StreamEndCaptureChecked(a);
+    OK(joined.status);
+    // Do not launch the newly captured graph. Its event on B cannot
+    // complete the earlier copy.
+    OK(r::StreamSynchronize(b));
+    CHECK(markers == 1);
+    OK(r::StreamSynchronize(b));
+    CHECK(markers == 1);
+    watched_stream = nullptr;
+    OK(cudaMemcpy(out.data(), dst, out.size(), cudaMemcpyDeviceToHost));
+    for (auto byte : out) CHECK(byte == value);
+    OK(r::GraphDestroy(joined.graph));
+  }
+
+  OK(r::GraphExecDestroy(exec));
+  OK(r::GraphDestroy(copy.graph));
+  OK(r::EventDestroy(external));
+  OK(r::EventDestroy(ready));
+  OK(r::EventDestroy(done));
+  OK(r::StreamDestroy(a));
+  OK(r::StreamDestroy(b));
+  OK(r::Free(src));
+  OK(r::Free(dst));
+  return 0;
+}
+
 int external_stream_lifetime() {
   void* dst = nullptr;
   OK(r::Malloc(&dst, 65536));
@@ -413,6 +504,7 @@ int main() {
   OK(r::GraphDestroy(recovered.graph));
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
+  CHECK(join_after_replay() == 0);
   CHECK(external_stream_lifetime() == 0);
   if (count > 1) CHECK(cross_device_completion() == 0);
   CHECK(stress(count > 1 ? 2 : 1));

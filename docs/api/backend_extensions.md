@@ -68,7 +68,13 @@ in the active context. The legacy default stream only orders blocking
 streams, including for synchronous copies to the host. Repeated polls
 without new work on the same path do not keep adding markers.
 
-On Hygon, the optional driver library is resolved at runtime. If stream
+On Hygon, the replay batches, retry records and driver lookup live in
+`libinfinirt.so`. Link all plugins to the same library instance. Rebuild
+plugins that inlined an earlier Hygon backend template to use this shared
+state. Existing consumers of the master dispatch API can replace the
+library without rebuilding.
+
+The optional driver library is resolved at runtime. If stream
 ownership cannot be verified or context push/pop is unavailable, InfiniRT
 records the marker at launch. Special stream handles also use this path.
 These markers do not require a host wait. Launch can return an error after
@@ -78,13 +84,23 @@ on the original thread for a per-thread default stream. The runtime reserves
 recovery storage before submission. It can retry the marker without launching
 the graph again. Do not replay the work as a retry.
 
+Retries on default, legacy and per-thread default streams also match the
+original native context. If the driver query is unavailable, InfiniRT
+tries to resolve it through DTK's `cudaGetDriverEntryPoint` for this check
+only. If neither route provides a query, special-stream launches return
+`cudaErrorNotSupported` before submitting the graph. A device sync from
+another thread in the same context returns `cudaErrorNotReady` while a
+per-thread default stream needs a retry on its submitting thread.
+
 For a tracked explicit stream, synchronization, query and destruction can
 run with another device current. InfiniRT records the marker in the stream's
 context and restores the caller's context and runtime device. If marker
 recording fails, retry the completion operation without relaunching the
 graph. Device and default-stream operations skip batch locks when no
-device mask matches. A successful event record on the explicit stream closes
-its batch. A default-stream marker covers blocking streams only.
+device mask matches. An event recorded on the explicit stream closes its
+batch only when the record succeeds outside capture. This also protects
+prior replays when an event wait joins the stream to another capture.
+A default-stream marker covers blocking streams only.
 
 Use InfiniRT for launch, completion observation and stream destruction.
 Direct SDK synchronization bypasses these safeguards. For an SDK-owned

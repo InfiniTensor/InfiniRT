@@ -22,7 +22,7 @@ bool enabled(Type type, List<T...>) {
   return ((type == T && DeviceEnabled<T>::value) || ...);
 }
 void require_eager(bool query, const ExecutionContext& c) {
-  if (c.device.type() != Type::kCpu && detail::managed_capture_active())
+  if (detail::managed_capture_active())
     throw std::logic_error("queue operation during graph capture");
   if (!query) return;
   r::CaptureState capture;
@@ -189,14 +189,25 @@ struct CompletionQueue::State {
   }
 
   void collect(bool wait, bool force = false) {
-    queue.collect(wait, force);
+    std::exception_ptr cleanup;
+    try {
+      queue.collect(wait, force);
+    } catch (...) {
+      if (!queue.drained()) throw;
+      cleanup = std::current_exception();
+    }
+    r::Error status = r::kSuccess;
     while (!tracked.empty()) {
       auto& front = tracked.front();
-      if (!front.completion.finish(wait)) break;
+      auto result = front.completion.state_->finish(wait);
+      if (!result) break;
+      if (status == r::kSuccess) status = *result;
       --count;
       bytes -= front.bytes;
       tracked.pop_front();
     }
+    if (cleanup) std::rethrow_exception(cleanup);
+    Check(status, "destroy completion event");
   }
 
   bool full(std::size_t incoming) const {
@@ -213,9 +224,12 @@ struct CompletionQueue::State {
         require_eager(s->query_capture, s->ctx);
         s->collect(true);
       } catch (...) {
-        std::fputs("InfiniRT completion unknown, resources quarantined\n",
-                   stderr);
-        return;
+        if (!s->queue.drained() || !s->tracked.empty()) {
+          std::fputs("InfiniRT completion unknown, resources quarantined\n",
+                     stderr);
+          return;
+        }
+        std::fputs("InfiniRT completion event destruction failed\n", stderr);
       }
     }
     delete s;
@@ -263,13 +277,13 @@ Completion CompletionQueue::submit_impl(Resources incoming,
   Resources resources = std::move(pending);
   resources.validate(s.ctx.device);
   s.queue.check();
+  require_eager(s.query_capture, s.ctx);
   if (s.ctx.device.type() == Type::kCpu) {
     auto ready = track ? Completion(s.ctx) : Completion{};
     work();
     return ready;
   }
 
-  require_eager(s.query_capture, s.ctx);
   const auto bytes = resources.bytes_;
   s.collect(false, s.full(bytes));
   if (s.count && s.full(bytes)) s.collect(true);

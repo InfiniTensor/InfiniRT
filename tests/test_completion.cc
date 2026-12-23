@@ -10,6 +10,63 @@
 #include <type_traits>
 #include <utility>
 
+#include "../src/completion_queue.h"
+
+#if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
+// Interpose only the generic entry points in this test executable. Force a
+// pending handoff independently of replay speed or SDK host callback support.
+namespace infini::rt::runtime {
+namespace {
+using Backend = generated_detail::DefaultErrorRuntime;
+// CNRT uses 1 for not-ready. A query failure must be distinguishable from
+// a successful poll of unfinished work on every backend.
+constexpr Error injected_error = static_cast<Error>(
+    Backend::kEventNotReady == static_cast<Error>(1) ? 2 : 1);
+thread_local bool pending = false, fail_destroy = false, fail_query = false;
+std::atomic<bool> hold_wait{false}, entered_wait{false};
+}  // namespace
+
+// Stop a real waiter while it owns the observation lock, including on
+// devices without a stream host callback. Never replace the SDK wait.
+Error EventSynchronize(Event event) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(
+        Runtime<Device::Type::kCpu>::EventSynchronize(event));
+#endif
+  if (hold_wait.load()) {
+    entered_wait.store(true);
+    const auto limit =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (hold_wait.load() && std::chrono::steady_clock::now() < limit)
+      std::this_thread::yield();
+  }
+  return Backend::EventSynchronize(reinterpret_cast<Backend::Event>(event));
+}
+
+Error EventQuery(Event event) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(Runtime<Device::Type::kCpu>::EventQuery(event));
+#endif
+  if (pending) return Backend::kEventNotReady;
+  if (std::exchange(fail_query, false)) return injected_error;
+  return Backend::EventQuery(reinterpret_cast<Backend::Event>(event));
+}
+
+Error EventDestroy(Event event) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(Runtime<Device::Type::kCpu>::EventDestroy(event));
+#endif
+  auto status = Backend::EventDestroy(reinterpret_cast<Backend::Event>(event));
+  if (status == kSuccess && std::exchange(fail_destroy, false))
+    return injected_error;
+  return status;
+}
+}  // namespace infini::rt::runtime
+#endif
+
 namespace {
 using namespace infini::rt;
 using namespace std::chrono_literals;
@@ -37,6 +94,45 @@ Resources tracked(std::weak_ptr<int>& token) {
   token = owner;
   batch.hold(owner);
   return batch;
+}
+
+template <class F>
+void failed(F operation) {
+  try {
+    operation();
+  } catch (const std::runtime_error&) {
+    return;
+  }
+  throw std::runtime_error("expected backend error");
+}
+
+void batched_cleanup() {
+  struct Ops {
+    int* destroyed;
+    int next = 0;
+    int create() { return ++next; }
+    void record(int, int) {}
+    bool ready(int) { return false; }
+    void wait(int) {}
+    void destroy(int) {
+      if (++*destroyed == 1) throw std::runtime_error("destroy");
+    }
+  };
+  int destroyed = 0;
+  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops> queue(
+      Ops{&destroyed});
+  auto owner = std::make_shared<int>(0);
+  queue.retire(1, owner);
+  queue.retire(2, owner);
+  // Seal both lanes before waiting so the second cannot reuse the first
+  // event. This exercises destruction of two independent native handles.
+  queue.collect(false, true);
+  failed([&] { queue.collect(true); });
+  check(queue.drained() && destroyed == 2 && owner.use_count() == 1,
+        "cleanup failure blocked another event");
+  queue.retire(1, owner);
+  queue.collect(true);
+  check(destroyed == 3, "destroyed event retried");
 }
 
 void empty_handle() {
@@ -181,8 +277,57 @@ void timeout(ExecutionContext ctx) {
 #endif
 
 #ifdef INFINI_RT_HAS_GRAPH_API
+#ifdef __linux__
+void graph_cleanup(ExecutionContext ctx) {
+  auto scratch = ctx.workspace(256);
+  for (bool batched : {false, true}) {
+    CompletionQueue queue(ctx);
+    std::weak_ptr<int> token;
+    auto batch = tracked(token);
+    batch.hold(scratch);
+    auto graph = CapturedGraph::capture(ctx, std::move(batch), [&] {
+      check(r::MemsetAsync(const_cast<void*>(scratch.data()), 1, 256,
+                           ctx.stream) == r::kSuccess,
+            "capture cleanup test");
+    });
+    Completion first;
+    if (batched)
+      queue.submit({}, [] {});
+    else
+      first = queue.submit_async({}, [] {});
+    graph.launch_async(ctx).release();
+    r::pending = true;
+    graph.release_async(queue).release();
+    r::pending = false;
+    check(!token.expired(), "graph not transferred");
+    check(r::StreamSynchronize(ctx.stream) == r::kSuccess, "cleanup sync");
+    r::fail_destroy = true;
+    if (batched) {
+      failed([&] { queue.drain(); });
+    } else {
+      failed([&] { first.wait(); });
+      failed([&] { queue.poll(); });
+      failed([&] { first.query(); });
+    }
+    check(!r::fail_destroy && token.expired(), "completed graph retained");
+    queue.drain();
+    auto next = queue.submit_async(tracked(token), [] {});
+    r::fail_query = true;
+    failed([&] { queue.poll(); });
+    check(!token.expired(), "unconfirmed work released");
+    queue.drain();
+    check(next.query() && token.expired(), "queue recovery");
+  }
+}
+#endif
+
 void graphs(ExecutionContext ctx) {
   CompletionQueue queue(ctx);
+  std::unique_ptr<CompletionQueue> cpu;
+  if (DeviceEnabled<Device::Type::kCpu>::value)
+    cpu = std::make_unique<CompletionQueue>(
+        ExecutionContext{Device{}, nullptr, 1});
+  int callbacks = 0;
   auto stale = ctx;
   ++stale.generation;
   CompletionQueue wrong(stale);
@@ -194,6 +339,13 @@ void graphs(ExecutionContext ctx) {
     batch.hold(scratch);
     auto graph = CapturedGraph::capture(ctx, std::move(batch), [&] {
       rejected([&] { (void)queue.submit_async({}, [] {}); });
+      if (cpu) {
+        auto work = [&] { ++callbacks; };
+        rejected([&] { cpu->submit({}, work); });
+        rejected([&] { (void)cpu->submit_async({}, work); });
+        rejected([&] { cpu->poll(); });
+        rejected([&] { cpu->drain(); });
+      }
       check(r::MemsetAsync(ptr, 7, 256, ctx.stream) == r::kSuccess,
             "capture memset");
     });
@@ -212,24 +364,47 @@ void graphs(ExecutionContext ctx) {
 #endif
     auto second = graph.launch_async(ctx);
     auto latest = graph.last_completion();
-#ifdef WITH_NVIDIA
+#if defined(__linux__) || defined(WITH_NVIDIA)
     CompletionQueue full(ctx, 1);
     auto held = full.submit_async({}, [] {});
+#ifdef __linux__
+    r::pending = true;
+#endif
     rejected([&] { graph.release_async(full); });
     check(graph.last_completion().valid(), "failed release consumed graph");
+#ifdef __linux__
+    r::pending = false;
+    r::entered_wait = false;
+    r::hold_wait = true;
+#endif
     std::atomic<bool> started{false};
     std::thread waiter([&, copy = second] {
       DeviceGuard guard(ctx.device.type(), ctx.device.index(), true);
       started = true;
       copy.wait();
     });
-    while (!started.load()) std::this_thread::yield();
+    const auto limit = std::chrono::steady_clock::now() + 5s;
+#ifdef __linux__
+    while (!r::entered_wait.load() && std::chrono::steady_clock::now() < limit)
+      std::this_thread::yield();
+#else
+    while (!started.load() && std::chrono::steady_clock::now() < limit)
+      std::this_thread::yield();
     std::this_thread::sleep_for(20ms);
+#endif
     auto retired = graph.release_async(queue);
     const bool pending = first.query() && !second.query() && !latest.query() &&
                          !token.expired() && !retired.wait_for(2ms);
+#ifdef __linux__
+    r::hold_wait = false;
+#endif
+#ifdef WITH_NVIDIA
     open.store(true);
+#endif
     waiter.join();
+#ifdef __linux__
+    check(r::entered_wait.load(), "did not observe event wait");
+#endif
     held.wait();
     check(pending, "release blocked on the other waiter");
 #else
@@ -247,6 +422,7 @@ void graphs(ExecutionContext ctx) {
       consumer.join();
     }
     check(token.expired(), "released graph kept its fixed resources");
+    check(callbacks == 0, "CPU callback ran during capture or replay");
     check(first.query() && second.query() && latest.query(),
           "launch handle lost after release");
     unsigned char value = 0;
@@ -259,6 +435,7 @@ void graphs(ExecutionContext ctx) {
 }  // namespace
 
 int main() {
+  batched_cleanup();
   empty_handle();
   if (DeviceEnabled<Device::Type::kCpu>::value) {
     destroy_in_callback();
@@ -280,7 +457,12 @@ int main() {
   timeout(ctx);
 #endif
 #ifdef INFINI_RT_HAS_GRAPH_API
-  if (capabilities(ctx.device).graph) graphs(ctx);
+  if (capabilities(ctx.device).graph) {
+    graphs(ctx);
+#ifdef __linux__
+    graph_cleanup(ctx);
+#endif
+  }
 #endif
   check(r::StreamDestroy(ctx.stream) == r::kSuccess, "destroy stream");
 }

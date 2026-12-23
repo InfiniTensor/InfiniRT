@@ -3,6 +3,7 @@
 #include <infini/rt/execution.h>
 
 #include <mutex>
+#include <optional>
 
 namespace infini::rt {
 
@@ -13,7 +14,8 @@ struct Completion::State {
   ~State() noexcept;
   void prepare();
   void record();
-  bool finish(bool block);
+  // Empty while pending. A value confirms completion even if cleanup failed.
+  std::optional<runtime::Error> finish(bool block);
 
   ExecutionContext ctx;
   runtime::Event event{};

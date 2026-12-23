@@ -1,4 +1,5 @@
 #include <infini/rt.h>
+#include <infini/rt/execution.h>
 
 #include <array>
 #include <cstddef>
@@ -194,7 +195,17 @@ int main() {
     return context.ExitCode();
   }
 
-  if constexpr (INFINI_RT_TEST_SUPPORTS_GRAPH_CAPTURE) {
+  const auto caps = infini::rt::capabilities({INFINI_RT_TEST_DEVICE_TYPE, 0});
+  context.Expect(caps.device_available && caps.status == runtime::kSuccess,
+                 "Failed to probe graph test device.");
+#ifdef WITH_ASCEND
+  const bool supported =
+      runtime::Runtime<INFINI_RT_TEST_DEVICE_TYPE>::SupportsGraphCapture();
+#else
+  constexpr bool supported = true;
+#endif
+  context.ExpectEqual(caps.graph, supported, "Incorrect graph capability.");
+  if (supported) {
     RunGraphReplayTest(&context);
   } else {
     RunUnsupportedGraphSmoke(&context);

@@ -56,6 +56,7 @@ if(WITH_HYGON)
     enable_language(CUDA)
 
     target_compile_definitions(infinirt PUBLIC WITH_HYGON=1)
+    target_sources(infinirt PRIVATE native/cuda/hygon/runtime.cc)
 
     find_package(CUDAToolkit REQUIRED)
     target_link_libraries(infinirt PUBLIC CUDA::cudart)
@@ -80,7 +81,7 @@ if(WITH_HYGON)
     add_library(InfiniRT::BackendRuntime INTERFACE IMPORTED GLOBAL)
     set_target_properties(InfiniRT::BackendRuntime PROPERTIES
         INTERFACE_LINK_LIBRARIES "${HYGON_CUDA_DRIVER_LIBRARY}")
-    # The installed GraphLaunch implementation also calls dlopen and dlsym.
+    # ContextDriver uses dlopen and dlsym to avoid a hard driver dependency.
     target_link_libraries(infinirt INTERFACE InfiniRT::BackendRuntime
                                    PUBLIC ${CMAKE_DL_LIBS})
 

@@ -156,8 +156,23 @@ void TestMemoryAndEvents(rt::Stream s, rt::Stream t, int count,
   } else {
     std::puts("cross-device event wait skipped (one visible device)");
   }
-  if (rt::Runtime<infini::rt::Device::Type::kAscend>::SupportsGraphCapture())
+  using Native = rt::Runtime<infini::rt::Device::Type::kAscend>;
+#ifdef INFINI_RT_TEST_REQUIRE_ASCEND_RI
+  REQUIRE(Native::SupportsGraphCapture());
+#endif
+  if (Native::SupportsGraphCapture()) {
     TestCapture(s, t, start, done, device, bytes, caps.last_error);
+  } else {
+    REQUIRE(!caps.graph_task_update);
+    REQUIRE(rt::StreamBeginCapture(s, kMode) != rt::kSuccess);
+    REQUIRE(rt::GraphTaskGroupBegin(s) != rt::kSuccess);
+    if (!caps.capture_query) {
+      rt::CaptureState state{};
+      REQUIRE(rt::StreamGetCaptureState(s, &state) != rt::kSuccess);
+      REQUIRE(state == rt::CaptureState::Unknown);
+    }
+    OK(rt::StreamSynchronize(s));
+  }
   OK(rt::EventDestroy(start));
   OK(rt::EventDestroy(done));
   OK(rt::Free(device));

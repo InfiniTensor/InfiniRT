@@ -20,23 +20,27 @@ function(add_infini_rt_backend_runtime_test backend device_type runtime_header
             "INFINI_RT_TEST_RUNTIME_HEADER=\"${runtime_header}\""
             "INFINI_RT_TEST_EXPECT_ASYNC_MEMCPY_SUCCESS=${expect_async_memcpy_success}"
             "INFINI_RT_TEST_SUPPORTS_HOST_MEMORY=${supports_host_memory}"
-            "INFINI_RT_TEST_SUPPORTS_ASYNC_MEMORY=${supports_async_memory}"
             "INFINI_RT_TEST_SUPPORTS_MEM_GET_INFO=${supports_mem_get_info}"
             "INFINI_RT_TEST_SUPPORTS_MEMSET_ASYNC=${supports_memset_async}"
             "INFINI_RT_TEST_SUPPORTS_STREAM_WAIT_EVENT=${supports_stream_wait_event}"
             "INFINI_RT_TEST_SUPPORTS_EVENT=${supports_event}"
             "INFINI_RT_TEST_SUPPORTS_EVENT_ELAPSED_TIME=${supports_event_elapsed_time}")
+    if(supports_async_memory STREQUAL "PROBE")
+        target_compile_definitions(${target} PRIVATE INFINI_RT_TEST_PROBE_ASYNC_MEMORY)
+    else()
+        target_compile_definitions(${target} PRIVATE
+            "INFINI_RT_TEST_SUPPORTS_ASYNC_MEMORY=${supports_async_memory}")
+    endif()
 endfunction()
 
-function(add_infini_rt_backend_graph_test backend device_type supports_graph_capture)
+function(add_infini_rt_backend_graph_test backend device_type)
     string(TOLOWER "${backend}" backend_lower)
     set(target "test_${backend_lower}_graph")
     add_infini_rt_test(${target} test_native_graph.cc)
     target_compile_definitions(${target}
         PRIVATE
             "INFINI_RT_TEST_BACKEND_NAME=\"${backend}\""
-            "INFINI_RT_TEST_DEVICE_TYPE=${device_type}"
-            "INFINI_RT_TEST_SUPPORTS_GRAPH_CAPTURE=${supports_graph_capture}")
+            "INFINI_RT_TEST_DEVICE_TYPE=${device_type}")
 endfunction()
 
 add_infini_rt_test(test_smoke test_smoke.cc)
@@ -81,6 +85,18 @@ if((WITH_NVIDIA OR WITH_HYGON) AND WITH_CPU AND
         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_driver_dependency.cmake)
 endif()
 
+if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(hygon_test_plugin SHARED hygon_plugin.cc)
+    set_target_properties(hygon_test_plugin PROPERTIES
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
+    target_link_libraries(hygon_test_plugin PRIVATE infinirt)
+    add_infini_rt_test(test_hygon_boundaries test_hygon_boundaries.cc)
+    target_link_libraries(test_hygon_boundaries PRIVATE hygon_test_plugin
+                                                       Threads::Threads
+                                                       ${CMAKE_DL_LIBS})
+    set_tests_properties(test_hygon_boundaries PROPERTIES TIMEOUT 90)
+endif()
+
 if(WITH_NVIDIA)
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_infini_rt_test(test_pool_retry test_pool_retry.cc)
@@ -93,7 +109,7 @@ if(WITH_NVIDIA)
         infini/rt/nvidia/runtime_.h
         1 1 1 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        NVIDIA infini::rt::Device::Type::kNvidia 1)
+        NVIDIA infini::rt::Device::Type::kNvidia)
 endif()
 
 if(WITH_ILUVATAR)
@@ -103,7 +119,7 @@ if(WITH_ILUVATAR)
         infini/rt/iluvatar/runtime_.h
         1 1 1 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        ILUVATAR infini::rt::Device::Type::kIluvatar 1)
+        ILUVATAR infini::rt::Device::Type::kIluvatar)
 endif()
 
 if(WITH_HYGON)
@@ -111,14 +127,14 @@ if(WITH_HYGON)
     add_infini_rt_backend_runtime_test(
         HYGON infini::rt::Device::Type::kHygon
         infini/rt/hygon/runtime_.h
-        1 1 1 1 1 1 1 1)
+        1 1 PROBE 1 1 1 1 1)
     add_infini_rt_test(test_hygon_cuda_runtime test_hygon_cuda_runtime.cu)
     get_target_property(_hygon_runtime_definitions test_hygon_runtime
                         COMPILE_DEFINITIONS)
     target_compile_definitions(test_hygon_cuda_runtime
                                PRIVATE ${_hygon_runtime_definitions})
     add_infini_rt_backend_graph_test(
-        HYGON infini::rt::Device::Type::kHygon 1)
+        HYGON infini::rt::Device::Type::kHygon)
 endif()
 
 if(WITH_THEAD)
@@ -128,7 +144,7 @@ if(WITH_THEAD)
         infini/rt/thead/runtime_.h
         1 1 1 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        THEAD infini::rt::Device::Type::kThead 1)
+        THEAD infini::rt::Device::Type::kThead)
 endif()
 
 if(WITH_METAX)
@@ -136,9 +152,9 @@ if(WITH_METAX)
     add_infini_rt_backend_runtime_test(
         METAX infini::rt::Device::Type::kMetax
         infini/rt/metax/runtime_.h
-        1 1 1 1 1 1 1 1)
+        1 1 PROBE 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        METAX infini::rt::Device::Type::kMetax 1)
+        METAX infini::rt::Device::Type::kMetax)
 endif()
 
 if(WITH_MARS)
@@ -148,7 +164,7 @@ if(WITH_MARS)
         infini/rt/mars/runtime_.h
         1 1 1 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        MARS infini::rt::Device::Type::kMars 1)
+        MARS infini::rt::Device::Type::kMars)
 endif()
 
 if(WITH_MOORE)
@@ -158,7 +174,7 @@ if(WITH_MOORE)
         infini/rt/moore/runtime_.h
         1 1 0 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        MOORE infini::rt::Device::Type::kMoore 1)
+        MOORE infini::rt::Device::Type::kMoore)
 endif()
 
 if(WITH_CAMBRICON)
@@ -166,9 +182,13 @@ if(WITH_CAMBRICON)
     add_infini_rt_backend_runtime_test(
         CAMBRICON infini::rt::Device::Type::kCambricon
         infini/rt/cambricon/runtime_.h
-        1 1 1 1 1 1 1 1)
+        1 1 PROBE 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        CAMBRICON infini::rt::Device::Type::kCambricon 1)
+        CAMBRICON infini::rt::Device::Type::kCambricon)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_infini_rt_test(test_cambricon_pool_probe test_cambricon_pool_probe.cc)
+        set_target_properties(test_cambricon_pool_probe PROPERTIES ENABLE_EXPORTS ON)
+    endif()
 endif()
 
 if(WITH_ASCEND)
@@ -178,7 +198,11 @@ if(WITH_ASCEND)
         infini/rt/ascend/runtime_.h
         1 1 0 1 1 1 1 1)
     add_infini_rt_backend_graph_test(
-        ASCEND infini::rt::Device::Type::kAscend 1)
+        ASCEND infini::rt::Device::Type::kAscend)
+endif()
+
+if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
+    find_package(Threads REQUIRED)
 endif()
 
 foreach(backend HYGON METAX CAMBRICON ASCEND)
@@ -186,11 +210,17 @@ foreach(backend HYGON METAX CAMBRICON ASCEND)
         string(TOLOWER "${backend}" backend_lower)
         add_infini_rt_test(test_extensions test_extensions.cc)
         add_infini_rt_test(test_${backend_lower}_extensions test_${backend_lower}_extensions.cc)
-        target_link_libraries(test_${backend_lower}_extensions PRIVATE ${CMAKE_DL_LIBS})
+        target_link_libraries(test_${backend_lower}_extensions PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     endif()
 endforeach()
 
 if(WITH_ASCEND)
+    option(INFINI_RT_TEST_REQUIRE_ASCEND_RI
+           "Require CANN RI graph support on the test device" OFF)
+    if(INFINI_RT_TEST_REQUIRE_ASCEND_RI)
+        target_compile_definitions(test_ascend_extensions PRIVATE
+            INFINI_RT_TEST_REQUIRE_ASCEND_RI)
+    endif()
     set(INFINI_RT_TEST_ASCENDC_ARCH "" CACHE STRING
         "Compile a test kernel instead of using ACLNN Neg (e.g. dav-c220)")
     if(INFINI_RT_TEST_ASCENDC_ARCH)
@@ -198,11 +228,26 @@ if(WITH_ASCEND)
     endif()
 endif()
 
+if(WITH_CAMBRICON)
+    option(INFINI_RT_TEST_REQUIRE_CAMBRICON_POOL
+           "Require CNRT async allocation on the test device" OFF)
+    if(INFINI_RT_TEST_REQUIRE_CAMBRICON_POOL)
+        target_compile_definitions(test_cambricon_extensions PRIVATE
+            INFINI_RT_TEST_REQUIRE_CAMBRICON_POOL)
+    endif()
+endif()
+
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
-    find_package(Threads REQUIRED)
     add_infini_rt_test(test_completion test_completion.cc)
     target_link_libraries(test_completion PRIVATE Threads::Threads)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(test_completion PROPERTIES ENABLE_EXPORTS ON)
+        if(WITH_HYGON)
+            set_target_properties(test_hygon_boundaries test_hygon_extensions
+                                  PROPERTIES ENABLE_EXPORTS ON)
+        endif()
+    endif()
     set_tests_properties(test_completion PROPERTIES
                          TIMEOUT 120
                          FAIL_REGULAR_EXPRESSION "resources quarantined")

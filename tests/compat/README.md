@@ -39,8 +39,10 @@ framework checks as well to exercise the ABI with existing binaries.
   physical tensor API. They exercise offset, lifetime and device data without
   migrating the frameworks' internal storage implementations.
 
-For timing, put the environment auditor `check_env.py` from the evidence
-bundle in the parent directory. Set `LM_SITE` to the absolute directory
+The timing driver constructs a clean environment for each process. To apply
+a site-specific environment audit, put `check_env.py` in the parent directory.
+The driver runs it before every sample and stops on nonzero status.
+Set `LM_SITE` to the absolute directory
 containing the existing `_infinilm` extension and `infinilm/_lib`,
 `LM_PYTHON` to its interpreter and `QWEN_MODEL` to the offline model
 directory. Use a quiet, dedicated GPU. Each run writes to `evidence/`.
@@ -50,6 +52,13 @@ Archive results before repeating the same case.
 python3 ref/tests/compat/paired.py lm-B lm-C it-B it-C
 python3 ref/tests/compat/paired.py eager-B graph-B
 ```
+
+By default the driver reports results without enforcing a threshold. Pass
+`--strict` to require a mean ratio of at least 1 and a lower bound of at
+least 0.99, or `--min-mean RATIO` for a specified minimum mean. A failed
+gate returns nonzero after writing all requested results. Invalid timings
+and mismatched tokens always fail, even without a performance threshold.
+Run `python3 ref/tests/compat/test_paired.py` to check this logic without a GPU.
 
 The driver starts a new process per sample, alternates order and checks
 library resolution. It records eight paired ratios per case and a one-sided

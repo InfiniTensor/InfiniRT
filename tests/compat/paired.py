@@ -1,22 +1,19 @@
 """Run from the isolated checkout used by run_frameworks.sh. Each sample starts a new process."""
+
+import argparse
 import json
 import math
 import os
-from pathlib import Path
 import statistics
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path.cwd()
 HERE = Path(__file__).resolve().parent
-SITE = Path(os.environ["LM_SITE"])
-PY = os.environ["LM_PYTHON"]
-MODEL = os.environ["QWEN_MODEL"]
-CUDA = Path(os.environ["CUDA_HOME"])
-NCCL = Path(os.environ["NCCL_HOME"])
 N = 8  # Prespecified. t(.95, 7) = 1.894579.
 OUT = ROOT / "evidence"
-OUT.mkdir(exist_ok=True)
+
 
 def sample(case, group, index, item):
     name = f"{item}-{index}-{group}"
@@ -24,69 +21,149 @@ def sample(case, group, index, item):
     version = "orig" if group != "C" else "rebuilt"
     it = "A" if group != "C" else "rebuilt"
     binary = "A" if group != "C" else "C"
-    python = PY if case in ("eager", "graph") else sys.executable
-    env = dict(HOME=os.environ["HOME"], PATH="/usr/local/bin:/usr/bin:/bin",
-               OMP_NUM_THREADS="1", HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false",
-               LANG="C.UTF-8", CUDA_VISIBLE_DEVICES="0")
+    python = sys.executable
+    env = {
+        "HOME": os.environ["HOME"],
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "OMP_NUM_THREADS": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "LANG": "C.UTF-8",
+        "CUDA_VISIBLE_DEVICES": "0",
+    }
     if case in ("eager", "graph"):
-        rt = SITE/"infinilm/_lib" if orig else ROOT/"final/lib"
-        env["PYTHONPATH"] = str(SITE)
-        env["EXPECT_RT"] = str(rt/"libinfinirt.so")
+        python = os.environ["LM_PYTHON"]
+        site = Path(os.environ["LM_SITE"])
+        rt = site / "infinilm/_lib" if orig else ROOT / "final/lib"
+        env["PYTHONPATH"] = str(site)
+        env["EXPECT_RT"] = str(rt / "libinfinirt.so")
         paths = [rt]
-        command = [PY,"-B",str(HERE/"qwen.py"),MODEL,case]
+        command = [python, "-B", str(HERE / "qwen.py"), os.environ["QWEN_MODEL"], case]
     else:
-        rt = ROOT/(f"rt-{case}/lib" if orig else "final/lib")
+        rt = ROOT / (f"rt-{case}/lib" if orig else "final/lib")
         paths = [rt]
         if case == "lm":
-            paths += [ROOT/f"lm-{version}/build/linux/x86_64/release",ROOT/f"lm-{version}/lib"]
+            paths += [
+                ROOT / f"lm-{version}/build/linux/x86_64/release",
+                ROOT / f"lm-{version}/lib",
+            ]
         elif case == "it":
-            paths += [ROOT/f"it-{it}",ROOT/"ops-it/lib"]
-        command = [str(ROOT/f"{case}-{binary}-bench"),"100000"]
-    env["LD_LIBRARY_PATH"] = ":".join(map(str,paths+[CUDA/"lib64",NCCL/"lib"]))
-    with (OUT/f"{name}.log").open("w") as log:
+            paths += [ROOT / f"it-{it}", ROOT / "ops-it/lib"]
+        command = [str(ROOT / f"{case}-{binary}-bench"), "100000"]
+    CUDA = Path(os.environ["CUDA_HOME"])
+    NCCL = Path(os.environ["NCCL_HOME"])
+    env["LD_LIBRARY_PATH"] = ":".join(map(str, paths + [CUDA / "lib64", NCCL / "lib"]))
+    with (OUT / f"{name}.log").open("w") as log:
+
         def run(cmd):
-            p = subprocess.run(cmd,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=180)
-            print(p.stdout,file=log,flush=True)
+            p = subprocess.run(
+                cmd,
+                env=env,
+                check=False,  # Persist diagnostics before checking the exit code.
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=180,
+            )
+            print(p.stdout, file=log, flush=True)
             p.check_returncode()
             return p.stdout
-        run([python,"-ISB",str(ROOT/"check_env.py")])
-        if case in ("it","lm"):
-            deps=run(["ldd",command[0]])
-            if str(rt/"libinfinirt.so") not in deps or deps.count("libinfinirt.so =>")!=1:
+
+        # The child environment is built from scratch above. Sites can
+        # additionally supply their own checker without editing this driver.
+        checker = ROOT / "check_env.py"
+        if checker.is_file():
+            run([python, "-ISB", str(checker)])
+        if case in ("it", "lm"):
+            deps = run(["ldd", command[0]])
+            if (
+                str(rt / "libinfinirt.so") not in deps
+                or deps.count("libinfinirt.so =>") != 1
+            ):
                 raise RuntimeError(deps)
-            audit=run([command[0],"0"])
+            audit = run([command[0], "0"])
             if "16 changing-input replays passed" not in audit:
                 raise RuntimeError("replay audit missing")
-        result=run(command)
+        result = run(command)
     for line in result.splitlines():
         if line.startswith("JSON "):
             return json.loads(line[5:])
         if line.startswith("RESULT "):
-            _,us,cold,warm,used=line.split()
-            return dict(path=str(rt/"libinfinirt.so"),us=float(us),load=float(cold)/1e6,
-                        warm=float(warm)/1e6,used=int(used))
+            _, us, cold, warm, used = line.split()
+            return {
+                "path": str(rt / "libinfinirt.so"),
+                "us": float(us),
+                "load": float(cold) / 1e6,
+                "warm": float(warm) / 1e6,
+                "used": int(used),
+            }
     raise RuntimeError(name)
 
-def compare(case,candidate):
-    rows=[]
-    reference=None
-    for i in range(N):
-        order=["A",candidate] if i%2==0 else [candidate,"A"]
-        row={g:sample(case,g,i+1,f"{case}-{candidate}") for g in order}
-        if "tokens" in row["A"]:
-            reference=reference or row["A"]["tokens"]
-            if not all(row[g]["tokens"]==reference for g in order):
-                raise RuntimeError("token mismatch")
-        row["ratio"]=row["A"]["us"]/row[candidate]["us"]
-        rows.append(row)
-        print(case,candidate,i+1,row["ratio"],flush=True)
-    sample_ratios=[r["ratio"] for r in rows]
-    mean=statistics.mean(sample_ratios)
-    sd=statistics.stdev(sample_ratios)
-    lower=mean-1.894579*sd/math.sqrt(N)
-    summary=dict(case=case,candidate=candidate,mean=mean,sd=sd,lower95=lower,
-                 qualified=mean>=1 and lower>=.99,rounds=rows)
-    (OUT/f"{case}-{candidate}.json").write_text(json.dumps(summary,indent=2)+"\n")
 
-for item in sys.argv[1:]:
-    compare(*item.split("-"))
+def compare(case, candidate):
+    rows = []
+    reference = None
+    for i in range(N):
+        order = ["A", candidate] if i % 2 == 0 else [candidate, "A"]
+        row = {g: sample(case, g, i + 1, f"{case}-{candidate}") for g in order}
+        if "tokens" in row["A"]:
+            reference = reference or row["A"]["tokens"]
+            if not all(row[g]["tokens"] == reference for g in order):
+                raise RuntimeError("token mismatch")
+        if not all(0 < row[g]["us"] < math.inf for g in order):
+            raise ValueError(f"{case}: invalid timing in pair {i + 1}")
+        row["ratio"] = row["A"]["us"] / row[candidate]["us"]
+        rows.append(row)
+        print(case, candidate, i + 1, row["ratio"], flush=True)
+    sample_ratios = [r["ratio"] for r in rows]
+    mean = statistics.mean(sample_ratios)
+    sd = statistics.stdev(sample_ratios)
+    lower = mean - 1.894579 * sd / math.sqrt(N)
+    summary = {
+        "case": case,
+        "candidate": candidate,
+        "mean": mean,
+        "sd": sd,
+        "lower95": lower,
+        "qualified": mean >= 1 and lower >= 0.99,
+        "rounds": rows,
+    }
+    (OUT / f"{case}-{candidate}.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "cases",
+        nargs="+",
+        choices=("lm-B", "lm-C", "it-B", "it-C", "eager-B", "graph-B"),
+    )
+    gate = parser.add_mutually_exclusive_group()
+    gate.add_argument(
+        "--strict",
+        action="store_true",
+        help="require mean >= 1 and one-sided 95%% lower bound >= 0.99",
+    )
+    gate.add_argument(
+        "--min-mean",
+        type=float,
+        help="require each paired mean to reach this throughput ratio",
+    )
+    args = parser.parse_args(argv)
+    if args.min_mean is not None and not (0 < args.min_mean < math.inf):
+        parser.error("--min-mean must be finite and positive")
+    OUT.mkdir(exist_ok=True)
+    failures = []
+    for item in args.cases:
+        result = compare(*item.split("-"))
+        if (args.strict and not result["qualified"]) or (
+            args.min_mean is not None and result["mean"] < args.min_mean
+        ):
+            failures.append(item)
+    if failures:
+        sys.exit("Performance check failed for " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()

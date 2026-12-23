@@ -69,18 +69,26 @@ class CompletionQueue {
         }
         if (!lane.sealed.empty()) pending_ = true;
       }
-      if (wait) {
-        while (!reusable_.empty()) {
-          ops_.destroy(reusable_.back());
-          reusable_.pop_back();
-        }
-        lanes_.clear();
-      }
     } catch (...) {
       // Completion is uncertain. Keep the checkpoint and remaining owners.
       failure_ = std::current_exception();
       throw;
     }
+    if (!wait) return;
+    // Every fence has been observed. A destroy error can follow a successful
+    // native free, so never retry that handle or poison future submissions.
+    lanes_.clear();
+    std::exception_ptr cleanup;
+    while (!reusable_.empty()) {
+      auto event = reusable_.back();
+      reusable_.pop_back();
+      try {
+        ops_.destroy(event);
+      } catch (...) {
+        if (!cleanup) cleanup = std::current_exception();
+      }
+    }
+    if (cleanup) std::rethrow_exception(cleanup);
   }
 
  private:

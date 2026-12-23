@@ -94,10 +94,12 @@ retain them and charges the full allocation once per submission. The caller
 must provide a compatible pinned allocation and a correctly scoped deleter.
 Ordinary pageable host storage remains local to CPU queues.
 
-Managed capture blocks eager queue operations on the recording thread,
-including on SDKs without native capture queries. Do not share the borrowed
-stream with another thread during recording. For direct SDK capture on such
-backends the caller must keep queues and memory pools out of capture.
+During managed capture, all queues on the recording thread, including CPU
+queues, reject `submit`, `submit_async`, `poll` and `drain`. Submission
+callbacks never run in this case. This also applies on SDKs without native
+capture queries. Do not share the borrowed stream with another thread
+during recording. For direct SDK capture on such backends the caller must
+keep queues and memory pools out of capture.
 
 For a `ReusableMemoryPool`, `allocate(size)` continues to use the pool stream.
 Use `allocate_on_stream(size, consumer)` to order a different stream after
@@ -153,8 +155,12 @@ done.release();
   Call `poll()` or `drain()` to reclaim discarded work and queue entries.
   There is no background worker. If enqueueing or recording the event fails,
   drain the queue before reusing resources. Never repeat a partial submission.
-  Destruction errors on a completed event remain visible on later observations.
-  A failed drain can quarantine other entries when the queue is destroyed.
+  If destroying an event fails after completion was confirmed, each copy
+  of its handle keeps reporting the error. The queue retires that entry,
+  continues collecting completed work and reports the cleanup error before
+  returning. A subsequent drain skips retired entries. If recording, querying
+  or waiting fails, completion remains uncertain and the queue retains the
+  affected resources. Destruction may quarantine them.
 
 ## Graph replay and retirement
 
