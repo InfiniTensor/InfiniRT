@@ -217,7 +217,7 @@ struct CompletionQueue::State {
           if (checkpoint == unrecorded) record_submission();
           // A later item may need the caller to retry the failed wait.
           // Still poll independent checkpoints after the first error.
-          auto result = checkpoint->finish(block && !failure);
+          auto result = checkpoint->finish(block && !failure, true);
           if (!result) {
             // A failed submission must be sealed before any new work,
             // even behind a pending event. Otherwise FIFO waits can
@@ -287,6 +287,9 @@ struct CompletionQueue::State {
         s->collect(true);
       } catch (...) {
         if (!s->queue.drained() || !s->tracked.empty()) {
+          // Quarantine only unconfirmed owners. An already retired
+          // allocation must not be stranded by a later failed marker.
+          if (s->reclaimer) s->reclaimer->drain();
           std::fputs("InfiniRT completion unknown, resources quarantined\n",
                      stderr);
           return;
@@ -317,11 +320,8 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
     throw std::invalid_argument("completion queue unavailable");
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
   state_.reset(new State{ctx, batches, bytes});
-  if (ctx.device.type() != Type::kCpu) {
-    auto native = r::CurrentGraphContext(ctx.stream);
-    native.device = ctx.device;
-    state_->reclaimer = std::make_shared<detail::Reclaimer>(native);
-  }
+  if (ctx.device.type() != Type::kCpu)
+    state_->reclaimer = std::make_shared<detail::Reclaimer>();
   state_->query_capture = r::GetExtensionCapabilities().capture_query;
 }
 void CompletionQueue::submit(Resources incoming,

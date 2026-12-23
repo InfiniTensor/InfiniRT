@@ -15,6 +15,8 @@
 
 #include "capture_scope.h"
 #include "device_scope.h"
+#include "extension_capabilities.h"
+#include "reclamation.h"
 #include "stream_dependency.h"
 
 namespace infini::rt {
@@ -120,7 +122,7 @@ struct Exhausted : std::runtime_error {
                            std::to_string(static_cast<long long>(status))) {}
 };
 
-struct ReusableMemoryPool::State {
+struct ReusableMemoryPool::State : detail::ReclaimNode {
   struct Block {
     enum class Kind { SizeClass, Large, Exact };
     void* ptr = nullptr;
@@ -145,6 +147,7 @@ struct ReusableMemoryPool::State {
     }
   };
   Device device_;
+  runtime::GraphContext context_;
   runtime::Stream stream_ = nullptr;
   runtime::Stream allocation_stream_ = nullptr;
   bool order_consumers_ = false;
@@ -168,13 +171,19 @@ struct ReusableMemoryPool::State {
     if (device_.type() == Device::Type::kCount)
       throw std::invalid_argument("invalid pool device type");
     detail::DeviceScope guard{device_.type(), device_.index(), true};
-    const auto status = runtime::StreamCreate(&stream_);
-    if (status != runtime::kSuccess && stream_ != nullptr) {
-      warn(runtime::StreamDestroy(stream_), "partial stream destroy");
-      stream_ = nullptr;
+    runtime::ExtensionCapabilities caps;
+    try {
+      check(runtime::StreamCreate(&stream_), "create pool stream");
+      caps = runtime::GetExtensionCapabilities();
+      // Adaptive pools are reclaimed inside Cache's own context binding.
+      // Legacy pools keep device-only cleanup if context lookup fails.
+      if (growth == Growth::PoolStream && caps.stream_context)
+        context_ = runtime::PoolContext(stream_);
+    } catch (...) {
+      if (stream_)
+        warn(runtime::StreamDestroy(stream_), "partial stream destroy");
+      throw;
     }
-    check(status, "create pool stream");
-    const auto caps = runtime::GetExtensionCapabilities();
     query_capture_ = caps.capture_query;
     query_error_ = caps.last_error;
     query_stream_ = caps.stream_query;
@@ -384,11 +393,19 @@ struct ReusableMemoryPool::State {
     ++block->use_count;
     return block->size;
   }
+  // Pin leases and the pool share this deleter. Only the last reference
+  // transfers ownership, without allocating on the observation path.
+  static void dispose(State* state) noexcept {
+    state->destroy = [](detail::ReclaimNode* node) noexcept {
+      delete static_cast<State*>(node);
+    };
+    if (!detail::Reclaimer::Scope::defer(state, state->device_)) delete state;
+  }
   ~State() noexcept {
     // The final shared owner, not the user-facing pool object, closes the
     // queue. Never free backing storage if completion cannot be established.
     try {
-      detail::DeviceScope guard{device_.type(), device_.index(), true};
+      detail::PoolCleanupScope guard(device_, context_);
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
@@ -441,7 +458,10 @@ ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
 ReusableMemoryPool::ReusableMemoryPool(Device device)
     : ReusableMemoryPool(device, Growth::PoolStream) {}
 ReusableMemoryPool::ReusableMemoryPool(Device device, Growth growth)
-    : state_(std::make_shared<State>(device, growth)) {}
+    : state_(growth == Growth::Adaptive
+                 ? std::make_shared<State>(device, growth)
+                 : std::shared_ptr<State>(new State(device, growth),
+                                          State::dispose)) {}
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }

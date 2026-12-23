@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <thread>
+#include <utility>
 
 #include "capture_scope.h"
 #include "completion_state.h"
@@ -28,14 +29,20 @@ Completion::State::~State() noexcept {
     std::fputs("InfiniRT completion event destruction failed\n", stderr);
 }
 
-std::optional<r::Error> Completion::State::finish(bool block) {
+std::optional<r::Error> Completion::State::finish(bool block, bool collecting) {
   std::unique_lock<std::mutex> lock(observer, std::defer_lock);
   if (block) {
     lock.lock();
   } else if (!lock.try_lock()) {
     return std::nullopt;
   }
-  if (!event) return cleanup;
+  if (!event) {
+    if (collecting && !cleanup) {
+      if (!block) return std::nullopt;
+      finalized.wait(lock, [&] { return cleanup.has_value(); });
+    }
+    return cleanup.value_or(r::kSuccess);
+  }
   if (detail::managed_capture_active())
     throw std::logic_error("completion during graph capture");
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
@@ -45,19 +52,28 @@ std::optional<r::Error> Completion::State::finish(bool block) {
   } else if (!ops.ready(event)) {
     return std::nullopt;
   }
-  cleanup = r::EventDestroy(event);
+  // Commit once. Release both locks before entering any SDK destructor.
   std::unique_lock<std::mutex> transfer(ownership);
-  event = nullptr;
-  // External deleters can re-enter the API. Publish the completed state first.
+  auto handle = std::exchange(event, nullptr);
+  cleanup.reset();
   auto destination = std::move(reclaimer);
   auto retired = std::move(owner);
   transfer.unlock();
   lock.unlock();
-  // Publish readiness before retiring arbitrary owners. Only built-in
-  // finalizers that can wait on later device work are handed off.
+
+  // An error cannot undo completion or authorize a second destroy. Publish
+  // it for every copy and wake any queue collecting this checkpoint.
+  const auto status = r::EventDestroy(handle);
+  lock.lock();
+  cleanup = status;
+  lock.unlock();
+  finalized.notify_all();
+
+  // Drop logical owners now, but transfer blocking physical finalizers to
+  // the explicit reclamation boundary. Deleters can re-enter the API.
   detail::Reclaimer::Scope retire(destination.get());
   retired.reset();
-  return cleanup;
+  return status;
 }
 
 bool Completion::finish(bool block) const {

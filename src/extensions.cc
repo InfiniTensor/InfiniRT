@@ -192,6 +192,26 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   return result;
 }
 
+GraphContext AllocationContext(Device device) noexcept {
+  GraphContext result;
+  result.device = device;
+#ifdef WITH_NVIDIA
+  if (device.type() == Type::kNvidia) {
+    CUcontext current = nullptr;
+    if (auto get = current_context();
+        get && get(&current) == CUDA_SUCCESS && current) {
+      result.scope = GraphContext::Scope::Native;
+      result.context = current;
+    }
+  }
+#elif defined(WITH_HYGON)
+  if (device.type() == Type::kHygon &&
+      Native::ActiveContext(&result.context) == kSuccess && result.context)
+    result.scope = GraphContext::Scope::Native;
+#endif
+  return result;
+}
+
 GraphContext CurrentGraphContext(Stream stream) {
   return ResolveContext(stream, false);
 }

@@ -28,6 +28,9 @@ using Backend = generated_detail::DefaultErrorRuntime;
 // a successful poll of unfinished work on every backend.
 constexpr Error injected_error = static_cast<Error>(
     Backend::kEventNotReady == static_cast<Error>(1) ? 2 : 1);
+thread_local Completion* observing = nullptr;
+thread_local CompletionQueue* collecting = nullptr;
+thread_local bool published = false;
 thread_local bool pending = false, fail_destroy = false, fail_query = false;
 thread_local bool fail_wait = false, fail_create = false, fail_record = false;
 thread_local int frees = 0, streams_destroyed = 0, events_destroyed = 0;
@@ -95,6 +98,11 @@ Error EventDestroy(Event event) {
   if (runtime_device_type() == Device::Type::kCpu)
     return static_cast<Error>(Runtime<Device::Type::kCpu>::EventDestroy(event));
 #endif
+  if (auto* copy = std::exchange(observing, nullptr)) {
+    // Neither completion lock may span a native handle destructor.
+    published = copy->query();
+    collecting->poll();
+  }
   auto status = Backend::EventDestroy(reinterpret_cast<Backend::Event>(event));
   if (status == kSuccess) ++events_destroyed;
   if (status == kSuccess && std::exchange(fail_destroy, false))
@@ -523,6 +531,26 @@ void user_context(ExecutionContext ctx, int devices) {
 #endif
 
 #ifdef __linux__
+void publication(ExecutionContext ctx) {
+  CompletionQueue queue(ctx);
+  std::weak_ptr<int> token;
+  auto done = queue.submit_async(tracked(token), [] {});
+  auto copy = done;
+  r::collecting = &queue;
+  r::observing = &copy;
+  r::published = false;
+  r::fail_destroy = true;
+  int before = r::events_destroyed;
+  failed([&] { done.wait(); });
+  r::collecting = nullptr;
+  check(r::published && !r::observing && token.expired(),
+        "readiness unavailable inside SDK cleanup");
+  failed([&] { copy.query(); });
+  failed([&] { queue.poll(); });
+  queue.drain();
+  check(r::events_destroyed == before + 1, "retried SDK destruction");
+}
+
 void delayed_marker(ExecutionContext ctx) {
   for (bool callback_error : {false, true}) {
     for (bool batched : {false, true}) {
@@ -871,6 +899,7 @@ int main() {
 #endif
 #ifdef INFINI_RT_HAS_GRAPH_API
 #ifdef __linux__
+  publication(ctx);
   delayed_marker(ctx);
   drain_query_failure(ctx);
   drain_wait_failure(ctx);

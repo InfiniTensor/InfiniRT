@@ -1,12 +1,16 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <dirent.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/reusable_memory_pool.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -25,11 +29,18 @@ void check(bool ok, int line) {
 
 std::atomic<int> frees{0};
 std::atomic<void*> allocation{nullptr};
+std::atomic<bool> fail_record{false};
+std::atomic<int> records{0};
 }  // namespace
 
-// Count successful native frees of the backing allocation, including on
-// a cleanup thread. An expired weak_ptr alone cannot detect a leaked cache.
 namespace infini::rt::runtime {
+Error EventRecord(Event event, Stream stream) {
+  ++records;
+  if (fail_record.exchange(false)) return cudaErrorInvalidValue;
+  return cudaEventRecord(reinterpret_cast<cudaEvent_t>(event), stream);
+}
+
+// An expired weak_ptr alone cannot detect a leaked backing allocation.
 Error Free(void* ptr) {
   bool tracked = ptr == allocation.load();
   auto result = cudaFree(ptr);
@@ -146,13 +157,237 @@ void run(ExecutionContext ctx, bool pooled, Mode mode, Gate start, Gate tail) {
   CHECK(cudaDeviceSynchronize() == cudaSuccess);
   CHECK(frees == 1);
 }
+
+void check_data(void* data, unsigned char value) {
+  unsigned char bytes[4096];
+  CHECK(cudaMemcpy(bytes, data, sizeof(bytes), cudaMemcpyDeviceToHost) ==
+        cudaSuccess);
+  for (auto b : bytes) CHECK(b == value);
+}
+
+enum class Second { Query, Timed, Wait, Poll, Drain, Graph, Transfer, Retired };
+
+void consecutive(ExecutionContext ctx, Second mode, Gate start, Gate tail,
+                 bool pinned = false) {
+  std::fprintf(stderr, "second=%d pinned=%d\n", int(mode), pinned);
+  CompletionQueue queue(ctx), other(ctx);
+  Resources first;
+  std::unique_ptr<ReusableMemoryPool> pool;
+  std::byte* data;
+  if (pinned) {
+    pool = std::make_unique<ReusableMemoryPool>(ctx.device);
+    data = pool->allocate(4096);
+    pool->begin_pin_mode();
+    pool->retain_for_capture(data);
+    first.hold(pool->commit_pin_mode());
+    CHECK(cudaStreamSynchronize(pool->stream()) == cudaSuccess);
+  } else {
+    auto storage = Storage::allocate(ctx.device, 4096);
+    data = static_cast<std::byte*>(const_cast<void*>(storage.data()));
+    first.hold(storage);
+  }
+  allocation = data;
+  frees = 0;
+  auto output = Storage::allocate(ctx.device, 4096);
+  auto* dst = const_cast<void*>(output.data());
+  auto work = [&] {
+    CHECK(cudaMemsetAsync(dst, 2, 4096, ctx.stream) == cudaSuccess);
+  };
+  const bool replay = mode == Second::Graph || mode == Second::Transfer ||
+                      mode == Second::Retired;
+  auto graph = CapturedGraph::capture(ctx, {}, work);
+  start.close_on(ctx.stream);
+  auto a = queue.submit_async(std::move(first), [&] {
+    CHECK(cudaMemsetAsync(data, 1, 4096, ctx.stream) == cudaSuccess);
+  });
+  Resources second;
+  const bool signal = mode == Second::Poll || mode == Second::Drain;
+  if (signal)
+    second.hold(std::shared_ptr<void>(nullptr, [tail](void*) { tail.open(); }));
+  // Exercise both same-queue and independent-queue observations.
+  auto& owner = mode == Second::Drain ? queue : other;
+  auto b = replay ? graph.launch_async(ctx)
+                  : owner.submit_async(std::move(second), work);
+  if (mode == Second::Retired) b = graph.release_async(owner);
+  CHECK(frees == 0);
+  start.open();
+  CHECK(cudaStreamSynchronize(ctx.stream) == cudaSuccess);
+  check_data(data, 1);
+  check_data(dst, 2);
+  if (pool) pool->deallocate(data);
+  tail.close_on(pool ? pool->stream() : ctx.stream);
+  pool.reset();
+  with_watchdog(tail, [&] {
+    CHECK(a.query());
+    // Give a premature synchronous free time to enter the CUDA driver.
+    std::this_thread::sleep_for(30ms);
+    if (mode == Second::Poll || mode == Second::Retired)
+      owner.poll();
+    else if (mode == Second::Drain)
+      owner.drain();
+    else if (mode == Second::Transfer)
+      CHECK(graph.release_async(owner).query());
+    else if (mode == Second::Timed)
+      CHECK(b.wait_for(5ms));
+    else if (mode == Second::Wait)
+      b.wait();
+    else
+      CHECK(b.query());
+    if (!signal) tail.open();
+  });
+  CHECK(b.query());
+  queue.drain();
+  other.drain();
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK(frees == 1);
+}
+
+void peer(ExecutionContext ctx) {
+  int count;
+  CHECK(cudaGetDeviceCount(&count) == cudaSuccess);
+  if (count < 2) {
+    std::fprintf(stderr, "peer reclaim requires two visible devices\n");
+    return;
+  }
+  CompletionQueue queue(ctx);
+  auto dst = Storage::allocate(ctx.device, 4096);
+  auto* out = const_cast<void*>(dst.data());
+  CHECK(cudaSetDevice(1) == cudaSuccess);
+  unsigned* host;
+  CUdeviceptr addr;
+  CHECK(cudaHostAlloc(&host, sizeof(unsigned), cudaHostAllocMapped) ==
+        cudaSuccess);
+  CHECK(cuMemHostGetDevicePointer(&addr, host, 0) == CUDA_SUCCESS);
+  Gate gate{host, addr};
+  cudaStream_t stream;
+  CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
+        cudaSuccess);
+  gate.open();
+  auto probe = cuStreamWaitValue32(stream, addr, 1, CU_STREAM_WAIT_VALUE_EQ);
+  if (probe == CUDA_ERROR_NOT_SUPPORTED) {
+    std::fprintf(stderr, "device 1 lacks stream memory operations\n");
+  } else {
+    CHECK(probe == CUDA_SUCCESS);
+    for (auto mode : {Second::Query, Second::Timed, Second::Poll}) {
+      Resources resources;
+      void* src;
+      {
+        MultiStreamMemoryPool pool(Device(Device::Type::kNvidia, 1));
+        auto block = pool.allocate_shared(4096, stream);
+        src = block.get();
+        allocation = src;
+        frees = 0;
+        CHECK(cudaMemsetAsync(src, 3, 4096, stream) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+        resources.hold(std::move(block));
+      }
+      CHECK(cudaSetDevice(0) == cudaSuccess);
+      auto a = queue.submit_async(std::move(resources), [&] {
+        CHECK(cudaMemcpyPeerAsync(out, 0, src, 1, 4096, ctx.stream) ==
+              cudaSuccess);
+      });
+      CHECK(cudaStreamSynchronize(ctx.stream) == cudaSuccess);
+      check_data(out, 3);
+      CHECK(frees == 0);
+      CHECK(cudaSetDevice(1) == cudaSuccess);
+      gate.close_on(stream);
+      CHECK(cudaSetDevice(0) == cudaSuccess);
+      with_watchdog(gate, [&] {
+        if (mode == Second::Timed)
+          CHECK(a.wait_for(5ms));
+        else if (mode == Second::Query)
+          CHECK(a.query());
+        else
+          queue.poll();
+        gate.open();
+      });
+      int current;
+      CHECK(cudaGetDevice(&current) == cudaSuccess && current == 0);
+      queue.drain();
+      CHECK(cudaGetDevice(&current) == cudaSuccess && current == 0);
+      CHECK(cudaSetDevice(1) == cudaSuccess);
+      CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+      CHECK(frees == 1);
+      std::fprintf(stderr, "peer reclaim passed mode=%d\n", int(mode));
+    }
+  }
+  CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+  CHECK(cudaFreeHost(host) == cudaSuccess);
+  CHECK(cudaSetDevice(0) == cudaSuccess);
+}
+
+int thread_count() {
+  auto* dir = opendir("/proc/self/task");
+  CHECK(dir != nullptr);
+  int count = 0;
+  while (auto* entry = readdir(dir))
+    if (entry->d_name[0] != '.') ++count;
+  CHECK(closedir(dir) == 0);
+  return count;
+}
+
+// Run separately because unconfirmed batches are intentionally quarantined.
+void failed_batches(ExecutionContext ctx) {
+  int baseline = 0;
+  for (int i = 0; i <= 6; ++i) {
+    std::weak_ptr<int> unconfirmed;
+    {
+      CompletionQueue queue(ctx);
+      Resources ready;
+      auto storage = Storage::allocate(ctx.device, 4096);
+      allocation = const_cast<void*>(storage.data());
+      frees = 0;
+      ready.hold(storage);
+      storage = Storage::allocate(ctx.device, 0);
+      queue.submit_async(std::move(ready), [] {}).wait();
+      if (i == 0) {
+        queue.drain();
+      } else {
+        auto owner = std::make_shared<int>(i);
+        unconfirmed = owner;
+        Resources pending;
+        pending.hold(std::move(owner));
+        queue.submit(std::move(pending), [] {});
+        records = 0;
+        fail_record = true;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+          try {
+            if (attempt == 0)
+              queue.poll();
+            else
+              queue.drain();
+            CHECK(false);
+          } catch (const std::exception&) {
+            CHECK(!unconfirmed.expired());
+          }
+          CHECK(cudaStreamSynchronize(ctx.stream) == cudaSuccess);
+        }
+      }
+    }
+    if (i == 0)
+      baseline = thread_count();
+    else
+      CHECK(records == 1 && !unconfirmed.expired());
+    CHECK(frees == 1);
+  }
+  auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (thread_count() > baseline) {
+    CHECK(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(10ms);
+  }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   set_runtime_device_type(Device::Type::kNvidia);
   CHECK(runtime::SetDevice(0) == runtime::kSuccess);
   ExecutionContext ctx{Device(Device::Type::kNvidia), nullptr, 1};
   CHECK(runtime::StreamCreate(&ctx.stream) == runtime::kSuccess);
+  if (argc == 2 && std::strcmp(argv[1], "--failed-batches") == 0) {
+    failed_batches(ctx);
+    CHECK(runtime::StreamDestroy(ctx.stream) == runtime::kSuccess);
+    return 0;
+  }
   unsigned* host = nullptr;
   CHECK(cudaHostAlloc(&host, 2 * sizeof(unsigned), cudaHostAllocMapped) ==
         cudaSuccess);
@@ -170,6 +405,12 @@ int main() {
       for (auto mode : {Mode::Query, Mode::Timed, Mode::Wait, Mode::GraphEarly,
                         Mode::GraphLate, Mode::Drain})
         run(ctx, pooled, mode, start, tail);
+    for (auto mode :
+         {Second::Query, Second::Timed, Second::Wait, Second::Poll,
+          Second::Drain, Second::Graph, Second::Transfer, Second::Retired})
+      consecutive(ctx, mode, start, tail);
+    consecutive(ctx, Second::Query, start, tail, true);
+    peer(ctx);
   }
   CHECK(cudaFreeHost(host) == cudaSuccess);
   CHECK(runtime::StreamDestroy(ctx.stream) == runtime::kSuccess);

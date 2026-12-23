@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "device_scope.h"
+#include "extension_capabilities.h"
 #include "reclamation.h"
 
 namespace infini::rt {
@@ -91,6 +92,7 @@ Layout layout(const TensorView& v) {
 struct DeviceAllocation : detail::ReclaimNode {
   explicit DeviceAllocation(Device d) : device(d) {}
   Device device;
+  runtime::GraphContext context;
   void* address = nullptr;
 
   static void release(DeviceAllocation* allocation) noexcept {
@@ -104,10 +106,13 @@ struct DeviceAllocation : detail::ReclaimNode {
         static_cast<DeviceAllocation*>(node));
     if (!allocation->address) return;
     auto d = allocation->device;
-    detail::DeviceScope guard(d.type(), d.index());
-    if (!guard.active() ||
-        runtime::Free(allocation->address) != runtime::kSuccess)
-      std::fputs("InfiniRT storage cleanup failed\n", stderr);
+    try {
+      detail::PoolCleanupScope guard(d, allocation->context);
+      if (runtime::Free(allocation->address) != runtime::kSuccess)
+        std::fputs("InfiniRT storage cleanup failed\n", stderr);
+    } catch (...) {
+      std::fputs("InfiniRT storage cleanup context unavailable\n", stderr);
+    }
   }
 };
 std::atomic<uint64_t> next_id{1};
@@ -174,6 +179,8 @@ Storage Storage::allocate(Device d, Size n) {
       throw std::runtime_error("Malloc: " +
                                std::to_string(static_cast<long long>(e)));
   }
+  if (p && d.type() != Device::Type::kCpu)
+    allocation->context = runtime::AllocationContext(d);
   allocation->address = p;
   std::shared_ptr<void> owner(allocation, p);
   return Storage(

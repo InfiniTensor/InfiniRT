@@ -116,6 +116,9 @@ if(WITH_NVIDIA)
         target_link_libraries(test_nvidia_reclaim PRIVATE CUDA::cuda_driver
                               CUDA::cudart Threads::Threads)
         set_target_properties(test_nvidia_reclaim PROPERTIES ENABLE_EXPORTS ON)
+        add_test(NAME test_nvidia_failed_batches
+                 COMMAND test_nvidia_reclaim --failed-batches)
+        set_tests_properties(test_nvidia_failed_batches PROPERTIES TIMEOUT 30)
         set_tests_properties(test_nvidia_reclaim PROPERTIES TIMEOUT 60
             SKIP_RETURN_CODE 77
             FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")

@@ -80,7 +80,10 @@ submission. Otherwise the checkpoint may follow the work waiting for the
 signal. Sealing alone does not release owners. Keep polling for completion
 or drain the queue while the dependent work is pending.
 
-Batch and retained byte thresholds trigger collection and can block. Regions
+Batch and retained byte thresholds apply to pending submissions. They
+trigger collection and can block. They do not limit memory waiting for
+physical reclamation. Call `drain()` periodically at a safe boundary,
+especially in loops that drop the last storage reference. Regions
 of the same allocation count once per submission at the full retained size.
 Separate imports count independently. One large submission can exceed the
 byte threshold. Raw shared owners have no byte charge.
@@ -250,21 +253,31 @@ done.release();
 
 ### Device readiness and resource reclamation
 
-An event confirms device work through that checkpoint. InfiniRT publishes
-the result before dropping owners, outside the observation and transfer
-locks. An imported owner can run arbitrary code on the observing thread.
+An event confirms device work through that checkpoint. A single observer
+detaches the event and owners and publishes device readiness. It releases
+both locks before destroying the SDK handle. A concurrent handle can see
+readiness during destruction. Once a destruction error is known it is
+reported by all copies. The queue keeps the entry until it knows that
+outcome. No observation retries destruction of a consumed handle.
+
+An imported owner can run arbitrary code on the observing thread.
 Keep such deleters nonblocking. In particular, do not wait for later work
 that needs the observing thread to proceed.
 
-The last reference to built-in device storage can cause a synchronous free.
-The last owner of a closed multi-stream pool may need to wait for work on
-other streams. During completion observation, batch collection and graph
-retirement, InfiniRT defers these finalizers. Only the final teardown is
-deferred. Returning a block to a live pool still happens at retirement.
-On NVIDIA and Hygon a queue can lazily start a cleanup thread when it has
-native context identity. It binds the same context before cleanup. On
-other backends, or if starting or binding that thread fails, cleanup stays
-with the queue until a successful drain or destruction.
+Only final teardown is deferred. Returning a block to a live pool still
+happens at retirement. During observation, batch collection and graph
+retirement the queue retains physical finalizers for device storage,
+closed multi-stream pools and the last pin lease of a closed single-stream
+pool. This includes shared owners of peer buffers. Keep every source
+stream and context alive through reclamation. Each finalizer selects the
+resource's device and, on NVIDIA and Hygon when available, its saved
+native context. The caller supplies usable contexts on other backends.
+
+Only an explicit successful drain or destruction runs these finalizers.
+No background thread starts a synchronous free, which could block even
+the destruction of an unrelated completed event inside the SDK. If
+queue destruction must quarantine unconfirmed submissions, already
+retired finalizers can still run independently.
 
 Keep the queue, streams and contexts alive until all observers return.
 Then drain the queue before destroying streams or contexts. A concurrent

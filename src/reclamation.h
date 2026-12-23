@@ -2,28 +2,27 @@
 
 #include <infini/rt.h>
 
-#include <condition_variable>
-#include <memory>
 #include <mutex>
-#include <thread>
 
 namespace infini::rt::detail {
 
-// Only built-in, potentially blocking destruction goes through this path.
-// The node is part of the allocation. Retiring it cannot allocate or fail.
+// Embedded in the allocation. The callback restores the resource's own
+// device and native context, which need not be those of the observing queue.
 struct ReclaimNode {
   ReclaimNode* next = nullptr;
   void (*destroy)(ReclaimNode*) noexcept = nullptr;
 };
 
+// A queue owns its confirmed finalizers independently of pending device work.
+// No thread may start a synchronizing free merely because an event is ready:
+// the free can serialize unrelated event destruction inside the SDK.
 class Reclaimer {
  public:
-  explicit Reclaimer(runtime::GraphContext context) : context_(context) {}
-  ~Reclaimer();
-  void drain();
+  ~Reclaimer() { drain(); }
+  void drain() noexcept;
 
-  // Nesting matters when a deleter observes another completion. Accumulate
-  // a whole collection before allowing a synchronous SDK free to start.
+  // A nested observation temporarily selects its own destination. Only
+  // built-in finalizers opt in; arbitrary user ownership retires immediately.
   class Scope {
    public:
     explicit Scope(Reclaimer* target) noexcept;
@@ -33,23 +32,12 @@ class Reclaimer {
     static bool defer(ReclaimNode*, Device) noexcept;
 
    private:
-    inline static thread_local Scope* active_ = nullptr;
-    Scope* previous_;
-    Reclaimer* target_;
-    ReclaimNode* head_ = nullptr;
-    ReclaimNode* tail_ = nullptr;
+    static thread_local Reclaimer* active_;
+    Reclaimer* previous_;
   };
 
  private:
-  void enqueue(ReclaimNode* first, ReclaimNode* last) noexcept;
-  void run() noexcept;
-  void reclaim(ReclaimNode*) noexcept;
-
-  runtime::GraphContext context_;
   std::mutex mutex_;
-  std::condition_variable changed_;
   ReclaimNode* pending_ = nullptr;
-  bool stopping_ = false, running_ = false;
-  std::thread worker_;
 };
 }  // namespace infini::rt::detail
