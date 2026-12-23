@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 int main() {
@@ -166,6 +167,12 @@ int main() {
   // optimization time.
   volatile DriverEntryPoint driver_entry_point = nullptr;
   using HygonRuntime = runtime::Runtime<infini::rt::Device::Type::kHygon>;
+  // Saving EventRecord by value must preserve its single-argument form.
+  auto record = HygonRuntime::EventRecord;
+  using Event = HygonRuntime::Event;
+  static_assert(std::is_invocable_v<decltype(record), Event>);
+  static_assert(
+      std::is_invocable_v<decltype(record), Event, HygonRuntime::Stream>);
   auto* volatile launch = &HygonRuntime::GraphLaunch;
   if (!launch) return 1;
   driver_entry_point =

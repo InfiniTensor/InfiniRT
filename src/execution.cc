@@ -189,24 +189,30 @@ struct CompletionQueue::State {
   }
 
   void collect(bool wait, bool force = false) {
-    std::exception_ptr cleanup;
+    std::exception_ptr failure;
     try {
       queue.collect(wait, force);
     } catch (...) {
-      if (!queue.drained()) throw;
-      cleanup = std::current_exception();
+      // Independent completions have their own events, including graphs
+      // whose last external handle has already been dropped.
+      failure = std::current_exception();
     }
     r::Error status = r::kSuccess;
-    while (!tracked.empty()) {
-      auto& front = tracked.front();
-      auto result = front.completion.state_->finish(wait);
-      if (!result) break;
-      if (status == r::kSuccess) status = *result;
+    for (auto it = tracked.begin(); it != tracked.end();) {
+      try {
+        auto result = it->completion.state_->finish(wait);
+        if (!result) break;
+        if (status == r::kSuccess) status = *result;
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+        ++it;
+        continue;
+      }
       --count;
-      bytes -= front.bytes;
-      tracked.pop_front();
+      bytes -= it->bytes;
+      it = tracked.erase(it);
     }
-    if (cleanup) std::rethrow_exception(cleanup);
+    if (failure) std::rethrow_exception(failure);
     Check(status, "destroy completion event");
   }
 

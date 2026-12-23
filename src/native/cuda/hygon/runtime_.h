@@ -132,9 +132,11 @@ struct Runtime<Device::Type::kHygon>
     if (e == kSuccess) *state = static_cast<int>(status);
     return e;
   }
-  static Error ResolveActiveContext(void** current, bool* implicit) {
-    if (!SupportsCurrentContext()) return cudaErrorNotSupported;
-    const auto& d = Driver();
+
+ protected:
+  static Error ResolveContext(const ContextDriver& d, void** current,
+                              bool* implicit, int index = -1) {
+    if (!d.current) return cudaErrorNotSupported;
     CUcontext active = nullptr;
     auto result = d.current(&active);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
@@ -143,9 +145,10 @@ struct Runtime<Device::Type::kHygon>
     // pushed on this thread. Balance our temporary reference immediately.
     if (!active) {
       if (!d.device || !d.retain || !d.release) return cudaErrorNotSupported;
-      int index = 0;
-      const auto e = cudaGetDevice(&index);
-      if (e != kSuccess) return e;
+      if (index < 0) {
+        const auto e = cudaGetDevice(&index);
+        if (e != kSuccess) return e;
+      }
       CUdevice device;
       result = d.device(&device, index);
       if (result != CUDA_SUCCESS) return static_cast<Error>(result);
@@ -153,9 +156,15 @@ struct Runtime<Device::Type::kHygon>
       if (result != CUDA_SUCCESS) return static_cast<Error>(result);
       result = d.release(device);
       if (result != CUDA_SUCCESS) return static_cast<Error>(result);
+      if (!active) return cudaErrorNotSupported;
     }
     *current = active;
     return kSuccess;
+  }
+
+ public:
+  static Error ResolveActiveContext(void** current, bool* implicit) {
+    return ResolveContext(Driver(), current, implicit);
   }
   static Error ActiveContext(void** current) {
     return ResolveActiveContext(current, nullptr);
@@ -265,7 +274,15 @@ struct Runtime<Device::Type::kHygon>
     return cudaEventCreateWithFlags(std::forward<decltype(args)>(args)...);
   };
 
-  static Error EventRecord(Event event, Stream stream = nullptr);
+ private:
+  static Error RecordEventImpl(Event event, Stream stream);
+
+ public:
+  // Keep the default stream even when a consumer copies the callable.
+  // All bookkeeping still happens in the shared library.
+  static constexpr auto EventRecord = [](Event event, Stream stream = nullptr) {
+    return RecordEventImpl(event, stream);
+  };
 
   static constexpr auto EventQuery = [](auto&&... args) {
     return cudaEventQuery(std::forward<decltype(args)>(args)...);

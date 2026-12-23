@@ -26,9 +26,19 @@ namespace r = infini::rt::runtime;
 // Observe real SDK submissions independently of which DSO made the call.
 // A wrong batch table often returns correct bytes by chance.
 thread_local int records = 0;
+thread_local int launches = 0;
 thread_local bool fail_record = false;
 thread_local CUcontext last_context = nullptr;
 }  // namespace
+
+extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t exec,
+                                       cudaStream_t stream) {
+  static auto launch = reinterpret_cast<decltype(&cudaGraphLaunch)>(
+      dlsym(RTLD_NEXT, "cudaGraphLaunch"));
+  CHECK(launch);
+  ++launches;
+  return launch(exec, stream);
+}
 
 extern "C" cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
   static auto record = reinterpret_cast<decltype(&cudaEventRecord)>(
@@ -96,6 +106,73 @@ void plugin_boundaries(unsigned flags) {
   }
 }
 
+void saved_record() {
+  using Native = r::Runtime<infini::rt::Device::Type::kHygon>;
+  auto record = Native::EventRecord;
+  cudaEvent_t event{};
+  OK(cudaEventCreate(&event));
+  OK(record(event));
+  OK(cudaEventSynchronize(event));
+  CopyGraph copy(cudaStreamNonBlocking);
+  OK(r::MemsetAsync(copy.src, 97, copy.bytes.size(), copy.stream));
+  OK(plugin_launch(static_cast<cudaGraphExec_t>(copy.exec), copy.stream));
+  records = 0;
+  OK(record(event, copy.stream));
+  OK(cudaEventSynchronize(event));
+  OK(r::StreamSynchronize(copy.stream));
+  CHECK(records == 1);
+  copy.verify(97);
+  OK(cudaEventDestroy(event));
+}
+
+// DTK can expose the same primary context as an empty driver stack or as
+// an explicitly pushed handle. Recovery must agree with CurrentGraphContext.
+void retry_primary() {
+  CUdevice device{};
+  CUcontext primary{}, popped{};
+  OK(cuDeviceGet(&device, 0));
+  OK(cuDevicePrimaryCtxRetain(&primary, device));
+  {
+    CopyGraph copy(cudaStreamDefault);
+    const auto owner = r::CurrentGraphContext(copy.stream);
+    CHECK(owner.valid() && owner.context == primary);
+    unsigned char value = 0;
+    for (bool push_first : {false, true}) {
+      for (bool device_sync : {false, true}) {
+        for (auto stream :
+             {cudaStream_t{}, cudaStreamLegacy, cudaStreamPerThread}) {
+          OK(r::Memset(copy.src, ++value, copy.bytes.size()));
+          if (push_first) OK(cuCtxPushCurrent(primary));
+          records = launches = 0;
+          fail_record = true;
+          CHECK(r::GraphLaunch(copy.exec, stream) == cudaErrorMemoryAllocation);
+          CHECK(!fail_record && records == 0 && launches == 1);
+          if (push_first) {
+            OK(cuCtxPopCurrent(&popped));
+            CHECK(popped == primary);
+          } else {
+            OK(cuCtxPushCurrent(primary));
+          }
+          CHECK(owner.matches(r::CurrentGraphContext(copy.stream)));
+          if (device_sync)
+            OK(r::DeviceSynchronize());
+          else
+            OK(r::StreamSynchronize(stream));
+          CHECK(records == 1 && launches == 1);
+          if (!push_first) {
+            OK(cuCtxPopCurrent(&popped));
+            CHECK(popped == primary);
+          }
+          OK(r::DeviceSynchronize());
+          CHECK(records == 1 && launches == 1);
+          copy.verify(value);
+        }
+      }
+    }
+  }
+  OK(cuDevicePrimaryCtxRelease(device));
+}
+
 void retry_context() {
   CUdevice device{};
   CUcontext a{}, b{}, popped{};
@@ -149,5 +226,7 @@ int main() {
   OK(r::SetDevice(0));
   plugin_boundaries(cudaStreamDefault);
   plugin_boundaries(cudaStreamNonBlocking);
+  saved_record();
+  retry_primary();
   retry_context();
 }

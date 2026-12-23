@@ -65,11 +65,23 @@ struct MultiStreamMemoryPool::State {
       throw std::logic_error("eager pool stream is being captured");
   }
 
-  void collect(bool wait = false, bool force = false) {
+  enum class Collection { Periodic, Poll, Drain, Dispose };
+
+  void collect(Collection mode = Collection::Periodic) {
     RequireEager(pool.device());
     if (recycle_failure) std::rethrow_exception(recycle_failure);
-    completion.collect(wait, force,
-                       [this](runtime::Stream s) { require_eager(s); });
+    const bool wait = mode == Collection::Drain || mode == Collection::Dispose;
+    try {
+      completion.collect(wait, mode == Collection::Poll,
+                         [this](runtime::Stream s) { require_eager(s); });
+    } catch (...) {
+      // Only event destruction can fail after all fences were observed.
+      // Let the backing pool free its blocks and internal stream in that case.
+      if (mode != Collection::Dispose || !completion.drained() ||
+          recycle_failure)
+        throw;
+      std::fputs("MultiStreamMemoryPool event destruction failed\n", stderr);
+    }
     if (recycle_failure) std::rethrow_exception(recycle_failure);
   }
 
@@ -96,7 +108,7 @@ MultiStreamMemoryPool::~MultiStreamMemoryPool() noexcept {
       throw std::logic_error("pool still has live allocations");
     auto device = state_->pool.device();
     DeviceGuard guard(device.type(), device.index(), true);
-    state_->collect(true);
+    state_->collect(State::Collection::Dispose);
   } catch (const std::exception& error) {
     std::fprintf(stderr, "MultiStreamMemoryPool retains resources: %s\n",
                  error.what());
@@ -124,11 +136,11 @@ std::byte* MultiStreamMemoryPool::allocate(std::size_t bytes,
     block->data = state_->pool.try_allocate_cached_(bytes);
     // Poll on a cache miss, even between periodic collections. Never wait
     // here: an incomplete consumer must keep its block until completion.
-    if (!block->data) state_->collect(false, true);
+    if (!block->data) state_->collect(State::Collection::Poll);
   }
   if (!block->data)
     block->data = state_->pool.allocate_on_stream(
-        bytes, stream, [&] { state_->collect(true); });
+        bytes, stream, [&] { state_->collect(State::Collection::Drain); });
   state_->live.emplace(block->data, block);
   return block->data;
 }
@@ -169,7 +181,7 @@ void MultiStreamMemoryPool::trim() {
   auto device = state_->pool.device();
   DeviceGuard guard(device.type(), device.index(), true);
   std::lock_guard<std::mutex> lock(state_->mutex);
-  state_->collect(true);
+  state_->collect(State::Collection::Drain);
   state_->pool.trim();
 }
 

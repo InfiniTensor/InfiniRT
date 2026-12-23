@@ -1,5 +1,6 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
+#include <infini/rt/multistream_memory_pool.h>
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,8 @@ using Backend = generated_detail::DefaultErrorRuntime;
 constexpr Error injected_error = static_cast<Error>(
     Backend::kEventNotReady == static_cast<Error>(1) ? 2 : 1);
 thread_local bool pending = false, fail_destroy = false, fail_query = false;
+thread_local bool fail_wait = false;
+thread_local int frees = 0, streams_destroyed = 0, events_destroyed = 0;
 std::atomic<bool> hold_wait{false}, entered_wait{false};
 }  // namespace
 
@@ -34,6 +37,7 @@ Error EventSynchronize(Event event) {
     return static_cast<Error>(
         Runtime<Device::Type::kCpu>::EventSynchronize(event));
 #endif
+  if (std::exchange(fail_wait, false)) return injected_error;
   if (hold_wait.load()) {
     entered_wait.store(true);
     const auto limit =
@@ -60,8 +64,31 @@ Error EventDestroy(Event event) {
     return static_cast<Error>(Runtime<Device::Type::kCpu>::EventDestroy(event));
 #endif
   auto status = Backend::EventDestroy(reinterpret_cast<Backend::Event>(event));
+  if (status == kSuccess) ++events_destroyed;
   if (status == kSuccess && std::exchange(fail_destroy, false))
     return injected_error;
+  return status;
+}
+
+Error Free(void* ptr) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(Runtime<Device::Type::kCpu>::Free(ptr));
+#endif
+  auto status = Backend::Free(ptr);
+  if (status == kSuccess && ptr) ++frees;
+  return status;
+}
+
+Error StreamDestroy(Stream stream) {
+#ifdef WITH_CPU
+  if (runtime_device_type() == Device::Type::kCpu)
+    return static_cast<Error>(Runtime<Device::Type::kCpu>::StreamDestroy(
+        reinterpret_cast<Runtime<Device::Type::kCpu>::Stream>(stream)));
+#endif
+  auto status =
+      Backend::StreamDestroy(reinterpret_cast<Backend::Stream>(stream));
+  if (status == kSuccess) ++streams_destroyed;
   return status;
 }
 }  // namespace infini::rt::runtime
@@ -278,11 +305,40 @@ void timeout(ExecutionContext ctx) {
 
 #ifdef INFINI_RT_HAS_GRAPH_API
 #ifdef __linux__
+void pool_cleanup(ExecutionContext ctx) {
+  enum class Fault { None, Destroy, TrimDestroy, TrimWait };
+  for (auto fault :
+       {Fault::None, Fault::Destroy, Fault::TrimDestroy, Fault::TrimWait}) {
+    {
+      MultiStreamMemoryPool pool(ctx.device);
+      auto* data = pool.allocate(256, ctx.stream);
+      check(r::MemsetAsync(data, 3, 256, ctx.stream) == r::kSuccess,
+            "pool work");
+      pool.release(data);
+      r::frees = r::streams_destroyed = r::events_destroyed = 0;
+      r::fail_destroy = fault == Fault::Destroy || fault == Fault::TrimDestroy;
+      r::fail_wait = fault == Fault::TrimWait;
+      if (fault == Fault::TrimDestroy || fault == Fault::TrimWait) {
+        failed([&] { pool.trim(); });
+        check(!r::fail_wait && !r::fail_destroy && !r::frees &&
+                  !r::streams_destroyed &&
+                  r::events_destroyed == (fault == Fault::TrimDestroy),
+              "pool trim released an unconfirmed block or event");
+      }
+    }
+    check(!r::fail_destroy && r::frees == 1 && r::streams_destroyed == 1 &&
+              r::events_destroyed == 1,
+          "pool cleanup lost or retried a native resource");
+  }
+}
+
 void graph_cleanup(ExecutionContext ctx) {
   auto scratch = ctx.workspace(256);
-  for (bool batched : {false, true}) {
+  enum class Fault { Destroy, BatchDestroy, Query, BatchQuery, BatchWait };
+  for (auto fault : {Fault::Destroy, Fault::BatchDestroy, Fault::Query,
+                     Fault::BatchQuery, Fault::BatchWait}) {
     CompletionQueue queue(ctx);
-    std::weak_ptr<int> token;
+    std::weak_ptr<int> token, earlier;
     auto batch = tracked(token);
     batch.hold(scratch);
     auto graph = CapturedGraph::capture(ctx, std::move(batch), [&] {
@@ -291,26 +347,39 @@ void graph_cleanup(ExecutionContext ctx) {
             "capture cleanup test");
     });
     Completion first;
-    if (batched)
-      queue.submit({}, [] {});
+    if (fault == Fault::Destroy || fault == Fault::Query)
+      first = queue.submit_async(tracked(earlier), [] {});
     else
-      first = queue.submit_async({}, [] {});
+      queue.submit(tracked(earlier), [] {});
     graph.launch_async(ctx).release();
     r::pending = true;
     graph.release_async(queue).release();
+    queue.poll();  // Seal any ordinary batch while all events are pending.
     r::pending = false;
-    check(!token.expired(), "graph not transferred");
+    check(!token.expired() && !earlier.expired(), "owners lost before poll");
     check(r::StreamSynchronize(ctx.stream) == r::kSuccess, "cleanup sync");
-    r::fail_destroy = true;
-    if (batched) {
-      failed([&] { queue.drain(); });
-    } else {
+    if (fault == Fault::Destroy) {
+      r::fail_destroy = true;
       failed([&] { first.wait(); });
       failed([&] { queue.poll(); });
       failed([&] { first.query(); });
+    } else if (fault == Fault::BatchDestroy) {
+      r::fail_destroy = true;
+      failed([&] { queue.drain(); });
+    } else {
+      if (fault == Fault::BatchWait) {
+        r::fail_wait = true;
+        failed([&] { queue.drain(); });
+      } else {
+        r::fail_query = true;
+        failed([&] { queue.poll(); });
+      }
+      check(!r::fail_wait && !r::fail_query && !earlier.expired(),
+            "unconfirmed checkpoint released");
     }
     check(!r::fail_destroy && token.expired(), "completed graph retained");
     queue.drain();
+    check(earlier.expired(), "checkpoint retry failed");
     auto next = queue.submit_async(tracked(token), [] {});
     r::fail_query = true;
     failed([&] { queue.poll(); });
@@ -457,6 +526,9 @@ int main() {
   timeout(ctx);
 #endif
 #ifdef INFINI_RT_HAS_GRAPH_API
+#ifdef __linux__
+  pool_cleanup(ctx);
+#endif
   if (capabilities(ctx.device).graph) {
     graphs(ctx);
 #ifdef __linux__

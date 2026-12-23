@@ -94,7 +94,11 @@ if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_hygon_boundaries PRIVATE hygon_test_plugin
                                                        Threads::Threads
                                                        ${CMAKE_DL_LIBS})
-    set_tests_properties(test_hygon_boundaries PROPERTIES TIMEOUT 90)
+    add_infini_rt_test(test_hygon_recovery test_hygon_recovery.cc)
+    target_link_libraries(test_hygon_recovery PRIVATE Threads::Threads
+                                                     ${CMAKE_DL_LIBS})
+    set_tests_properties(test_hygon_boundaries test_hygon_recovery
+                         PROPERTIES TIMEOUT 90)
 endif()
 
 if(WITH_NVIDIA)
@@ -245,6 +249,7 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
         set_target_properties(test_completion PROPERTIES ENABLE_EXPORTS ON)
         if(WITH_HYGON)
             set_target_properties(test_hygon_boundaries test_hygon_extensions
+                                  test_hygon_recovery
                                   PROPERTIES ENABLE_EXPORTS ON)
         endif()
     endif()

@@ -43,10 +43,10 @@ class CompletionQueue {
     // A temporarily captured stream can be retried after capture ends.
     for (const auto& [stream, lane] : lanes_)
       if (!lane.open.empty() || !lane.sealed.empty()) validate(stream);
-    try {
-      pending_ = false;
-      for (auto& [stream, lane] : lanes_) {
-        if (!lane.open.empty()) {
+    bool pending = false;
+    for (auto& [stream, lane] : lanes_) {
+      if (!lane.open.empty()) {
+        try {
           auto& batch = lane.sealed.emplace_back();
           if (reusable_.empty()) {
             batch.event = ops_.create();
@@ -56,24 +56,27 @@ class CompletionQueue {
           }
           ops_.record(batch.event, stream);
           batch.resources.swap(lane.open);
+        } catch (...) {
+          // Never query a partially created or unrecorded checkpoint.
+          failure_ = std::current_exception();
+          throw;
         }
-        while (!lane.sealed.empty()) {
-          auto event = lane.sealed.front().event;
-          if (wait) {
-            ops_.wait(event);
-          } else if (!ops_.ready(event)) {
-            break;
-          }
-          reusable_.push_back(event);
-          lane.sealed.pop_front();
-        }
-        if (!lane.sealed.empty()) pending_ = true;
       }
-    } catch (...) {
-      // Completion is uncertain. Keep the checkpoint and remaining owners.
-      failure_ = std::current_exception();
-      throw;
+      // An observation error leaves the recorded fence and its owners in
+      // place for a later poll or drain. Publish pending_ only on success.
+      while (!lane.sealed.empty()) {
+        auto event = lane.sealed.front().event;
+        if (wait) {
+          ops_.wait(event);
+        } else if (!ops_.ready(event)) {
+          break;
+        }
+        reusable_.push_back(event);
+        lane.sealed.pop_front();
+      }
+      if (!lane.sealed.empty()) pending = true;
     }
+    pending_ = pending;
     if (!wait) return;
     // Every fence has been observed. A destroy error can follow a successful
     // native free, so never retry that handle or poison future submissions.

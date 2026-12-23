@@ -35,9 +35,8 @@ struct GraphReplay : Hygon {
 
   // On DTK, popping the context can leave the runtime device changed
   // even when the driver stack has an explicit parent. Restore both.
-  static Error RecordOwnedTail(Stream stream, CUcontext owner,
-                               int implicit_device) {
-    const auto& d = Driver();
+  static Error RecordOwnedTail(const ContextDriver& d, Stream stream,
+                               CUcontext owner, int implicit_device) {
     CUcontext current = nullptr;
     auto result = d.current(&current);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
@@ -66,7 +65,7 @@ struct GraphReplay : Hygon {
     Stream stream;
     int device;
     std::size_t thread;
-    CUcontext context;
+    void* context;
   };
   inline static std::atomic<bool> retry_pending{false};
   static std::size_t ThreadId() {
@@ -94,29 +93,35 @@ struct GraphReplay : Hygon {
            stream == cudaStreamPerThread;
   }
 
-  static Error RetryContext(CUcontext* context) {
-    auto current = Driver().current;
-    if (!current) {
-      // A partial or unavailable libcuda need not prevent recovery. DTK
-      // also exposes the context query via the runtime. This private
-      // fallback does not advertise driver support to callers.
-      static const auto query = []() -> decltype(&cuCtxGetCurrent) {
-        void* fn = nullptr;
-        if (cudaGetDriverEntryPoint("cuCtxGetCurrent", &fn, 0) != kSuccess)
-          return nullptr;
-        return reinterpret_cast<decltype(&cuCtxGetCurrent)>(fn);
-      }();
-      current = query;
-    }
-    if (!current) return cudaErrorNotSupported;
-    // A null stack denotes the implicit primary context on the saved device.
-    return static_cast<Error>(current(context));
+  template <class F>
+  static void ResolveMissing(F& entry, const char* name) {
+    if (entry) return;
+    void* fn = nullptr;
+    if (cudaGetDriverEntryPoint(name, &fn, 0) == kSuccess)
+      entry = reinterpret_cast<F>(fn);
+  }
+
+  static Error RetryContext(void** context) {
+    // Normalize an empty driver stack to the device primary context, just
+    // as for batched launches. Keep DTK's fallback private to recovery.
+    static const auto driver = [] {
+      auto d = Driver();
+      ResolveMissing(d.current, "cuCtxGetCurrent");
+      ResolveMissing(d.device, "cuDeviceGet");
+      ResolveMissing(d.retain, "cuDevicePrimaryCtxRetain");
+      ResolveMissing(d.release, "cuDevicePrimaryCtxRelease");
+      return d;
+    }();
+    return ResolveContext(driver, context, nullptr);
   }
 
   static Error MarkOrDefer(Stream stream, int device, std::list<Retry>& spare,
-                           CUcontext context = nullptr) {
+                           void* context) {
     const auto status = RecordTail(stream);
     if (status != kSuccess) {
+      // Explicit handles remain usable even without context queries. When
+      // available, also isolate their retries across contexts on one card.
+      if (!context) (void)RetryContext(&context);
       spare.front() = {stream == cudaStreamLegacy ? nullptr : stream, device,
                        stream == cudaStreamPerThread ? ThreadId() : 0, context};
       auto* pending = GraphBatches();
@@ -132,7 +137,7 @@ struct GraphReplay : Hygon {
     if (status != kSuccess) return status;
     // Explicit handles already identify the stream. For special handles
     // require a recoverable identity before submitting any work.
-    CUcontext context = nullptr;
+    void* context = nullptr;
     if (IsSpecial(stream)) {
       status = RetryContext(&context);
       if (status != kSuccess) return status;
@@ -144,7 +149,25 @@ struct GraphReplay : Hygon {
     return status == kSuccess ? MarkOrDefer(stream, device, spare, context)
                               : status;
   }
-  static Error RetryMarkers(Stream stream, bool device_sync) {
+  enum class Scope { kDevice, kDefault, kStream };
+  enum class StreamOrder { kSkip, kBlocking, kNonBlocking };
+
+  // Resolve flags at the boundary. An SDK stream may reuse the same address
+  // with different flags. Only blocking streams participate in legacy order.
+  static Error ResolveOrder(Stream stream, Scope scope, StreamOrder* order) {
+    unsigned flags = 0;
+    const auto status = cudaStreamGetFlags(stream, &flags);
+    if (status != kSuccess) return status;
+    if (!(flags & cudaStreamNonBlocking))
+      *order = StreamOrder::kBlocking;
+    else if (scope == Scope::kDefault)
+      *order = StreamOrder::kSkip;
+    else
+      *order = StreamOrder::kNonBlocking;
+    return kSuccess;
+  }
+
+  static Error RetryMarkers(Scope scope, Stream stream = nullptr) {
     if (!retry_pending.load(std::memory_order_acquire)) return kSuccess;
     int device = 0;
     auto status = cudaGetDevice(&device);
@@ -152,27 +175,43 @@ struct GraphReplay : Hygon {
     auto* pending = GraphBatches();
     std::lock_guard<std::mutex> lock(pending->retry_mutex);
     auto& retries = pending->retries;
+    void* context = nullptr;
     for (auto it = retries.begin(); it != retries.end();) {
-      if (stream && stream != cudaStreamPerThread && it->stream == stream &&
-          it->device != device)
-        return cudaErrorInvalidDevice;
-      if (it->device != device || (stream && it->stream != stream)) {
+      if (scope == Scope::kStream && it->stream != stream) {
         ++it;
         continue;
       }
-      if (IsSpecial(it->stream)) {
-        CUcontext context = nullptr;
-        status = RetryContext(&context);
-        if (status != kSuccess) return status;
+      const bool exact = scope == Scope::kStream && !IsSpecial(stream);
+      if (it->device != device) {
+        if (exact) return cudaErrorInvalidDevice;
+        ++it;
+        continue;
+      }
+      if (it->context) {
+        if (!context) {
+          status = RetryContext(&context);
+          if (status != kSuccess) return status;
+        }
         if (context != it->context) {
+          if (exact) return cudaErrorInvalidResourceHandle;
           ++it;
           continue;
         }
       }
       if (it->thread && it->thread != ThreadId()) {
-        if (device_sync) return cudaErrorNotReady;
+        if (scope == Scope::kDevice) return cudaErrorNotReady;
         ++it;
         continue;
+      }
+      // A failed query leaves the retry intact for its stream or device sync.
+      if (scope == Scope::kDefault && !IsSpecial(it->stream)) {
+        StreamOrder order;
+        status = ResolveOrder(it->stream, scope, &order);
+        if (status != kSuccess) return status;
+        if (order == StreamOrder::kSkip) {
+          ++it;
+          continue;
+        }
       }
       status = RecordTail(it->stream);
       if (status != kSuccess) return status;
@@ -213,7 +252,9 @@ struct GraphReplay : Hygon {
         if (batch.pending) return;
         batch.pending = true;
         if (++counts[batch.slot] == 1) {
-          devices.fetch_or(Mask{1} << batch.slot, std::memory_order_release);
+          const auto mask = devices.load(std::memory_order_relaxed);
+          devices.store(mask | (Mask{1} << batch.slot),
+                        std::memory_order_release);
           active_slots.fetch_add(1, std::memory_order_release);
         }
       }
@@ -222,8 +263,9 @@ struct GraphReplay : Hygon {
         if (!batch.pending) return;
         batch.pending = false;
         if (--counts[batch.slot] == 0) {
-          devices.fetch_and(~(Mask{1} << batch.slot),
-                            std::memory_order_release);
+          const auto mask = devices.load(std::memory_order_relaxed);
+          devices.store(mask & ~(Mask{1} << batch.slot),
+                        std::memory_order_release);
           active_slots.fetch_sub(1, std::memory_order_release);
         }
       }
@@ -236,21 +278,28 @@ struct GraphReplay : Hygon {
     }
   };
 
-  static PendingGraphs* GraphBatches() {
-    // Runtime objects can outlive other static destructors.
-    static auto* pending = new (std::nothrow) PendingGraphs;
+  static PendingGraphs* GraphBatches() try {
+    // Keep the table alive through static destruction. If initialization
+    // throws, C++ serializes the next attempt instead of caching a null.
+    static auto* pending = [] {
+      auto* table = new (std::nothrow) PendingGraphs;
+      if (!table) throw std::bad_alloc();
+      return table;
+    }();
     return pending;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
   }
 
-  static Error SealDevice(bool include_nonblocking) {
-    const auto retry = RetryMarkers(nullptr, include_nonblocking);
+  static Error SealDevice(Scope scope) {
+    const auto retry = RetryMarkers(scope);
     if (retry != kSuccess) return retry;
     if (!PendingGraphs::active_slots.load(std::memory_order_acquire))
       return kSuccess;
-    return SealPendingDevice(include_nonblocking);
+    return SealPendingDevice(scope);
   }
 
-  static Error SealPendingDevice(bool include_nonblocking) {
+  static Error SealPendingDevice(Scope scope) {
     auto* pending = GraphBatches();
     if (!pending) return kSuccess;
     void* context = nullptr;
@@ -287,16 +336,14 @@ struct GraphReplay : Hygon {
           } else if (result != CUDA_SUCCESS) {
             return static_cast<Error>(result);
           } else if (owner == context) {
-            // Resolve flags at the boundary, not on each launch. An SDK
-            // stream may reuse the same address with different flags.
-            unsigned flags = 0;
-            auto status = cudaStreamGetFlags(it->first, &flags);
+            StreamOrder order;
+            auto status = ResolveOrder(it->first, scope, &order);
             if (status != kSuccess) return status;
-            if (flags & cudaStreamNonBlocking) {
-              if (!include_nonblocking) {
-                ++it;
-                continue;
-              }
+            if (order == StreamOrder::kSkip) {
+              ++it;
+              continue;
+            }
+            if (order == StreamOrder::kNonBlocking) {
               status = RecordTail(it->first);
             } else if (!marked_default) {
               status = RecordTail(nullptr);
@@ -315,8 +362,9 @@ struct GraphReplay : Hygon {
   }
 
   static Error SealGraphs(Stream stream) {
-    if (!stream || stream == cudaStreamLegacy) return SealDevice(false);
-    const auto retry = RetryMarkers(stream, false);
+    if (!stream || stream == cudaStreamLegacy)
+      return SealDevice(Scope::kDefault);
+    const auto retry = RetryMarkers(Scope::kStream, stream);
     if (retry != kSuccess) return retry;
     if (!PendingGraphs::active_slots.load(std::memory_order_acquire))
       return kSuccess;
@@ -327,11 +375,12 @@ struct GraphReplay : Hygon {
     auto it = shard.streams.find(stream);
     if (it == shard.streams.end()) return kSuccess;
     CUcontext owner = nullptr;
-    const auto result = Driver().owner(stream, &owner);
+    const auto& d = Driver();
+    const auto result = d.owner(stream, &owner);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
     const auto status =
         owner == it->second.context
-            ? RecordOwnedTail(stream, owner, it->second.implicit_device)
+            ? RecordOwnedTail(d, stream, owner, it->second.implicit_device)
             : kSuccess;
     if (status == kSuccess) {
       shard.Complete(it->second);
@@ -368,23 +417,32 @@ struct GraphReplay : Hygon {
   static Error Launch(GraphExec exec, Stream stream) {
     auto* pending = GraphBatches();
     if (!pending) return cudaErrorMemoryAllocation;
-    if (IsSpecial(stream) || !SupportsStreamContext() || !Driver().push ||
-        !Driver().pop)
+    const auto& d = Driver();
+    if (IsSpecial(stream) || !d.current || !d.owner || !d.push || !d.pop)
       return LaunchImmediate(exec, stream);
 
-    // An SDK-owned stream's address can be reused on a different device.
-    CUcontext owner = nullptr;
-    if (Driver().owner(stream, &owner) != CUDA_SUCCESS || !owner)
-      return LaunchImmediate(exec, stream);
     auto& shard = pending->For(stream);
+    CUcontext owner = nullptr;
+    auto resolve_owner = [&] {
+      return d.owner(stream, &owner) == CUDA_SUCCESS && owner;
+    };
+    // Keep the driver call out of the critical section for active shards.
+    // The mask is only a hint. Another launch can publish before we lock.
+    if (shard.devices.load(std::memory_order_acquire) && !resolve_owner())
+      return LaunchImmediate(exec, stream);
+
     std::unique_lock<std::mutex> lock(shard.mutex);
     auto it = shard.streams.find(stream);
-    if (it != shard.streams.end() && it->second.context != owner) {
+    if (it != shard.streams.end()) {
+      // An SDK-owned stream's address can be reused on a different device.
+      if (!owner && !resolve_owner()) {
+        lock.unlock();
+        return LaunchImmediate(exec, stream);
+      }
+      if (it->second.context == owner) return cudaGraphLaunch(exec, stream);
       shard.Complete(it->second);
       shard.streams.erase(it);
-      it = shard.streams.end();
     }
-    if (it != shard.streams.end()) return cudaGraphLaunch(exec, stream);
 
     int device = 0;
     auto result = cudaGetDevice(&device);
@@ -396,18 +454,22 @@ struct GraphReplay : Hygon {
     // work has either been published or marked for immediate completion.
     result = cudaGraphLaunch(exec, stream);
     if (result != kSuccess) return result;
+    // Overlap driver queries with device work on a fresh batch. A failed
+    // lookup after submission must only mark the tail, never launch again.
+    if (!owner && !resolve_owner())
+      return MarkOrDefer(stream, device, shard.spare, nullptr);
     void* context = nullptr;
     bool implicit = false;
-    if (ResolveActiveContext(&context, &implicit) != kSuccess ||
+    if (ResolveContext(d, &context, &implicit, device) != kSuccess ||
         context != owner)
-      return MarkOrDefer(stream, device, shard.spare);
+      return MarkOrDefer(stream, device, shard.spare, owner);
     try {
       auto entry = shard.streams.emplace(
           stream, PendingGraphs::Batch{owner, device % PendingGraphs::kSlots,
                                        implicit ? device : -1, false});
       shard.Publish(entry.first->second);
     } catch (const std::bad_alloc&) {
-      return MarkOrDefer(stream, device, shard.spare);
+      return MarkOrDefer(stream, device, shard.spare, owner);
     }
     return result;
   }
@@ -416,7 +478,7 @@ struct GraphReplay : Hygon {
 }  // namespace
 
 Hygon::Error Hygon::DeviceSynchronize() {
-  const auto status = GraphReplay::SealDevice(true);
+  const auto status = GraphReplay::SealDevice(GraphReplay::Scope::kDevice);
   return status == kSuccess ? cudaDeviceSynchronize() : status;
 }
 
@@ -444,7 +506,7 @@ Hygon::Error Hygon::StreamSynchronize(Stream stream) {
   return status == kSuccess ? cudaStreamSynchronize(stream) : status;
 }
 
-Hygon::Error Hygon::EventRecord(Event event, Stream stream) {
+Hygon::Error Hygon::RecordEventImpl(Event event, Stream stream) {
   return GraphReplay::RecordEvent(
       stream, [&] { return cudaEventRecord(event, stream); });
 }

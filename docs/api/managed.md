@@ -82,6 +82,13 @@ batch leaves its source empty with a zero byte count, ready for reuse.
 CPU work completes inline. Destruction can quarantine resources if completion
 cannot be established. Log and handle errors from an explicit drain.
 
+If querying or waiting on a recorded batch event fails, the queue keeps the
+event and its owners. A later `poll()` or `drain()` retries observation without
+repeating the submission. If creating or recording a batch event fails, the
+queue rejects new work and retains the unconfirmed batches. In either case,
+collection still checks independent completion and graph events before
+reporting the error.
+
 For cross-stream access, record a producer event, call the consumer context's
 `wait(producer_device, event)` and retain the allocation through the final
 use on **each** stream. The caller supplies the actual recording device since
@@ -106,6 +113,12 @@ Use `allocate_on_stream(size, consumer)` to order a different stream after
 pool work, including cache hits. Join any outstanding consumer work back
 to the pool stream before returning that block. The optional third argument
 can reclaim completed allocations on a recognized out-of-memory error.
+
+For a `MultiStreamMemoryPool`, release all live blocks before destruction.
+An event destruction error after all consumers finish is reported by `trim()`
+or logged during destruction. The pool still releases its backing storage
+when all blocks have been recycled. An unconfirmed wait or a failed block
+recycle during destruction leaves the pool quarantined.
 
 With `INFINI_RT_HAS_GRAPH_API`, capture only supported work on a dedicated
 stream and provide all fixed resources to `CapturedGraph::capture`. Launch
