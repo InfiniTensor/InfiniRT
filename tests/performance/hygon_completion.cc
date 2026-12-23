@@ -10,6 +10,8 @@
 #include <cstring>
 #include <thread>
 
+#include "../device_probe.h"
+
 namespace {
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
@@ -119,10 +121,11 @@ int main(int argc, char** argv) {
     phase = Phase::PeerPending;
   else
     return 1;
-  infini::rt::set_runtime_device_type(infini::rt::Device::Type::kHygon);
-  int count = 0;
-  check(r::GetDeviceCount(&count));
+  int count;
+  if (int status = test::ProbeDevices(Device::Type::kHygon, count))
+    return status;
   if (count < 2) return 77;
+  set_runtime_device_type(Device::Type::kHygon);
   pthread_barrier_t barrier;
   if (pthread_barrier_init(&barrier, nullptr, 2)) return 2;
   Worker a{0, phase, barrier}, b{1, phase, barrier};

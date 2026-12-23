@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -20,6 +21,28 @@ def driver_paths(driver):
     if len(paths) != 2 or any(not p.is_absolute() or not p.is_dir() for p in paths):
         raise ValueError(f"Invalid library directories for {driver}")
     return paths
+
+
+def mapped_runtime(deps, expected):
+    mappings = [
+        line.strip()
+        for line in deps.splitlines()
+        if re.match(r"\s*libinfinirt\.so(?:\.\d+)*\s", line)
+    ]
+    if len(mappings) != 1:
+        raise RuntimeError(f"Expected one InfiniRT mapping, got {mappings}")
+    match = re.fullmatch(
+        r"libinfinirt\.so\s+=>\s+(.+?)\s+\(0x[\da-fA-F]+\)", mappings[0]
+    )
+    if not match:
+        raise RuntimeError(f"Invalid InfiniRT mapping: {mappings[0]}")
+    actual = Path(match[1])
+    if not actual.is_absolute() or not actual.is_file():
+        raise RuntimeError(f"Invalid InfiniRT path: {actual}")
+    actual = actual.resolve(strict=True)
+    if actual != expected.resolve(strict=True):
+        raise RuntimeError(f"Wrong InfiniRT: {actual}, expected {expected}")
+    return str(actual)
 
 
 def sample(case, group, index, item):
@@ -78,11 +101,7 @@ def sample(case, group, index, item):
             run([python, "-ISB", str(checker)])
         if case in ("it", "lm"):
             deps = run(["ldd", command[0]])
-            if (
-                str(rt / "libinfinirt.so") not in deps
-                or deps.count("libinfinirt.so =>") != 1
-            ):
-                raise RuntimeError(deps)
+            mapped = mapped_runtime(deps, rt / "libinfinirt.so")
             audit = run([command[0], "0"])
             if "16 changing-input replays passed" not in audit:
                 raise RuntimeError("replay audit missing")
@@ -94,13 +113,13 @@ def sample(case, group, index, item):
             device = {"pci": pci, "driver": int(driver), "runtime": int(runtime)}
         if line.startswith(("JSON ", "RESULT ")) and not device:
             raise RuntimeError(f"{name}: missing device metadata")
-        if line.startswith("JSON "):
+        if case in ("eager", "graph") and line.startswith("JSON "):
             return {**json.loads(line[5:]), "device": device}
-        if line.startswith("RESULT "):
+        if case in ("it", "lm") and line.startswith("RESULT "):
             _, us, cold, warm, used = line.split()
             return {
                 "device": device,
-                "path": str(rt / "libinfinirt.so"),
+                "path": mapped,
                 "us": float(us),
                 "load": float(cold) / 1e6,
                 "warm": float(warm) / 1e6,
@@ -118,10 +137,15 @@ def compare(case, candidate):
         expected = rows[0]["A"]["device"] if rows else row["A"]["device"]
         if any(row[g]["device"] != expected for g in order):
             raise RuntimeError("CUDA device or version mismatch")
-        if "tokens" in row["A"]:
-            reference = reference or row["A"]["tokens"]
-            if not all(row[g]["tokens"] == reference for g in order):
-                raise RuntimeError("token mismatch")
+        if case in ("eager", "graph"):
+            for g in order:
+                tokens = row[g].get("tokens")
+                if not isinstance(tokens, list) or len(tokens) != 32:
+                    raise RuntimeError(f"{case} pair {i + 1} {g}: expected 32 tokens")
+                if reference is None:
+                    reference = tokens
+                elif tokens != reference:
+                    raise RuntimeError("token mismatch")
         if not all(0 < row[g]["us"] < math.inf for g in order):
             raise ValueError(f"{case}: invalid timing in pair {i + 1}")
         row["ratio"] = row["A"]["us"] / row[candidate]["us"]

@@ -12,12 +12,14 @@ constexpr auto kCpu = Device::Type::kCpu;
 static_assert(test::DeviceProbeResult(kCpu, 0, 0, 0) == 77);
 static_assert(test::DeviceProbeResult(kCpu, 0, 0, -1) == 1);
 static_assert(test::DeviceProbeResult(kCpu, 1, 0, 0) == 1);
-#ifdef WITH_NVIDIA
-static_assert(test::DeviceProbeResult(Device::Type::kNvidia, cudaErrorNoDevice,
-                                      cudaSuccess, -1) == 77);
-static_assert(test::DeviceProbeResult(Device::Type::kNvidia,
-                                      cudaErrorInsufficientDriver, cudaSuccess,
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
+constexpr auto kGpu = runtime::generated_detail::kDefaultDeviceType;
+static_assert(test::DeviceProbeResult(kGpu, cudaErrorNoDevice, cudaSuccess,
+                                      -1) == 77);
+static_assert(test::DeviceProbeResult(kCpu, cudaErrorNoDevice, cudaSuccess,
                                       0) == 1);
+static_assert(test::DeviceProbeResult(kGpu, cudaErrorInsufficientDriver,
+                                      cudaSuccess, 0) == 1);
 #endif
 struct TestUnwind {};
 bool missing_device = false;

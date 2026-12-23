@@ -40,6 +40,43 @@ class PerformanceGate(unittest.TestCase):
         with self.assertRaises(ValueError):
             paired.driver_paths(driver)
 
+    def test_framework_mapping(self):
+        rt = self.out / "final/lib/libinfinirt.so"
+        rt.parent.mkdir(parents=True)
+        rt.touch()
+        driver = self.out / "it-A-bench"
+        driver.with_suffix(".paths").write_text(f"{self.out}\n{self.out}\n")
+        old = self.out / "old" / rt.relative_to(rt.anchor)
+        old.parent.mkdir(parents=True)
+        old.touch()
+        good = f"\tlibinfinirt.so => {rt} (0x1234)\n"
+        wrong = f"\tlibinfinirt.so => {old} (0x1234)\n"
+        missing = "libinfinirt.so => not found\n"
+        for deps in ("", wrong, good * 2, missing, good + missing, good + wrong):
+            with self.subTest(deps=deps), self.assertRaises(RuntimeError):
+                paired.mapped_runtime(deps, rt)
+        env = {"HOME": "/", "CUDA_HOME": "/", "NCCL_HOME": "/"}
+        outputs = [
+            good,
+            "16 changing-input replays passed",
+            "DEVICE 00:01.0 12080 12040\nRESULT 1 2 3 4",
+        ]
+        replies = [subprocess.CompletedProcess([], 0, s) for s in outputs]
+        root = patch.object(paired, "ROOT", self.out)
+        run = patch.object(subprocess, "run", side_effect=replies)
+        with patch.dict(os.environ, env), root, run:
+            row = real_sample("it", "B", 1, "probe")
+        self.assertEqual(row["path"], str(rt.resolve()))
+
+    @unittest.skipIf(os.name == "nt", "Windows symlinks may require elevation")
+    def test_mapping_resolves_symlinks(self):
+        target = self.out / "actual runtime.so"
+        target.touch()
+        link = self.out / "libinfinirt.so"
+        link.symlink_to(target)
+        deps = f"libinfinirt.so => {link} (0xabc)"
+        self.assertEqual(paired.mapped_runtime(deps, target), str(target.resolve()))
+
     def test_child_device_selection(self):
         for mask in (None, "", "3,1", "GPU-example"):
             env = dict(
@@ -104,11 +141,20 @@ class PerformanceGate(unittest.TestCase):
 
     def test_token_mismatch_fails_even_without_gate(self):
         def changed(case, group, index, item):
-            return {"us": 100, "tokens": [index], "device": "same"}
+            return {"us": 100, "tokens": [index] * 32, "device": "same"}
 
         mismatch = self.assertRaisesRegex(RuntimeError, "token mismatch")
         with patch.object(paired, "sample", changed), mismatch:
             paired.main(["graph-B"])
+
+    def test_generation_requires_both_token_lists(self):
+        valid = {"us": 1, "device": "same", "tokens": [1] * 32}
+        for bad in ({}, {"tokens": [1] * 31}, {"tokens": "1" * 32}):
+            invalid = {"us": 1, "device": "same", **bad}
+            for pair in ([invalid, valid], [valid, invalid], [invalid, invalid]):
+                failure = self.assertRaisesRegex(RuntimeError, "expected 32 tokens")
+                with patch.object(paired, "sample", side_effect=pair), failure:
+                    paired.main(["eager-B"])
 
 
 if __name__ == "__main__":

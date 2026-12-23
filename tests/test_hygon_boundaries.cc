@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <thread>
 
+#include "device_probe.h"
+
 extern "C" cudaError_t plugin_launch(cudaGraphExec_t, cudaStream_t);
 extern "C" cudaError_t plugin_sync(cudaStream_t);
 
@@ -293,7 +295,9 @@ void retry_context() {
 }  // namespace
 
 int main() {
-  infini::rt::set_runtime_device_type(infini::rt::Device::Type::kHygon);
+  constexpr auto type = infini::rt::Device::Type::kHygon;
+  if (int status = infini::rt::test::ProbeDevices(type)) return status;
+  infini::rt::set_runtime_device_type(type);
   OK(cuInit(0));
   OK(r::SetDevice(0));
   plugin_boundaries(cudaStreamDefault);

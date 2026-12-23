@@ -15,6 +15,7 @@
 
 #include "../src/extension_capabilities.h"
 #include "../src/reclamation.h"
+#include "device_probe.h"
 
 namespace {
 namespace r = infini::rt::runtime;
@@ -366,7 +367,10 @@ void partial_primary() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  infini::rt::set_runtime_device_type(infini::rt::Device::Type::kHygon);
+  constexpr auto type = infini::rt::Device::Type::kHygon;
+  int devices;
+  if (int status = infini::rt::test::ProbeDevices(type, devices)) return status;
+  infini::rt::set_runtime_device_type(type);
   OK(cuInit(0));
   OK(r::SetDevice(0));
   if (argc == 3) {
@@ -385,8 +389,6 @@ int main(int argc, char** argv) {
   Replay a(cudaStreamNonBlocking), b(cudaStreamDefault);
   retry_initialization(a, b);
   unrelated_retry(a, 0);
-  int devices = 0;
-  OK(r::GetDeviceCount(&devices));
   if (devices > 1) unrelated_retry(a, 1);
   retry_marker(a, false, false);
   retry_marker(a, false, true);

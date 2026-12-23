@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "device_probe.h"
+
 namespace {
 
 namespace rt = infini::rt::runtime;
@@ -195,12 +197,12 @@ void CheckSecondDevice(rt::Stream first, rt::Event event) {
 
 int Run() {
   infini::rt::set_runtime_device_type(Native::kDeviceType);
-  int count = 0;
-  Success(rt::GetDeviceCount(&count));
-  if (!count) {
-    std::puts("Skipping Cambricon extensions without a device");
-    return 77;
-  }
+  int count;
+  const int status = infini::rt::test::ProbeDevices(Native::kDeviceType, count);
+#ifdef INFINI_RT_TEST_REQUIRE_CAMBRICON_POOL
+  Check(status == 0, "CNRT memory pool test requires a device");
+#endif
+  if (status) return status;
   Success(rt::SetDevice(0));
   cnrtMemPool_t pool = nullptr;
   Success(cnrtDeviceGetMemPool(&pool, 0));

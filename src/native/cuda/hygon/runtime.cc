@@ -306,21 +306,29 @@ struct GraphReplay : Hygon {
       CUcontext context;
       unsigned slot;
       int implicit_device;
-      bool pending;
     };
     struct Shard {
       std::mutex mutex;
       std::list<Retry> spare;
-      std::unordered_map<Stream, Batch> streams;
+      using Batches = std::unordered_map<Stream, Batch>;
+      Batches streams;
+      Batches::node_type spare_node;
       std::unordered_map<Stream, Tail> owned;
       std::array<std::size_t, kSlots> counts{};
       std::atomic<Mask> devices{0};
 
       // Publish before returning from launch. Keep the bit set through
       // marker submission, including failures. All writers hold mutex.
-      void Publish(Batch& batch) {
-        if (batch.pending) return;
-        batch.pending = true;
+      void Publish(Stream stream, Batch batch) {
+        // A launch followed by a sync starts a new batch every time. Reuse
+        // one detached node per shard, never the old handle or its owner.
+        if (spare_node.empty()) {
+          streams.emplace(stream, batch);
+        } else {
+          spare_node.key() = stream;
+          spare_node.mapped() = batch;
+          streams.insert(std::move(spare_node));
+        }
         if (++counts[batch.slot] == 1) {
           const auto mask = devices.load(std::memory_order_relaxed);
           devices.store(mask | (Mask{1} << batch.slot),
@@ -329,9 +337,9 @@ struct GraphReplay : Hygon {
         }
       }
 
-      void Complete(Batch& batch) {
-        if (!batch.pending) return;
-        batch.pending = false;
+      void Complete(Batches::iterator it) {
+        spare_node = streams.extract(it);
+        const auto& batch = spare_node.mapped();
         if (--counts[batch.slot] == 0) {
           const auto mask = devices.load(std::memory_order_relaxed);
           devices.store(mask & ~(Mask{1} << batch.slot),
@@ -392,7 +400,7 @@ struct GraphReplay : Hygon {
       bool marked_default = false;
       for (auto it = shard.streams.begin(); it != shard.streams.end();) {
         auto& batch = it->second;
-        if (batch.pending && batch.context == context) {
+        if (batch.context == context) {
           // DTK reports INVALID_HANDLE for a stream retired by its SDK
           // owner. Do not enqueue an event on it or on another context
           // reusing its address. Propagate every other driver failure.
@@ -421,8 +429,7 @@ struct GraphReplay : Hygon {
             }
             if (status != kSuccess) return status;
           }
-          shard.Complete(batch);
-          it = shard.streams.erase(it);
+          shard.Complete(it++);
           continue;
         }
         ++it;
@@ -494,8 +501,7 @@ struct GraphReplay : Hygon {
         borrowed->event = std::exchange(slot->event, nullptr);
     }
     if (status == kSuccess) {
-      shard.Complete(it->second);
-      shard.streams.erase(it);
+      shard.Complete(it);
     }
     return status;
   }
@@ -524,8 +530,7 @@ struct GraphReplay : Hygon {
                                              [&](Stream) { return record(); })
                               : record();
     if (status == kSuccess && it != shard.streams.end()) {
-      shard.Complete(it->second);
-      shard.streams.erase(it);
+      shard.Complete(it);
     }
     return status;
   }
@@ -557,8 +562,7 @@ struct GraphReplay : Hygon {
         return LaunchImmediate(exec, stream);
       }
       if (it->second.context == owner) return cudaGraphLaunch(exec, stream);
-      shard.Complete(it->second);
-      shard.streams.erase(it);
+      shard.Complete(it);
     }
 
     int device = 0;
@@ -581,10 +585,8 @@ struct GraphReplay : Hygon {
         context != owner)
       return MarkOrDefer(stream, device, shard.spare, owner);
     try {
-      auto entry = shard.streams.emplace(
-          stream, PendingGraphs::Batch{owner, device % PendingGraphs::kSlots,
-                                       implicit ? device : -1, false});
-      shard.Publish(entry.first->second);
+      shard.Publish(stream, {owner, device % PendingGraphs::kSlots,
+                             implicit ? device : -1});
     } catch (const std::bad_alloc&) {
       return MarkOrDefer(stream, device, shard.spare, owner);
     }

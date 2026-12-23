@@ -16,7 +16,7 @@
 
 #include "device_probe.h"
 
-#if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+#ifdef INFINI_RT_TEST_CPU_FAULTS
 #include "../src/extension_capabilities.h"
 
 namespace {
@@ -40,6 +40,7 @@ void operator delete(void* ptr, std::size_t) noexcept {
 }
 
 namespace infini::rt::runtime {
+static_assert(generated_detail::kDefaultDeviceType == Device::Type::kCpu);
 Error Malloc(void** ptr, std::size_t size) {
   using Backend = generated_detail::DefaultErrorRuntime;
   if (!deny_growth) return Backend::Malloc(ptr, size);
@@ -223,7 +224,7 @@ void concurrent(Device device, r::Stream a, r::Stream b) {
   pool.trim();
 }
 
-#if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+#ifdef INFINI_RT_TEST_CPU_FAULTS
 void failed_growth() {
   MultiStreamMemoryPool pool(Device{});
   auto* live = pool.allocate(1, nullptr);
@@ -473,7 +474,7 @@ void graph_owner(Device device, r::Stream stream, r::Stream other) {
 int main(int argc, char** argv) {
   if (test::RunHostTests(argc, argv)) {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
-#if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+#ifdef INFINI_RT_TEST_CPU_FAULTS
     invalid_context();
     failed_growth();
 #endif

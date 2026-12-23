@@ -162,8 +162,11 @@ active context before allocation, stream handoff and trim. The caller
 remains responsible for the ownership of each borrowed stream.
 Keep the streams and their context alive through
 `trim()` after the last release or destruction of the pool and all owners.
-The pool serializes metadata changes. The application must finish submitting
-uses before handing off a pointer, including across host threads.
+The application must finish submitting uses before handing off a pointer,
+including across host threads. The pool serializes handoffs of the same
+block. It checks streams and submits dependencies outside the pool index
+lock, so an unrelated block can be released and reused during a handoff.
+If a handoff fails, the original producer and readers remain registered.
 
 ```cpp
 MultiStreamMemoryPool pool(device);
@@ -195,8 +198,10 @@ one idle block per size class and stream. Other streams may borrow excess
 blocks. Trim and memory pressure reclaim the idle reserves. Growth uses
 the backend async allocator when available, otherwise synchronous allocation.
 Explicit trim, recovery from out-of-memory and final destruction can wait.
-While waiting, the pool detaches the retired blocks and allows independent
-releases. A release during this wait may require a subsequent trim. If a
+Trim detaches idle blocks and skips handoffs in progress. The last owner
+can release a block during a handoff without waiting for the SDK. The block
+becomes available after the handoff finishes, even on failure. Releases
+that become available during a trim may require a subsequent trim. If a
 wait fails, retry trim after correcting the error. An unconfirmed final
 wait retains storage to prevent premature frees.
 

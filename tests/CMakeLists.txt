@@ -105,11 +105,11 @@ if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(hygon_test_plugin PROPERTIES
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
     target_link_libraries(hygon_test_plugin PRIVATE infinirt)
-    add_infini_rt_test(test_hygon_boundaries test_hygon_boundaries.cc)
+    add_infini_rt_device_test(test_hygon_boundaries test_hygon_boundaries.cc)
     target_link_libraries(test_hygon_boundaries PRIVATE hygon_test_plugin
                                                        Threads::Threads
                                                        ${CMAKE_DL_LIBS})
-    add_infini_rt_test(test_hygon_recovery test_hygon_recovery.cc)
+    add_infini_rt_device_test(test_hygon_recovery test_hygon_recovery.cc)
     target_link_libraries(test_hygon_recovery PRIVATE Threads::Threads
                                                      ${CMAKE_DL_LIBS})
     add_library(hygon_partial_driver MODULE hygon_partial_driver.cc)
@@ -119,7 +119,8 @@ if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME test_hygon_partial_${mode}
                  COMMAND test_hygon_recovery $<TARGET_FILE:hygon_partial_driver>
                          ${mode})
-        set_tests_properties(test_hygon_partial_${mode} PROPERTIES TIMEOUT 90)
+        set_tests_properties(test_hygon_partial_${mode} PROPERTIES
+                             TIMEOUT 90 SKIP_RETURN_CODE 77)
     endforeach()
     set_tests_properties(test_hygon_boundaries test_hygon_recovery
                          PROPERTIES TIMEOUT 90)
@@ -300,6 +301,9 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
                          FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_target_properties(test_completion test_stream_reuse PROPERTIES ENABLE_EXPORTS ON)
+        if(WITH_CPU AND _gpu_backend_count EQUAL 0)
+            target_compile_definitions(test_stream_reuse PRIVATE INFINI_RT_TEST_CPU_FAULTS)
+        endif()
         if(WITH_HYGON)
             set_target_properties(test_hygon_boundaries test_hygon_extensions
                                   test_hygon_recovery

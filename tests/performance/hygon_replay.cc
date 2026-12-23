@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../device_probe.h"
 #include "hygon_replay_affinity.h"
 
 namespace {
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
     return EXIT_FAILURE;
   }
   using namespace infini::rt;
+  if (int status = test::ProbeDevices(Device::Type::kHygon)) return status;
   set_runtime_device_type(Device::Type::kHygon);
   CHECK_RT(r::SetDevice(0));
   const int offset = audit ? 0 : argv[1][0] - '0';

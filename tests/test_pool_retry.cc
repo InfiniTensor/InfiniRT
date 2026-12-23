@@ -38,6 +38,9 @@ struct Pause {
 };
 thread_local Pause* pause_free = nullptr;
 thread_local Pause* pause_alloc = nullptr;
+thread_local Pause* pause_wait = nullptr;
+thread_local int wait_countdown = 0;
+thread_local bool fail_wait = false;
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -106,6 +109,10 @@ Error StreamWaitEvent(Stream stream, Event event, unsigned flags) {
   if (!correct_backend) return cudaErrorInvalidDevice;
   auto status =
       cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(event), flags);
+  if (pause_wait && --wait_countdown == 0) {
+    pause_wait->wait();
+    if (fail_wait) return cudaErrorInvalidValue;
+  }
   // Refuse every host allocation from registration through rollback.
   host_oom = fail_registration && status == cudaSuccess;
   return status;
@@ -159,6 +166,78 @@ bool observe_during_sdk(Device gpu, runtime::Stream stream, bool trim,
   queue.drain();
   pool.deallocate(live);
   return ok && !pause.timed_out && free_calls == before + int(trim);
+}
+
+enum class Transfer { Reader, Exclusive, Reuse };
+
+// Pause the last native wait, after the first dependency has already been
+// submitted for exclusive transfers. Nothing on the observation path should
+// need the worker to return from the SDK.
+bool observe_during_handoff(Device gpu, runtime::Stream producer,
+                            runtime::Stream reader, runtime::Stream target,
+                            Transfer mode, bool query, bool fail) {
+  MultiStreamMemoryPool pool(gpu);
+  constexpr auto bytes = 131072;
+  auto* block = pool.allocate(bytes, producer);
+  if (mode != Transfer::Reader) pool.record_use(block, reader);
+  if (mode == Transfer::Reuse) pool.release(block);
+
+  CompletionQueue queue({gpu, reader, 1});
+  Resources owners;
+  auto owner = pool.allocate_shared(4096, reader);
+  auto* expected = owner.get();
+  owners.hold(std::move(owner));
+  auto done = queue.submit_async(std::move(owners), [] {});
+  if (cudaStreamSynchronize(reader) != cudaSuccess) return false;
+
+  Pause pause;
+  auto entered = pause.entered.get_future();
+  bool transferred = false;
+  std::thread worker([&] {
+    DeviceGuard guard(gpu.type(), gpu.index(), true);
+    pause_wait = &pause;
+    wait_countdown = mode == Transfer::Reader ? 1 : 2;
+    fail_wait = fail;
+    try {
+      if (mode == Transfer::Reader)
+        pool.record_use(block, target);
+      else if (mode == Transfer::Exclusive)
+        pool.acquire(block, target);
+      else if (pool.allocate(bytes, target) != block)
+        return;
+      transferred = true;
+    } catch (const std::runtime_error&) {
+      if (!fail) throw;
+    }
+  });
+  bool ok = entered.wait_for(5s) == std::future_status::ready;
+  if (ok) {
+    ok = query ? done.query() : done.wait_for(0ns);
+    auto* other = pool.allocate(4096, reader);
+    ok &= other == expected;
+    pool.release(other);
+    // Even the last release of the busy node must leave it pinned.
+    if (mode != Transfer::Reuse) pool.release(block);
+    const int before = free_calls;
+    pool.trim();
+    ok &= free_calls == before + 1;
+  }
+  pause.observed.set_value();
+  worker.join();
+  queue.drain();
+  if (!ok || pause.timed_out || transferred == fail) return false;
+
+  if (mode == Transfer::Reuse && transferred) pool.release(block);
+  // A failed reader adds no dependency. A failed join retains both old
+  // dependencies. Successful exclusive ownership needs no further waits.
+  const int before = waits;
+  const bool registering = mode == Transfer::Reader;
+  auto* next = pool.allocate(bytes, registering ? producer : target);
+  const int expected_waits = registering ? int(!fail) : (fail ? 2 : 0);
+  ok = next == block && waits == before + expected_waits;
+  pool.release(next);
+  pool.trim();
+  return ok;
 }
 
 template <class Pool>
@@ -273,5 +352,19 @@ int main() {
   for (bool trim : {false, true})
     for (bool query : {false, true})
       if (!observe_during_sdk(gpu, consumer, trim, query)) return 15;
+  runtime::Stream producer{}, target{};
+  if (cudaStreamCreateWithFlags(&producer, cudaStreamNonBlocking) !=
+          cudaSuccess ||
+      cudaStreamCreateWithFlags(&target, cudaStreamNonBlocking) != cudaSuccess)
+    return 16;
+  for (auto mode : {Transfer::Reader, Transfer::Exclusive, Transfer::Reuse})
+    for (bool query : {false, true})
+      for (bool fail : {false, true})
+        if (!observe_during_handoff(gpu, producer, consumer, target, mode,
+                                    query, fail))
+          return 17;
+  if (cudaStreamDestroy(target) != cudaSuccess ||
+      cudaStreamDestroy(producer) != cudaSuccess)
+    return 18;
   return cudaStreamDestroy(consumer) == cudaSuccess ? 0 : 4;
 }

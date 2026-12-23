@@ -36,7 +36,7 @@ libraries. Keep the DTK library paths in the environment. Use an idle device.
 
 ~~~bash
 set -e
-g++ -std=c++17 -O3 tests/performance/hygon_replay.cc -o replay \
+g++ -std=c++17 -O3 -DWITH_HYGON=1 tests/performance/hygon_replay.cc -o replay \
     -I"$BASE/include" -I"$CUDA_HOME/include" \
     -L"$BASE/lib" -L"$CUDA_HOME/lib64" -linfinirt -lcudart -lcuda -pthread
 order=("$BASE" "$NEXT")

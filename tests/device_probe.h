@@ -2,7 +2,7 @@
 
 #include <infini/rt.h>
 
-#ifdef WITH_NVIDIA
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
 #include <cuda_runtime_api.h>
 #endif
 
@@ -21,8 +21,8 @@ inline bool RunHostTests(int argc, char** argv) {
 template <class Error>
 constexpr int DeviceProbeResult([[maybe_unused]] Device::Type type,
                                 Error status, Error success, int count) {
-#ifdef WITH_NVIDIA
-  if (type == Device::Type::kNvidia &&
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
+  if (type == runtime::generated_detail::kDefaultDeviceType &&
       static_cast<long long>(status) == cudaErrorNoDevice)
     return 77;
 #endif
