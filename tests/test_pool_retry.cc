@@ -1,12 +1,18 @@
 // Inject allocation and cleanup failures into the shared runtime on CUDA.
 #include <infini/rt/device_guard.h>
+#include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
 #include <infini/rt/reusable_memory_pool.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <future>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+
+#include "device_probe.h"
 
 namespace {
 int allocations = 0;
@@ -19,6 +25,19 @@ enum class Fault { None, Pending, Before, After };
 Fault fault = Fault::None;
 bool fail_registration = false;
 thread_local bool host_oom = false;
+
+using namespace std::chrono_literals;
+struct Pause {
+  std::promise<void> entered, observed;
+  bool timed_out = false;
+
+  void wait() {
+    entered.set_value();
+    timed_out = observed.get_future().wait_for(5s) != std::future_status::ready;
+  }
+};
+thread_local Pause* pause_free = nullptr;
+thread_local Pause* pause_alloc = nullptr;
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -60,6 +79,7 @@ Error PeekAtLastError() {
 }
 
 Error FreeAsync(void* ptr, Stream stream) {
+  if (pause_free) pause_free->wait();
   ++free_calls;
   // The pool sees exactly the same error on either side of the native call.
   auto mode = std::exchange(fault, Fault::None);
@@ -70,6 +90,7 @@ Error FreeAsync(void* ptr, Stream stream) {
 }
 
 Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
+  if (pause_alloc) pause_alloc->wait();
   if (++allocations == 1) {
     *ptr = nullptr;
     return cudaErrorMemoryAllocation;
@@ -93,6 +114,52 @@ Error StreamWaitEvent(Stream stream, Event event, unsigned flags) {
 
 namespace {
 using namespace infini::rt;
+
+// A ready event must release the last pin even while a different block
+// in the same live pool is stalled at an SDK entry point.
+bool observe_during_sdk(Device gpu, runtime::Stream stream, bool trim,
+                        bool query) {
+  ReusableMemoryPool pool(gpu);
+  CompletionQueue queue({gpu, stream, 1});
+  auto* live = pool.allocate(4096);
+  pool.begin_pin_mode();
+  pool.retain_for_capture(live);
+  Resources owners;
+  owners.hold(pool.commit_pin_mode());
+  if (trim) pool.deallocate(pool.allocate(4096));
+  auto done = queue.submit_async(std::move(owners), [] {});
+  if (cudaStreamSynchronize(stream) != cudaSuccess || !pool.pinned_bytes())
+    return false;
+
+  Pause pause;
+  auto entered = pause.entered.get_future();
+  const auto before = free_calls;
+  std::thread worker([&] {
+    DeviceGuard guard(gpu.type(), gpu.index(), true);
+    if (trim) {
+      pause_free = &pause;
+      pool.trim();
+    } else {
+      pause_alloc = &pause;
+      pool.deallocate(pool.allocate(4096));
+    }
+  });
+  bool ok = entered.wait_for(5s) == std::future_status::ready;
+  if (ok) {
+    ok = (query ? done.query() : done.wait_for(0ns)) && !pool.pinned_bytes();
+    // Neither an in-flight allocation nor a detached block is reclaimable.
+    pool.trim();
+    if (trim) {
+      auto* other = pool.allocate(4096);
+      pool.deallocate(other);
+    }
+  }
+  pause.observed.set_value();
+  worker.join();
+  queue.drain();
+  pool.deallocate(live);
+  return ok && !pause.timed_out && free_calls == before + int(trim);
+}
 
 template <class Pool>
 bool trim_fails(Pool& pool) {
@@ -139,6 +206,7 @@ bool test_free(Device device, Retire retire, std::size_t bytes) {
 int main() {
   using namespace infini::rt;
   Device gpu{Device::Type::kNvidia, 0};
+  if (int status = test::ProbeDevices(gpu.type())) return status;
   DeviceGuard guard(gpu.type(), 0, true);
   ReusableMemoryPool pool(gpu);
   runtime::Stream consumer{};
@@ -202,5 +270,8 @@ int main() {
           },
           32768))
     return 14;
+  for (bool trim : {false, true})
+    for (bool query : {false, true})
+      if (!observe_during_sdk(gpu, consumer, trim, query)) return 15;
   return cudaStreamDestroy(consumer) == cudaSuccess ? 0 : 4;
 }

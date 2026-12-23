@@ -6,13 +6,27 @@ function(add_infini_rt_test target)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
+function(add_infini_rt_device_test target)
+    add_infini_rt_test(${target} ${ARGN})
+    set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+
+function(add_infini_rt_mixed_test target)
+    add_infini_rt_device_test(${target} ${target}.cc)
+    if(WITH_CPU AND _gpu_backend_count GREATER 0)
+        add_test(NAME ${target}_host COMMAND ${target} --host)
+        set_tests_properties(${target}_host PROPERTIES TIMEOUT 120
+            FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
+    endif()
+endfunction()
+
 function(add_infini_rt_backend_runtime_test backend device_type runtime_header
          expect_async_memcpy_success supports_host_memory supports_async_memory
          supports_mem_get_info supports_memset_async supports_stream_wait_event
          supports_event supports_event_elapsed_time)
     string(TOLOWER "${backend}" backend_lower)
     set(target "test_${backend_lower}_runtime")
-    add_infini_rt_test(${target} test_native_runtime.cc)
+    add_infini_rt_device_test(${target} test_native_runtime.cc)
     target_compile_definitions(${target}
         PRIVATE
             "INFINI_RT_TEST_BACKEND_NAME=\"${backend}\""
@@ -36,7 +50,7 @@ endfunction()
 function(add_infini_rt_backend_graph_test backend device_type)
     string(TOLOWER "${backend}" backend_lower)
     set(target "test_${backend_lower}_graph")
-    add_infini_rt_test(${target} test_native_graph.cc)
+    add_infini_rt_device_test(${target} test_native_graph.cc)
     target_compile_definitions(${target}
         PRIVATE
             "INFINI_RT_TEST_BACKEND_NAME=\"${backend}\""
@@ -44,8 +58,9 @@ function(add_infini_rt_backend_graph_test backend device_type)
 endfunction()
 
 add_infini_rt_test(test_smoke test_smoke.cc)
+add_infini_rt_test(test_completion_batches test_completion_batches.cc)
 if(WITH_CPU)
-    add_infini_rt_test(test_managed test_managed.cc)
+    add_infini_rt_mixed_test(test_managed)
 endif()
 
 # The public-header generator runs at configure time (root CMakeLists.txt);
@@ -54,7 +69,7 @@ add_test(NAME test_generate_public_headers
          COMMAND ${Python_EXECUTABLE}
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_generate_public_headers.py)
 add_infini_rt_test(test_core test_core.cc)
-add_infini_rt_test(test_device_guard test_device_guard.cc)
+add_infini_rt_device_test(test_device_guard test_device_guard.cc)
 add_infini_rt_test(test_small_vector test_small_vector.cc)
 add_infini_rt_test(test_metadata_view test_metadata_view.cc)
 add_infini_rt_test(test_shape_strides_storage test_shape_strides_storage.cc)
@@ -112,27 +127,31 @@ endif()
 
 if(WITH_NVIDIA)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET CUDA::cuda_driver)
-        add_infini_rt_test(test_nvidia_reclaim test_nvidia_reclaim.cc)
-        target_link_libraries(test_nvidia_reclaim PRIVATE CUDA::cuda_driver
-                              CUDA::cudart Threads::Threads)
-        set_target_properties(test_nvidia_reclaim PROPERTIES ENABLE_EXPORTS ON)
-        add_test(NAME test_nvidia_failed_batches
-                 COMMAND test_nvidia_reclaim --failed-batches)
-        set_tests_properties(test_nvidia_failed_batches PROPERTIES TIMEOUT 30)
-        set_tests_properties(test_nvidia_reclaim PROPERTIES TIMEOUT 60
-            SKIP_RETURN_CODE 77
+        foreach(target test_nvidia_reclaim test_nvidia_batch_recovery)
+            add_infini_rt_test(${target} ${target}.cc)
+            target_link_libraries(${target} PRIVATE CUDA::cuda_driver
+                                  CUDA::cudart Threads::Threads)
+            set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+        endforeach()
+        add_test(NAME test_nvidia_failed_batches COMMAND test_nvidia_batch_recovery --sealed)
+        add_test(NAME test_nvidia_peer_reclaim COMMAND test_nvidia_reclaim --peer)
+        set_tests_properties(test_nvidia_reclaim test_nvidia_peer_reclaim
+            test_nvidia_batch_recovery test_nvidia_failed_batches PROPERTIES
+            TIMEOUT 60 SKIP_RETURN_CODE 77
             FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
     endif()
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_infini_rt_test(test_cleanup_backend test_cleanup_backend.cc)
         target_link_libraries(test_cleanup_backend PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
         set_target_properties(test_cleanup_backend PROPERTIES ENABLE_EXPORTS ON)
-        set_tests_properties(test_cleanup_backend PROPERTIES TIMEOUT 60)
-        add_infini_rt_test(test_pool_retry test_pool_retry.cc)
+        set_tests_properties(test_cleanup_backend PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+        add_infini_rt_device_test(test_pool_retry test_pool_retry.cc)
+        target_link_libraries(test_pool_retry PRIVATE Threads::Threads)
+        set_tests_properties(test_pool_retry PROPERTIES TIMEOUT 60)
         set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
     endif()
-    add_infini_rt_test(test_reusable_memory_pool_capture
-                      test_reusable_memory_pool_capture.cc)
+    add_infini_rt_device_test(test_reusable_memory_pool_capture
+                             test_reusable_memory_pool_capture.cc)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
     add_infini_rt_backend_runtime_test(
         NVIDIA infini::rt::Device::Type::kNvidia
@@ -158,7 +177,7 @@ if(WITH_HYGON)
         HYGON infini::rt::Device::Type::kHygon
         infini/rt/hygon/runtime_.h
         1 1 PROBE 1 1 1 1 1)
-    add_infini_rt_test(test_hygon_cuda_runtime test_hygon_cuda_runtime.cu)
+    add_infini_rt_device_test(test_hygon_cuda_runtime test_hygon_cuda_runtime.cu)
     get_target_property(_hygon_runtime_definitions test_hygon_runtime
                         COMPILE_DEFINITIONS)
     target_compile_definitions(test_hygon_cuda_runtime
@@ -222,7 +241,7 @@ if(WITH_CAMBRICON)
 endif()
 
 if(WITH_ASCEND)
-    add_infini_rt_test(test_ascend_context test_ascend_context.cc)
+    add_infini_rt_device_test(test_ascend_context test_ascend_context.cc)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
     add_infini_rt_backend_runtime_test(
         ASCEND infini::rt::Device::Type::kAscend
@@ -239,15 +258,17 @@ endif()
 foreach(backend HYGON METAX CAMBRICON ASCEND)
     if(WITH_${backend})
         string(TOLOWER "${backend}" backend_lower)
-        add_infini_rt_test(test_extensions test_extensions.cc)
-        add_infini_rt_test(test_${backend_lower}_extensions test_${backend_lower}_extensions.cc)
+        add_infini_rt_device_test(test_extensions test_extensions.cc)
+        add_infini_rt_device_test(test_${backend_lower}_extensions test_${backend_lower}_extensions.cc)
         target_link_libraries(test_${backend_lower}_extensions PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     endif()
 endforeach()
 
 if(WITH_ASCEND)
+    add_test(NAME test_ascend_task_update COMMAND test_ascend_extensions --task-update)
+    set_tests_properties(test_ascend_task_update PROPERTIES SKIP_RETURN_CODE 77)
     option(INFINI_RT_TEST_REQUIRE_ASCEND_RI
-           "Require CANN RI graph support on the test device" OFF)
+           "Require CANN RI capture and task update on the test device" OFF)
     if(INFINI_RT_TEST_REQUIRE_ASCEND_RI)
         target_compile_definitions(test_ascend_extensions PRIVATE
             INFINI_RT_TEST_REQUIRE_ASCEND_RI)
@@ -269,10 +290,10 @@ if(WITH_CAMBRICON)
 endif()
 
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
-    add_infini_rt_test(test_runtime_dispatch test_runtime_dispatch.cc)
-    add_infini_rt_test(test_completion test_completion.cc)
+    add_infini_rt_device_test(test_runtime_dispatch test_runtime_dispatch.cc)
+    add_infini_rt_mixed_test(test_completion)
     target_link_libraries(test_completion PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-    add_infini_rt_test(test_stream_reuse test_stream_reuse.cc)
+    add_infini_rt_mixed_test(test_stream_reuse)
     target_link_libraries(test_stream_reuse PRIVATE Threads::Threads)
     set_tests_properties(test_stream_reuse PROPERTIES
                          TIMEOUT 120
@@ -288,7 +309,7 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     set_tests_properties(test_completion PROPERTIES
                          TIMEOUT 120
                          FAIL_REGULAR_EXPRESSION "resources quarantined")
-    add_infini_rt_test(test_multistream_safety test_multistream_safety.cc)
+    add_infini_rt_mixed_test(test_multistream_safety)
     target_link_libraries(test_multistream_safety PRIVATE Threads::Threads)
     set_tests_properties(test_multistream_safety PROPERTIES
                          FAIL_REGULAR_EXPRESSION "resources quarantined")
@@ -420,7 +441,8 @@ add_test(
             "-DINFINI_RT_CONSUMER_BACKEND=${INFINI_RT_TEST_CONSUMER_BACKEND}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/compile_install_consumer.cmake")
 set_tests_properties(test_install_consumer PROPERTIES
-    FIXTURES_REQUIRED infini_rt_install)
+    FIXTURES_REQUIRED infini_rt_install
+    SKIP_REGULAR_EXPRESSION "Installed consumer skipped")
 
 endif()
 

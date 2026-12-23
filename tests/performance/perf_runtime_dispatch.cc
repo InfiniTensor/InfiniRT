@@ -11,30 +11,10 @@ namespace perf = infini::rt::perf;
 namespace runtime = infini::rt::runtime;
 using DefaultRuntime = runtime::generated_detail::DefaultErrorRuntime;
 
-bool PrepareRuntime() {
-  int device_count = 0;
-  if (runtime::GetDeviceCount(&device_count) != runtime::kSuccess ||
-      device_count <= 0) {
-    std::cerr << "perf_runtime_dispatch skipped: no available device."
-              << std::endl;
-    return false;
-  }
-
-  if (runtime::SetDevice(0) != runtime::kSuccess) {
-    std::cerr << "perf_runtime_dispatch skipped: device 0 is not available."
-              << std::endl;
-    return false;
-  }
-
-  return true;
-}
-
 }  // namespace
 
 int main() {
-  if (!PrepareRuntime()) {
-    return 0;
-  }
+  if (int status = perf::PrepareRuntime()) return status;
 
   constexpr std::size_t kFastIterations = 1000000;
   constexpr std::size_t kRuntimeCallIterations = 200000;

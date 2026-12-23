@@ -1,4 +1,5 @@
 #include <infini/rt/execution.h>
+#include <infini/rt/multistream_memory_pool.h>
 
 #include <array>
 #include <cstdio>
@@ -24,6 +25,45 @@ aclrtContext current() {
   return context;
 }
 
+void exercise_pool(const ExecutionContext& context, aclrtContext other) {
+  const auto original = current();
+  const auto stream = context.stream;
+  r::Stream reader{};
+  OK(r::StreamCreate(&reader));
+  {
+    MultiStreamMemoryPool pool(context.device);
+    constexpr std::size_t bytes = 4096;
+    auto* live = pool.allocate(bytes, stream);
+    auto* idle = pool.allocate(bytes, stream);
+    pool.release(idle);
+    OK(aclrtSetCurrentContext(other));
+    auto reject = [&](auto operation) {
+      try {
+        operation();
+        CHECK(false);
+      } catch (const std::invalid_argument&) {
+        CHECK(current() == other);
+      }
+    };
+    reject([&] { pool.allocate(bytes, stream); });
+    reject([&] { pool.allocate_shared(4 << 20, stream); });
+    reject([&] { pool.record_use(live, reader); });
+    reject([&] { pool.acquire(live, reader); });
+    reject([&] { pool.trim(); });
+    OK(aclrtSetCurrentContext(original));
+    CHECK(pool.allocate(bytes, stream) == idle);
+    pool.record_use(live, reader);
+    pool.acquire(live, stream);
+    pool.release(live);
+    pool.release(idle);
+    pool.trim();
+    OK(aclrtSetCurrentContext(other));
+    reject([&] { pool.trim(); });
+    OK(aclrtSetCurrentContext(original));
+  }
+  OK(r::StreamDestroy(reader));
+}
+
 void exercise(const ExecutionContext& context, aclrtContext other) {
   const auto original = current();
   const auto caps = capabilities(context.device);
@@ -37,6 +77,14 @@ void exercise(const ExecutionContext& context, aclrtContext other) {
   Resources resources;
   resources.hold(buffer);
   int runs = 0;
+  OK(aclrtSetCurrentContext(other));
+  try {
+    queue.submit({}, [&] { ++runs; });
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
+    CHECK(!runs && current() == other);
+  }
+  OK(aclrtSetCurrentContext(original));
   auto write = [&] {
     CHECK(current() == original);
     OK(r::MemsetAsync(ptr, ++runs, bytes, context.stream));
@@ -69,10 +117,13 @@ void exercise(const ExecutionContext& context, aclrtContext other) {
     CHECK(current() == original);
   }
   verify(3);
-  queue.submit_async(resources, [&] {
-         write();
-         OK(aclrtSetCurrentContext(other));
-       }).wait();
+  queue
+      .submit_async(resources,
+                    [&] {
+                      write();
+                      OK(aclrtSetCurrentContext(other));
+                    })
+      .wait();
   verify(4);
 
 #ifdef INFINI_RT_HAS_GRAPH_API
@@ -96,7 +147,7 @@ int main() {
   OK(r::GetDeviceCount(&count));
   if (!count) {
     std::puts("Ascend context skipped (no device)");
-    return 0;
+    return 77;
   }
   OK(r::SetDevice(0));
   const auto primary = current();
@@ -107,6 +158,7 @@ int main() {
     OK(aclrtSetCurrentContext(target));
     ExecutionContext context{Device(type, 0), nullptr, 1};
     OK(r::StreamCreate(&context.stream));
+    exercise_pool(context, target == primary ? custom : primary);
     exercise(context, target == primary ? custom : primary);
     CHECK(current() == target);
     OK(r::StreamDestroy(context.stream));

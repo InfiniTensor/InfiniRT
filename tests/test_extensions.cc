@@ -9,6 +9,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "device_probe.h"
+
 namespace {
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
@@ -152,6 +154,7 @@ void Replay(Device device, r::Stream stream, void* src, void* dst, void* other,
 
 int main() {
   const auto type = r::generated_detail::kDefaultDeviceType;
+  if (int status = test::ProbeDevices(type)) return status;
   const Device device{type, 0};
   DeviceGuard guard(type, 0, true);
   const auto caps = capabilities(device);

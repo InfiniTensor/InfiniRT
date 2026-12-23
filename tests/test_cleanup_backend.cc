@@ -12,6 +12,8 @@
 #include <thread>
 #include <utility>
 
+#include "device_probe.h"
+
 namespace {
 using namespace infini::rt;
 using namespace std::chrono_literals;
@@ -31,6 +33,7 @@ std::atomic<int> events{0}, graphs{0}, execs{0};
 thread_local bool watch = false, fail = false;
 thread_local const void* ambiguous = nullptr;
 thread_local int attempts = 0;
+thread_local unsigned graph_errors = 0;
 
 cudaError_t after_free(void* ptr, cudaError_t status) {
   if (!ptr || ptr != ambiguous) return status;
@@ -83,13 +86,18 @@ Error EventDestroy(Event event) {
 Error GraphExecDestroy(GraphExec exec) {
   check_device();
   ++execs;
-  return cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec));
+  const auto status =
+      cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec));
+  CHECK(status == cudaSuccess);
+  return graph_errors & 1 ? cudaErrorInvalidValue : status;
 }
 
 Error GraphDestroy(Graph graph) {
   check_device();
   ++graphs;
-  return cudaGraphDestroy(reinterpret_cast<cudaGraph_t>(graph));
+  const auto status = cudaGraphDestroy(reinterpret_cast<cudaGraph_t>(graph));
+  CHECK(status == cudaSuccess);
+  return graph_errors & 2 ? cudaErrorInvalidResourceHandle : status;
 }
 }  // namespace infini::rt::runtime
 
@@ -134,6 +142,28 @@ void cleanup_failure(ExecutionContext ctx, Source source) {
   ambiguous = nullptr;
 }
 
+void graph_failure(ExecutionContext ctx, unsigned errors) {
+  CompletionQueue q(ctx);
+  auto data = ctx.workspace(4096);
+  auto graph = CapturedGraph::capture(ctx, {}, [&] {
+    CHECK(cudaMemsetAsync(const_cast<void*>(data.data()), 1, 4096,
+                          ctx.stream) == cudaSuccess);
+  });
+  execs = graphs = 0;
+  graph_errors = errors;
+  auto done = graph.release_async(q);
+  CHECK(done.query());
+  try {
+    q.drain();
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+    CHECK(execs == 1 && graphs == 1);
+  }
+  q.drain();
+  CHECK(done.query() && execs == 1 && graphs == 1);
+  graph_errors = 0;
+}
+
 void run(ExecutionContext ctx, Device::Type caller, bool error) {
   CompletionQueue peer(ctx);
   Resources retired;
@@ -153,7 +183,11 @@ void run(ExecutionContext ctx, Device::Type caller, bool error) {
                           ctx.stream) == cudaSuccess);
   });
   events = graphs = execs = 0;
-  queue->submit({}, [] {});
+  Resources pending;
+  auto token = std::make_shared<int>(0);
+  std::weak_ptr<int> unconfirmed = token;
+  pending.hold(std::move(token));
+  queue->submit(std::move(pending), [] {});
   watch = true;
   auto done = queue->submit_async({}, [] {});
   watch = false;
@@ -173,12 +207,24 @@ void run(ExecutionContext ctx, Device::Type caller, bool error) {
   cleanup.join();
   allocation = nullptr;
 
+  if (!error) {
+    graph_errors = 3;
+    try {
+      queue->drain();
+      CHECK(false);
+    } catch (const std::runtime_error&) {
+      CHECK(graphs == 1 && execs == 1);
+    }
+    graph_errors = 0;
+    queue->drain();
+  }
   // A failed seal unwinds the queue's device scope before quarantine.
   // Its confirmed handles still belong to the original GPU.
   fail = error;
   set_runtime_device_type(caller);
   queue.reset();
   CHECK(runtime_device_type() == caller && !fail);
+  CHECK(unconfirmed.expired() == !error);
   CHECK(events == 1 && graphs == 1 && execs == 1);
   watched = nullptr;
   set_runtime_device_type(gpu);
@@ -186,12 +232,14 @@ void run(ExecutionContext ctx, Device::Type caller, bool error) {
 }  // namespace
 
 int main() {
+  if (int status = test::ProbeDevices(gpu)) return status;
   set_runtime_device_type(gpu);
   CHECK(runtime::SetDevice(0) == runtime::kSuccess);
   ExecutionContext ctx{Device(gpu), nullptr, 1};
   CHECK(runtime::StreamCreate(&ctx.stream) == runtime::kSuccess);
   for (auto source : {Source::Storage, Source::Lease, Source::Cache})
     cleanup_failure(ctx, source);
+  for (unsigned errors : {1u, 2u, 3u}) graph_failure(ctx, errors);
   run(ctx, Device::Type::kCpu, false);
   run(ctx, gpu, true);
   run(ctx, Device::Type::kCpu, true);

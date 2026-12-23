@@ -7,6 +7,7 @@
 #include <iostream>
 #include <string_view>
 
+#include "device_probe.h"
 #include "test_helper.h"
 
 namespace {
@@ -39,16 +40,9 @@ bool CopyDeviceToHostAndValidate(infini::rt::test::TestContext* context,
 bool SelectTestDevice(infini::rt::test::TestContext* context) {
   infini::rt::set_runtime_device_type(INFINI_RT_TEST_DEVICE_TYPE);
 
-  int count = 0;
-  ExpectSuccess(context, runtime::GetDeviceCount(&count),
-                "Failed to query device count.");
-  if (context->ExitCode() != 0) {
-    return false;
-  }
-
-  if (count == 0) {
-    std::cout << "Skipping " << INFINI_RT_TEST_BACKEND_NAME
-              << " graph test because no device is available." << std::endl;
+  int status = infini::rt::test::ProbeDevices(INFINI_RT_TEST_DEVICE_TYPE);
+  if (status) {
+    if (status != 77) context->Expect(false, "Failed to query device count.");
     return false;
   }
 
@@ -191,9 +185,8 @@ void RunGraphReplayTest(infini::rt::test::TestContext* context) {
 int main() {
   infini::rt::test::TestContext context;
 
-  if (!SelectTestDevice(&context)) {
-    return context.ExitCode();
-  }
+  if (!SelectTestDevice(&context))
+    return context.ExitCode() ? context.ExitCode() : 77;
 
   const auto caps = infini::rt::capabilities({INFINI_RT_TEST_DEVICE_TYPE, 0});
   context.Expect(caps.device_available && caps.status == runtime::kSuccess,

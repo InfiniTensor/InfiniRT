@@ -2,16 +2,16 @@
 # Linux x86_64, CUDA 12.8, SM89, GCC 13. Run from an isolated directory.
 set -euo pipefail
 root=$PWD
-export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.8}
-export NCCL_HOME=${NCCL_HOME:-/usr/local/nccl_cuda_12.8}
-export PATH=$HOME/.local/bin:$CUDA_HOME/bin:$PATH
-export INFINILM_CXX11_ABI=1
+source "$(dirname "$0")/environment.sh"
 mods=LM/third_party/InfiniCore/submodules
 for source in ref LM IT "$mods"/{InfiniOps,InfiniCCL,InfiniRT} IT/3rd-party/{InfiniOps,InfiniRT}; do
   test -d "$source"
 done
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release)
-cuda=(-DWITH_NVIDIA=ON -DCMAKE_CUDA_ARCHITECTURES=89)
+cuda=(-DWITH_NVIDIA=ON)
+if [[ -n ${CMAKE_CUDA_ARCHITECTURES:-} ]]; then
+  cuda+=("-DCMAKE_CUDA_ARCHITECTURES=$CMAKE_CUDA_ARCHITECTURES")
+fi
 install_project() {
   local src=$1 prefix=$2
   shift 2

@@ -3,11 +3,24 @@
 
 #include <stdexcept>
 
+#include "device_probe.h"
 #include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
+constexpr auto kCpu = Device::Type::kCpu;
+static_assert(test::DeviceProbeResult(kCpu, 0, 0, 0) == 77);
+static_assert(test::DeviceProbeResult(kCpu, 0, 0, -1) == 1);
+static_assert(test::DeviceProbeResult(kCpu, 1, 0, 0) == 1);
+#ifdef WITH_NVIDIA
+static_assert(test::DeviceProbeResult(Device::Type::kNvidia, cudaErrorNoDevice,
+                                      cudaSuccess, -1) == 77);
+static_assert(test::DeviceProbeResult(Device::Type::kNvidia,
+                                      cudaErrorInsufficientDriver, cudaSuccess,
+                                      0) == 1);
+#endif
 struct TestUnwind {};
+bool missing_device = false;
 
 void CheckRejected(test::TestContext& context, Device::Type type) {
   const auto previous = runtime_device_type();
@@ -40,10 +53,15 @@ void CheckBackend(test::TestContext& context) {
   if constexpr (!DeviceEnabled<type>::value) {
     CheckRejected(context, type);
   } else {
-    int count = 0;
-    if (runtime::GetDeviceCount(type, &count) != runtime::kSuccess ||
-        count == 0)
+    int count;
+    const int status = test::ProbeDevices(type, count);
+    if (status) {
+      if (status == 77)
+        missing_device = true;
+      else
+        context.Expect(false, "Device enumeration failed.");
       return;
+    }
     // Exercise both the no-switch path and an index switch, where available.
     DeviceGuard outer(type, 0, true);
     {
@@ -108,5 +126,6 @@ int main() {
   CheckRejected(context, static_cast<Device::Type>(-1));
   CheckRejected(context, static_cast<Device::Type>(999));
   CheckBackends(context, AllDeviceTypes{});
+  if (!context.ExitCode() && missing_device) return 77;
   return context.ExitCode();
 }

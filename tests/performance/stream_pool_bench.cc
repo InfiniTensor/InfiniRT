@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "../device_probe.h"
+
 #if defined(__linux__) && !defined(INFINI_RT_BENCH_NO_COUNTERS)
 // The benchmark uses only the configured default device, on one host thread.
 namespace infini::rt::runtime {
@@ -111,6 +113,7 @@ int main(int argc, char** argv) {
   const int count = argc > 1 ? std::stoi(argv[1]) : 100000;
   if (count < 0) return 2;
   Device device(r::generated_detail::kDefaultDeviceType);
+  if (int status = test::ProbeDevices(device.type())) return status;
   DeviceGuard guard(device.type(), device.index(), true);
   r::Stream a{}, b{};
   check(r::StreamCreate(&a));

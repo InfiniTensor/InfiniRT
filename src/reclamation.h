@@ -5,6 +5,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 
 namespace infini::rt::detail {
 // Both lists use embedded links. Observation never allocates a work item.
@@ -59,6 +60,15 @@ class PhysicalPhase {
   CleanupResult result_;
 };
 
+// A graph has no destination queue before transfer. Bound the SDK handles
+// it can retain while physical frees delay native cleanup.
+struct ReplayBacklogFull : std::runtime_error {
+  static constexpr std::size_t limit = 256;
+  ReplayBacklogFull()
+      : std::runtime_error(
+            "replay cleanup backlog full, retry after reclamation") {}
+};
+
 class Reclaimer {
  public:
   explicit Reclaimer(Device);
@@ -68,6 +78,10 @@ class Reclaimer {
   CleanupResult drain() noexcept;
   bool has_handles() const noexcept { return has_handles_.load(); }
   runtime::Error collect_handles(bool wait) noexcept;
+  void check_replay_capacity() const {
+    if (pending_count_.load() >= ReplayBacklogFull::limit)
+      throw ReplayBacklogFull{};
+  }
   void check_pressure(std::size_t batches, std::size_t bytes) const;
 
   // Take only an allocation whose final logical owner has gone away.
@@ -82,6 +96,7 @@ class Reclaimer {
     static bool defer(ReclaimNode*, Device, std::size_t bytes) noexcept;
     static bool cache(ReadyStorage*) noexcept;
     static runtime::Error retire(HandleNode*) noexcept;
+    static void retire_graph(HandleNode*) noexcept;
 
    private:
     static thread_local Reclaimer* active_;
@@ -97,6 +112,8 @@ class Reclaimer {
   std::shared_ptr<Reclaimer> successor_;
   std::size_t deferred_bytes_ = 0;
   std::atomic<bool> has_handles_{false};
+  // A graph may close in a completion observer, outside a queue call.
+  std::atomic<runtime::Error> graph_error_{runtime::kSuccess};
   ReclaimNode* pending_ = nullptr;
   HandleNode* handles_ = nullptr;
   std::atomic<std::size_t> pending_count_{0};

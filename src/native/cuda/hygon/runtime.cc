@@ -602,9 +602,19 @@ Hygon::Error Hygon::DeviceSynchronize() {
 // Managed callers serialize submissions on this explicit stream. Never
 // bypass a required tail or retry when a physical release prevents marking.
 Error QueryWithoutGraphMarker(Stream stream) {
-  if (GraphReplay::retry_pending.load(std::memory_order_acquire))
-    return cudaErrorNotReady;
-  if (GraphReplay::PendingGraphs::active_slots.load(std::memory_order_acquire)) {
+  if (GraphReplay::retry_pending.load(std::memory_order_acquire)) {
+    auto* table = GraphReplay::GraphBatches();
+    if (!table || GraphReplay::IsSpecial(stream)) return cudaErrorNotReady;
+    std::unique_lock<std::mutex> lock(table->retry_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return cudaErrorNotReady;
+    // As in CoverRetries(kStream), distinct explicit handles cannot match.
+    // A matching handle with a different or unknown device/context is
+    // ambiguous: never use a native query to bypass its required marker.
+    for (const auto& retry : table->retries)
+      if (retry.stream == stream) return cudaErrorNotReady;
+  }
+  if (GraphReplay::PendingGraphs::active_slots.load(
+          std::memory_order_acquire)) {
     auto* table = GraphReplay::GraphBatches();
     if (!table) return cudaErrorNotReady;
     auto& shard = table->For(stream);

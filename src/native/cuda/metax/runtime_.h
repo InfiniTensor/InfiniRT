@@ -204,15 +204,14 @@ struct Runtime<Device::Type::kMetax>
   static constexpr auto kStreamCaptureModeRelaxed = mcStreamCaptureModeRelaxed;
 
   static constexpr bool SupportsCaptureQuery() { return true; }
-  static Error StreamCaptureStatus(Stream stream, int* state) {
+  static Error StreamCaptureStatus(Stream stream, CaptureState* state) {
     if (!state) return mcErrorInvalidValue;
     mcStreamCaptureStatus capture{};
     auto status = mcStreamIsCapturing(stream, &capture);
     if (status != mcSuccess) return status;
-    static_assert(mcStreamCaptureStatusNone == 0 &&
-                  mcStreamCaptureStatusActive == 1 &&
-                  mcStreamCaptureStatusInvalidated == 2);
-    *state = static_cast<int>(capture);
+    *state = capture_detail::DecodeCapture(capture, mcStreamCaptureStatusNone,
+                                           mcStreamCaptureStatusActive,
+                                           mcStreamCaptureStatusInvalidated);
     return mcSuccess;
   }
 

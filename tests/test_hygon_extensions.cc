@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include "device_probe.h"
+
 namespace {
 // Checking the copy alone can miss a lost marker when replay happens to
 // finish in time. Count actual device records independently of captured nodes.
@@ -407,9 +409,9 @@ bool stress(int cards) {
 
 int main() {
   auto type = Device::Type::kHygon;
+  int count;
+  if (int status = test::ProbeDevices(type, count)) return status;
   DeviceGuard guard(type, 0, true);
-  int count = 0;
-  OK(r::GetDeviceCount(&count));
   const auto caps = r::GetExtensionCapabilities();
   CHECK(caps.graph_exec_update);
   r::Stream a{}, b{};

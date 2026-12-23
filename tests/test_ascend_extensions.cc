@@ -5,7 +5,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
+
+#include "device_probe.h"
 
 #if defined(INFINI_RT_TEST_ASCENDC_NEG)
 extern "C" void submit_test_neg(void*, void*, void*);
@@ -181,13 +184,13 @@ void TestMemoryAndEvents(rt::Stream s, rt::Stream t, int count,
 
 // SDMA copies are legal in a captured model but are not updatable tasks on
 // 910B2C. Use a real device kernel and change only its input address.
-void TestTaskUpdate(rt::Stream stream) {
+bool TestTaskUpdate(rt::Stream stream) {
 #if defined(INFINI_RT_TEST_ASCENDC_NEG) || __has_include(<aclnnop/aclnn_neg.h>)
 #ifndef INFINI_RT_TEST_ASCENDC_NEG
   void* ops = dlopen("libopapi.so", RTLD_NOW | RTLD_LOCAL);
   if (!ops) {
-    std::printf("task update skipped (%s)\n", dlerror());
-    return;
+    std::fprintf(stderr, "Cannot load libopapi.so (%s)\n", dlerror());
+    return false;
   }
   auto tensor = reinterpret_cast<decltype(&aclCreateTensor)>(
       dlsym(ops, "aclCreateTensor"));
@@ -268,29 +271,42 @@ void TestTaskUpdate(rt::Stream stream) {
   std::puts("ACLNN graph task update PASS");
 #endif
   for (auto ptr : {a, b, out}) OK(rt::Free(ptr));
+  return true;
 #else
   (void)stream;
-  std::puts("task update skipped (no ACLNN Neg header)");
+  std::puts("No ACLNN Neg header");
+  return false;
 #endif
 }
 }  // namespace
 
-int main() {
-  infini::rt::set_runtime_device_type(infini::rt::Device::Type::kAscend);
-  int count = 0;
-  OK(rt::GetDeviceCount(&count));
-  if (!count) {
-    std::puts("Ascend extensions skipped (no device)");
-    return 0;
-  }
+int main(int argc, char** argv) {
+  const bool update = argc == 2 && std::strcmp(argv[1], "--task-update") == 0;
+  REQUIRE(argc == 1 || update);
+  constexpr auto type = infini::rt::Device::Type::kAscend;
+  infini::rt::set_runtime_device_type(type);
+  int count;
+  const int status = infini::rt::test::ProbeDevices(type, count);
+#ifdef INFINI_RT_TEST_REQUIRE_ASCEND_RI
+  REQUIRE(status == 0);
+#endif
+  if (status) return status;
   OK(rt::SetDevice(0));
   const auto caps = rt::GetExtensionCapabilities();
   rt::Stream first{}, second{};
   OK(rt::StreamCreate(&first));
+  if (update) {
+    if (!caps.graph_task_update) std::puts("Graph task update unavailable");
+    const bool ran = caps.graph_task_update && TestTaskUpdate(first);
+    OK(rt::StreamDestroy(first));
+#ifdef INFINI_RT_TEST_REQUIRE_ASCEND_RI
+    REQUIRE(ran);
+#endif
+    return ran ? 0 : 77;
+  }
   OK(rt::StreamCreate(&second));
   TestStreams(first, second, caps);
   TestMemoryAndEvents(first, second, count, caps);
-  if (caps.graph_task_update) TestTaskUpdate(first);
   OK(rt::StreamDestroy(second));
   OK(rt::StreamDestroy(first));
   std::puts("Ascend extensions PASS");

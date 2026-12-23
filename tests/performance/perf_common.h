@@ -1,6 +1,8 @@
 #ifndef INFINI_RT_TESTS_PERFORMANCE_PERF_COMMON_H_
 #define INFINI_RT_TESTS_PERFORMANCE_PERF_COMMON_H_
 
+#include <infini/rt.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -15,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "../device_probe.h"
+
 #if defined(_MSC_VER)
 #define INFINI_RT_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -28,6 +32,13 @@
 #endif
 
 namespace infini::rt::perf {
+
+inline int PrepareRuntime() {
+  if (int status = test::ProbeDevices(runtime_device_type())) return status;
+  if (runtime::SetDevice(0) == runtime::kSuccess) return 0;
+  std::cerr << "Device selection failed.\n";
+  return 1;
+}
 
 struct Param {
   std::string name;

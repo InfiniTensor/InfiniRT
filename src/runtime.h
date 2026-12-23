@@ -8,6 +8,19 @@
 
 namespace infini::rt::runtime {
 
+enum class CaptureState { Unknown, Detached, Active, Invalidated };
+
+namespace capture_detail {
+template <class Status>
+constexpr CaptureState DecodeCapture(Status status, Status detached,
+                                     Status active, Status invalidated) {
+  if (status == detached) return CaptureState::Detached;
+  if (status == active) return CaptureState::Active;
+  if (status == invalidated) return CaptureState::Invalidated;
+  return CaptureState::Unknown;
+}
+}  // namespace capture_detail
+
 template <Device::Type device_type>
 struct Runtime;
 

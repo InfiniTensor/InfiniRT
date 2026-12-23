@@ -26,26 +26,13 @@ class CompletionQueue {
   explicit CompletionQueue(Ops ops = Ops{}) : ops_(std::move(ops)) {}
 
   void retire(Stream stream, const Resource& resource) {
-    check();
     lanes_[stream].open.push_back(resource);
     pending_ = true;
   }
 
-  void check() const {
-    if (failure_) std::rethrow_exception(failure_);
-  }
-
-  // Quarantined owners cannot make progress but prevent a full drain.
-  bool empty() const { return failure_ ? !has_sealed() : !pending_; }
-  bool has_sealed() const noexcept {
-    for (const auto& item : lanes_)
-      if (!item.second.sealed.empty()) return true;
-    return false;
-  }
+  bool empty() const { return !pending_; }
   bool deferred() const noexcept { return deferred_; }
-  bool drained() const noexcept {
-    return lanes_.empty() && reusable_.empty() && !failure_;
-  }
+  bool drained() const noexcept { return lanes_.empty() && reusable_.empty(); }
 
   void collect(bool wait = false, bool force = false) {
     collect(wait, force, [](Stream) {});
@@ -53,14 +40,8 @@ class CompletionQueue {
 
   template <class Validate>
   void collect(bool wait, bool force, Validate validate) {
-    try {
-      collect_known(wait, force, validate);
-      if (wait) close_events();
-    } catch (...) {
-      check();
-      throw;
-    }
-    check();
+    collect_known(wait, force, validate);
+    if (wait) close_events();
   }
 
   void collect_known(bool wait, bool force = false) {
@@ -68,10 +49,11 @@ class CompletionQueue {
   }
 
   // Let the outer queue progress independent completions before reporting
-  // a sticky marker failure. Observation errors still interrupt a wait.
+  // a marker failure. Observation errors still interrupt a wait.
   template <class Validate>
   void collect_known(bool wait, bool force, Validate validate) {
-    if (!wait && !force && !failure_ && ++ticks_ % 16 != 0) return;
+    if (!wait && !force && !deferred_ && ++ticks_ % kPollInterval != 0) return;
+    std::exception_ptr failure;
     // Preflight every affected lane before recording or querying any event.
     // A temporarily captured stream can be retried after capture ends.
     for (const auto& [stream, lane] : lanes_)
@@ -79,28 +61,31 @@ class CompletionQueue {
     bool pending = false;
     bool deferred = false;
     for (auto& [stream, lane] : lanes_) {
-      if (!failure_ && !lane.open.empty()) {
+      if (!lane.open.empty()) {
+        // Do not accept another callback until this prefix has a boundary.
+        // A failed create has no event. A failed record retains exactly one
+        // candidate, never queried or waited on until a record succeeds.
+        deferred_ = true;
         Marker permit;
         if (permit.active) {
           const auto previous = lane.sealed.size();
-          bool acquired = false;
           try {
             auto& batch = lane.sealed.emplace_back();
-            if (reusable_.empty()) {
-              batch.event = ops_.create();
-            } else {
-              batch.event = reusable_.back();
-              reusable_.pop_back();
+            if (!lane.marker) {
+              if (reusable_.empty()) {
+                lane.marker = ops_.create();
+              } else {
+                lane.marker = reusable_.back();
+                reusable_.pop_back();
+              }
             }
-            acquired = true;
-            ops_.record(batch.event, stream);
+            ops_.record(*lane.marker, stream);
+            batch.event = *lane.marker;
+            lane.marker.reset();
             batch.resources.swap(lane.open);
           } catch (...) {
-            // Keep the open owners quarantined. Only successful records
-            // belong to the FIFO, even when creation or allocation failed.
-            failure_ = std::current_exception();
-            if (acquired) unrecorded_ = lane.sealed.back().event;
             if (lane.sealed.size() != previous) lane.sealed.pop_back();
+            if (!failure) failure = std::current_exception();
           }
         }
       }
@@ -108,7 +93,7 @@ class CompletionQueue {
       // place for a later poll or drain. Publish pending_ only on success.
       while (!lane.sealed.empty()) {
         auto event = lane.sealed.front().event;
-        if (wait) {
+        if (wait && !failure) {
           ops_.wait(event);
         } else if (!ops_.ready(event)) {
           break;
@@ -118,18 +103,24 @@ class CompletionQueue {
       }
       // If a physical release prevented recording, first retire all prior
       // owners. Only a confirmed stream boundary can replace the marker.
-      if (!failure_ && !lane.open.empty()) {
-        deferred_ = true;
-        if (lane.sealed.empty() && Marker::completed(stream, wait))
+      if (!lane.open.empty()) {
+        if (!failure && lane.sealed.empty() &&
+            Marker::completed(stream, wait)) {
+          if (lane.marker) {
+            reusable_.push_back(*lane.marker);
+            lane.marker.reset();
+          }
           lane.open.clear();
-        else
+        } else {
           deferred = true;
+        }
       }
       if (!lane.sealed.empty() || deferred) pending = true;
     }
     deferred_ = deferred;
     pending_ = pending;
-    if (wait && !failure_ && !pending) lanes_.clear();
+    if (failure) std::rethrow_exception(failure);
+    if (wait && !pending) lanes_.clear();
   }
 
   // Do not close a spare event while a later logical owner might still
@@ -146,11 +137,6 @@ class CompletionQueue {
         if (!cleanup) cleanup = std::current_exception();
       }
     };
-    if (unrecorded_) {
-      auto event = *unrecorded_;
-      unrecorded_.reset();
-      destroy(event);
-    }
     while (!reusable_.empty()) {
       auto event = reusable_.back();
       reusable_.pop_back();
@@ -166,6 +152,7 @@ class CompletionQueue {
   };
 
   struct Lane {
+    std::optional<Event> marker;
     std::vector<Resource> open;
     std::deque<Batch> sealed;
   };
@@ -173,15 +160,14 @@ class CompletionQueue {
   std::map<Stream, Lane> lanes_;
 
   std::vector<Event> reusable_;
-  std::optional<Event> unrecorded_;
+  // Amortize opportunistic checks. Poll, pressure and retries bypass this.
+  static constexpr unsigned kPollInterval = 16;
 
   unsigned ticks_ = 0;
   bool pending_ = false;
   bool deferred_ = false;
 
   Ops ops_;
-
-  std::exception_ptr failure_;
 };
 
 }  // namespace infini::rt::detail

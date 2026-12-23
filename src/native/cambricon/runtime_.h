@@ -170,16 +170,28 @@ struct Runtime<Device::Type::kCambricon>
 #endif
   }
 
-  static Error StreamContext(Stream stream, void** current, void** owner) {
-    if (!current || !owner) return cnrtErrorArgsInvalid;
-    *current = *owner = nullptr;
+  static Error ActiveContext(void** current) {
+    if (!current) return cnrtErrorArgsInvalid;
+    *current = nullptr;
 #if defined(__linux__) && __has_include(<cn_api.h>)
-    const auto get_current = CurrentContextFunction();
-    if (!get_current) return cnrtErrorNotSupport;
+    const auto get = CurrentContextFunction();
+    if (!get) return cnrtErrorNotSupport;
     CNcontext context = nullptr;
-    const auto status = get_current(&context);
+    const auto status = get(&context);
     if (status != CN_SUCCESS) return static_cast<Error>(status);
     *current = context;
+    return kSuccess;
+#else
+    return cnrtErrorNotSupport;
+#endif
+  }
+
+  static Error StreamContext(Stream stream, void** current, void** owner) {
+    if (!current || !owner) return cnrtErrorArgsInvalid;
+    *owner = nullptr;
+    const auto status = ActiveContext(current);
+    if (status != kSuccess) return status;
+#if defined(__linux__) && __has_include(<cn_api.h>)
     const auto get_owner = QueueContextFunction();
     if (!get_owner) return kSuccess;
     CNcontext queue_context = nullptr;
@@ -261,24 +273,14 @@ struct Runtime<Device::Type::kCambricon>
 
   static bool SupportsCaptureQuery() { return true; }
 
-  static Error StreamCaptureStatus(Stream stream, int* state) {
+  static Error StreamCaptureStatus(Stream stream, CaptureState* state) {
     if (!state) return cnrtErrorArgsInvalid;
     cnrtQueueCaptureStatus_t status{};
     const auto error = cnrtQueueIsCapturing(stream, &status);
     if (error != kSuccess) return error;
-    switch (status) {
-      case cnrtQueueCaptureStatusNone:
-        *state = 0;
-        break;
-      case cnrtQueueCaptureStatusActive:
-        *state = 1;
-        break;
-      case cnrtQueueCaptureStatusInvalidated:
-        *state = 2;
-        break;
-      default:
-        return cnrtErrorNotSupport;
-    }
+    *state = capture_detail::DecodeCapture(status, cnrtQueueCaptureStatusNone,
+                                           cnrtQueueCaptureStatusActive,
+                                           cnrtQueueCaptureStatusInvalidated);
     return kSuccess;
   }
 

@@ -63,7 +63,12 @@ a quick diagnostic. Also verify compiler ABI, build flags and actual SDK version
 
 Use one queue operation at a time. The queue can be handed to another
 thread after the current call returns. Keep the stream and its native
-context valid on the receiving thread. Concurrent and recursive calls
+context valid on the receiving thread. Construction checks stream ownership
+when the SDK exposes it. A queue with a known native context checks the
+active context before running callbacks, polling, draining or accepting a
+graph. With only current-context discovery the caller must verify stream
+ownership. With neither capability the caller must verify both.
+Concurrent and recursive calls
 are rejected, including calls from owner deleters during CPU submission
 even if the callback throws. Hold **every** buffer, workspace and
 external owner touched by a submission before enqueuing it. The callback runs
@@ -113,9 +118,13 @@ cannot be established. Log and handle errors from an explicit drain.
 If querying or waiting on a recorded batch event fails, the queue keeps the
 event and its owners. A later `poll()` or `drain()` retries observation without
 repeating the submission. If creating or recording a batch event fails, the
-queue rejects new work and retains the unconfirmed open batch. A sticky
-record error does not prevent earlier sealed batches, independent completions
-or graphs from retiring. A failed record is never queried or replayed.
+queue retains the open batch and reports the error. The next collection
+or submission retries the checkpoint before admitting another callback.
+Creation is retried only when there is no event. An unsuccessful record
+is never queried or waited on until a subsequent record succeeds.
+Earlier sealed batches and independent completions can still retire.
+Keep the queue and stream alive and retry `drain()` after correcting a
+persistent SDK error. Never resubmit the original callback.
 
 For cross-stream access, record a producer event, call the consumer context's
 `wait(producer_device, event)` and retain the allocation through the final
@@ -148,6 +157,9 @@ can reclaim completed allocations on a recognized out-of-memory error.
 from that context, or null for synchronous CPU. On backends with native
 stream ownership checks, construction fails if the pool stream's identity
 cannot be established. Restore the context and construct a new pool.
+When only current-context queries are available, the pool checks the
+active context before allocation, stream handoff and trim. The caller
+remains responsible for the ownership of each borrowed stream.
 Keep the streams and their context alive through
 `trim()` after the last release or destruction of the pool and all owners.
 The pool serializes metadata changes. The application must finish submitting
@@ -297,6 +309,8 @@ native context. The caller supplies usable contexts on other backends.
 An expired storage owner makes its backing allocation eligible for reuse.
 `Storage::allocate` may take an exact-size block, including from another
 queue, only with a matching device and verified current native context.
+An opaque owner that drops a peer device's block transfers it to deferred
+cleanup on that device. It never enters the observing queue's reuse index.
 The new allocation has a fresh identity and ownership control block. Unknown
 contexts never match. Closed pools cannot be reused this way. Logical owners
 and physical releases therefore need not have a one-to-one count.
@@ -346,7 +360,8 @@ repeat the launch. Use `launch_async()` to place the marker at submission
 when subsequent work on the stream depends on that checkpoint.
 
 Before transfer, a graph collects deferred replay events when it needs
-another checkpoint. If the backlog reaches `CompletionQueue::default_max_batches`,
+another checkpoint. At the per-graph limit on deferred handles,
+independent of the destination queue's batch capacity,
 creating another checkpoint can fail before replay. Retry after physical
 reclamation makes progress. Transfer moves pending cleanup to the queue
 and directs subsequent observations of older replays there too.
@@ -361,6 +376,10 @@ own its executable, graph and resources until completion is observed.
 Polling checks for completed graphs even behind newer pending work. If
 completion is confirmed but event destruction fails, retirement consumes
 the graph and returns a completion reporting that error.
+Both graph handles are closed once. The queue reports the first native
+graph cleanup error during maintenance, polling or drain. This does not
+invalidate a confirmed completion. A later drain never retries a consumed
+handle.
 If the queue is full, release throws without consuming the graph. Poll or
 drain and retry retirement. A released graph cannot be reused. Serialize
 operations on a graph and keep observation and release outside capture.

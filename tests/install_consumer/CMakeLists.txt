@@ -82,3 +82,4 @@ endif()
 enable_testing()
 add_test(NAME run_infinirt_install_consumer
          COMMAND infinirt_install_consumer)
+set_tests_properties(run_infinirt_install_consumer PROPERTIES SKIP_RETURN_CODE 77)

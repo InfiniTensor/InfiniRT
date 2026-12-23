@@ -93,20 +93,33 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
       : pool(device, ReusableMemoryPool::Growth::Adaptive) {
     detail::DeviceScope guard(device.type(), device.index(), true);
     caps = runtime::GetExtensionCapabilities();
-    if (caps.stream_context) {
-      context = runtime::PoolContext(pool.stream());
+    if (caps.stream_context || caps.current_context) {
+      context = caps.stream_context ? runtime::PoolContext(pool.stream())
+                                    : runtime::AllocationContext(device);
       if (!context.valid())
         throw std::runtime_error(
             "cannot identify pool stream context, status=" +
             std::to_string(context.native_status));
+    }
+  }
+
+  // Current-only backends can check the calling thread, but the caller
+  // remains responsible for the ownership of each borrowed stream.
+  void validate_context(Stream stream) const {
+    if (caps.stream_context) {
+      if (!context.matches(runtime::PoolContext(stream)))
+        throw std::invalid_argument("stream outside pool context");
     } else if (caps.current_context) {
-      context = runtime::AllocationContext(device);
+      auto current = runtime::AllocationContext(pool.device());
+      if (!current.valid()) current = runtime::PoolContext(stream);
+      if (!current.valid() || current.device != context.device ||
+          current.context != context.context)
+        throw std::invalid_argument("foreign pool context");
     }
   }
 
   void validate(Stream stream) const {
-    if (caps.stream_context && !context.matches(runtime::PoolContext(stream)))
-      throw std::invalid_argument("stream outside pool context");
+    validate_context(stream);
     if (!caps.capture_query) return;
     runtime::CaptureState capture;
     detail::Check(runtime::StreamGetCaptureState(stream, &capture),
@@ -180,7 +193,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
     detail::RequireExplicitStream(device, stream);
     // A cache hit runs no user callback and never selects another device.
     // Avoid setting the current device again on return. Growth has its
-    // own device scope, and validate still checks the native stream owner.
+    // own device scope, and validate still checks the available context.
     std::optional<detail::DeviceScope> guard;
     int current = -1;
     if (runtime_device_type() != device.type() ||
@@ -309,6 +322,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
   // waiting. Only blocks detached before recording belong to this drain.
   void drain(bool disposing = false) {
     RequireEager(pool.device());
+    // Check before detaching any blocks, even on an empty trim.
+    validate_context(pool.stream());
     std::lock_guard<std::mutex> drain_lock(drain_mutex);
     if (!checkpoints.empty()) finish_checkpoints(disposing);
     std::unique_lock<std::mutex> lock(mutex);
@@ -367,7 +382,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
   static void dispose(Cache* state) noexcept {
     state->destroy = reclaim;
     if (!detail::Reclaimer::Scope::defer(state, state->pool.device(),
-                                          state->pool.retained_bytes_()))
+                                         state->pool.retained_bytes_()))
       reclaim(state);
   }
 

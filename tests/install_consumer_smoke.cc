@@ -11,6 +11,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "device_probe.h"
+
 int main() {
   infini::rt::Completion empty;
   if (empty.valid()) return 1;
@@ -105,14 +107,9 @@ int main() {
   std::array<std::uint8_t, 4> input{1, 2, 3, 4};
   std::array<std::uint8_t, 4> output{};
   void* ptr = nullptr;
-  int device_count = 0;
-  if (runtime::GetDeviceCount(&device_count) != runtime::kSuccess ||
-      device_count <= 0) {
-    return 0;
-  }
-  if (runtime::SetDevice(0) != runtime::kSuccess) {
-    return 0;
-  }
+  if (int status = infini::rt::test::ProbeDevices(kExpectedDeviceType))
+    return status;
+  if (runtime::SetDevice(0) != runtime::kSuccess) return 1;
   int current_device = -1;
   if (runtime::GetDevice(&current_device) != runtime::kSuccess) {
     return 1;

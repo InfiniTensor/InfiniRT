@@ -36,7 +36,7 @@ def run():
     )
 
 
-cuda = ctypes.CDLL("libcudart.so.12")
+cuda = ctypes.CDLL(os.environ.get("CUDART_LIBRARY", "libcudart.so"))
 start = time.perf_counter()
 model = LLM(
     sys.argv[1],
@@ -70,6 +70,16 @@ sync()
 elapsed = time.perf_counter() - begin
 if len(reference) != 32 or any(list(x) != reference for x in results):
     raise RuntimeError("generation mismatch")
+device, driver, runtime = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+pci = ctypes.create_string_buffer(32)
+if (
+    cuda.cudaGetDevice(ctypes.byref(device))
+    or cuda.cudaDeviceGetPCIBusId(pci, len(pci), device)
+    or cuda.cudaDriverGetVersion(ctypes.byref(driver))
+    or cuda.cudaRuntimeGetVersion(ctypes.byref(runtime))
+):
+    raise RuntimeError("CUDA device metadata unavailable")
+print("DEVICE", pci.value.decode(), driver.value, runtime.value)
 print(
     "JSON",
     json.dumps(

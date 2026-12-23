@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "device_probe.h"
+
 #if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
 #include "../src/extension_capabilities.h"
 
@@ -468,8 +470,8 @@ void graph_owner(Device device, r::Stream stream, r::Stream other) {
 #endif
 }  // namespace
 
-int main() {
-  if (DeviceEnabled<Device::Type::kCpu>::value) {
+int main(int argc, char** argv) {
+  if (test::RunHostTests(argc, argv)) {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
 #if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
     invalid_context();
@@ -478,9 +480,11 @@ int main() {
     ownership(Device{}, nullptr);
     owner_outlives_pool(Device{}, nullptr);
     concurrent(Device{}, nullptr, nullptr);
+    return 0;
   }
 #ifdef INFINI_RT_HAS_GRAPH_API
   Device device(r::generated_detail::kDefaultDeviceType);
+  if (int status = test::ProbeDevices(device.type())) return status;
   DeviceGuard guard(device.type(), device.index(), true);
   r::Stream a{}, b{}, c{};
   ok(r::StreamCreate(&a));

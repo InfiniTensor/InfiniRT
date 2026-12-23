@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "device_probe.h"
+
 namespace {
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
@@ -237,11 +239,8 @@ void historical_stream(Device device) {
 #endif
 }  // namespace
 
-int main() {
-#if defined(cudaStreamPerThread) || defined(cudaStreamLegacy)
-  default_stream_rejection(Device(r::generated_detail::kDefaultDeviceType));
-#endif
-  if (DeviceEnabled<Device::Type::kCpu>::value) {
+int main(int argc, char** argv) {
+  if (test::RunHostTests(argc, argv)) {
     cpu_deleter_reentry();
     queue_handoff({Device{}, nullptr, 1});
     MultiStreamMemoryPool pool(Device{});
@@ -253,8 +252,14 @@ int main() {
       pool.release(next);
     }
     pool.trim();
+    return 0;
   }
+  Device device(r::generated_detail::kDefaultDeviceType);
+  if (int status = test::ProbeDevices(device.type())) return status;
+#if defined(cudaStreamPerThread) || defined(cudaStreamLegacy)
+  default_stream_rejection(device);
+#endif
 #ifdef INFINI_RT_HAS_GRAPH_API
-  historical_stream(Device(r::generated_detail::kDefaultDeviceType));
+  historical_stream(device);
 #endif
 }

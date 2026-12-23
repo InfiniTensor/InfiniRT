@@ -102,3 +102,6 @@ if(NOT INFINI_RT_RUN_RESULT EQUAL 0)
             "Running the install consumer failed.\n"
             "${INFINI_RT_RUN_OUTPUT}\n${INFINI_RT_RUN_ERROR}")
 endif()
+if(INFINI_RT_RUN_OUTPUT MATCHES "run_infinirt_install_consumer[^\n]*Skipped")
+    message(STATUS "Installed consumer skipped (no device)")
+endif()

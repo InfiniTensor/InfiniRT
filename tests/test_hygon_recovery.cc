@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <infini/rt.h>
+#include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
 
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <thread>
 
 #include "../src/extension_capabilities.h"
+#include "../src/reclamation.h"
 
 namespace {
 namespace r = infini::rt::runtime;
@@ -163,6 +165,42 @@ void check_unmarked_query() {
   const int before = attempts;
   CHECK(r::QueryWithoutGraphMarker(watched) == cudaErrorNotReady);
   CHECK(attempts == before);
+}
+
+void unrelated_retry(Replay& replay, int device) {
+  using namespace infini::rt;
+  OK(r::SetDevice(device));
+  r::Stream stream{};
+  OK(r::StreamCreate(&stream));
+  {
+    CompletionQueue queue({Device(Device::Type::kHygon, device), stream, 1});
+    auto owner = std::make_shared<int>(1);
+    Resources resources;
+    resources.hold(owner);
+    queue.submit(std::move(resources), [] {});
+    OK(r::StreamSynchronize(stream));
+    CHECK(owner.use_count() == 2);
+    OK(r::SetDevice(0));
+    watched = replay.stream;
+    failures = 1;
+    attempts = 0;
+    CHECK(r::GraphLaunch(replay.exec, watched) == cudaErrorMemoryAllocation);
+    check_unmarked_query();
+    OK(r::SetDevice(device));
+    OK(r::QueryWithoutGraphMarker(stream));
+    {
+      detail::PhysicalPhase physical;
+      queue.poll();
+      CHECK(owner.use_count() == 1);
+    }
+    queue.drain();
+  }
+  OK(r::StreamDestroy(stream));
+  OK(r::SetDevice(0));
+  check_unmarked_query();
+  OK(r::StreamSynchronize(watched));
+  CHECK(attempts == 2);
+  watched = nullptr;
 }
 
 void retry_marker(Replay& replay, bool blocking, bool device_sync) {
@@ -346,6 +384,10 @@ int main(int argc, char** argv) {
   hide_driver = false;
   Replay a(cudaStreamNonBlocking), b(cudaStreamDefault);
   retry_initialization(a, b);
+  unrelated_retry(a, 0);
+  int devices = 0;
+  OK(r::GetDeviceCount(&devices));
+  if (devices > 1) unrelated_retry(a, 1);
   retry_marker(a, false, false);
   retry_marker(a, false, true);
   retry_marker(b, true, false);

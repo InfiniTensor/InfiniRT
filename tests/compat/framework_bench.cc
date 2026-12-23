@@ -1,4 +1,5 @@
 // Out-of-tree driver. Build against each framework's own SDK independently.
+#include <cuda_runtime_api.h>
 #include <infini/rt.h>
 
 #include <chrono>
@@ -115,6 +116,14 @@ int main(int argc, char** argv) {
     if (!(std::abs(result[i] - values[i] / std::sqrt(25.5f + 1.e-6f)) < 1.e-5f))
       return 6;
 #endif
+  int device, driver, runtime;
+  char pci[32];
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetPCIBusId(pci, sizeof(pci), device) != cudaSuccess ||
+      cudaDriverGetVersion(&driver) != cudaSuccess ||
+      cudaRuntimeGetVersion(&runtime) != cudaSuccess)
+    throw std::runtime_error("CUDA device metadata unavailable");
+  std::printf("DEVICE %s %d %d\n", pci, driver, runtime);
   auto us = [](auto t) {
     return std::chrono::duration<double, std::micro>(t).count();
   };

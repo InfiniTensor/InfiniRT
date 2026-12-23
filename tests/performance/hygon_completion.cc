@@ -119,6 +119,10 @@ int main(int argc, char** argv) {
     phase = Phase::PeerPending;
   else
     return 1;
+  infini::rt::set_runtime_device_type(infini::rt::Device::Type::kHygon);
+  int count = 0;
+  check(r::GetDeviceCount(&count));
+  if (count < 2) return 77;
   pthread_barrier_t barrier;
   if (pthread_barrier_init(&barrier, nullptr, 2)) return 2;
   Worker a{0, phase, barrier}, b{1, phase, barrier};

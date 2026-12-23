@@ -16,21 +16,6 @@ namespace runtime = infini::rt::runtime;
 
 bool Success(runtime::Error status) { return status == runtime::kSuccess; }
 
-bool PrepareRuntime() {
-  int device_count = 0;
-  if (!Success(runtime::GetDeviceCount(&device_count)) || device_count <= 0) {
-    std::cerr << "perf_memory skipped: no available device." << std::endl;
-    return false;
-  }
-
-  if (!Success(runtime::SetDevice(0))) {
-    std::cerr << "perf_memory skipped: device 0 is not available." << std::endl;
-    return false;
-  }
-
-  return true;
-}
-
 std::vector<std::size_t> TestSizes() {
   std::vector<std::size_t> sizes{
       4 * 1024,
@@ -268,9 +253,7 @@ void MeasureCopies(std::size_t size) {
 }  // namespace
 
 int main() {
-  if (!PrepareRuntime()) {
-    return 0;
-  }
+  if (int status = perf::PrepareRuntime()) return status;
 
   for (const auto size : TestSizes()) {
     MeasureAllocators(size);

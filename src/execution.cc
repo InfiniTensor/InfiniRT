@@ -185,6 +185,17 @@ struct CompletionQueue::State {
   std::atomic_flag busy = ATOMIC_FLAG_INIT;
   bool detached = false;
   bool query_capture = false;
+  r::GraphContext native;
+  void require_context() const {
+    if (!native.valid()) return;
+    // The stream is borrowed and cannot be replaced during this queue's
+    // lifetime. Only the thread's current context can change between calls.
+    auto current = r::AllocationContext(ctx.device);
+    if (!current.valid()) current = r::PoolContext(ctx.stream);
+    if (!current.valid() || native.context != current.context ||
+        native.device != current.device)
+      throw std::invalid_argument("foreign queue context");
+  }
   std::size_t count = 0, bytes = 0;
   struct Entry {
     State& state;
@@ -238,6 +249,7 @@ struct CompletionQueue::State {
     const bool force = mode != Collection::Opportunistic || queue.deferred();
     detail::Reclaimer::Scope retire(reclaimer.get());
     std::exception_ptr failure;
+    bool batch_failed = false;
     auto scan = [&](bool block) {
       for (auto it = tracked.begin(); it != tracked.end();) {
         bool confirmed = false;
@@ -300,6 +312,7 @@ struct CompletionQueue::State {
             queue.collect_known(false, true);
           } catch (...) {
             failure = std::current_exception();
+            batch_failed = true;
             scan(false);
             break;
           }
@@ -313,7 +326,8 @@ struct CompletionQueue::State {
     try {
       // An unconfirmed checkpoint may need a ready batch's deleter, or
       // vice versa. Harvest independent batches without blocking on error.
-      queue.collect_known(wait && !failure, force || failure);
+      if (!batch_failed)
+        queue.collect_known(wait && !failure, force || failure);
     } catch (...) {
       // Independent completions have their own events, including graphs
       // whose last external handle has already been dropped.
@@ -329,7 +343,6 @@ struct CompletionQueue::State {
         failure = std::current_exception();
       }
     }
-    queue.check();
     if (failure) std::rethrow_exception(failure);
   }
 
@@ -352,6 +365,7 @@ struct CompletionQueue::State {
       try {
         detail::DeviceScope guard(s->ctx.device.type(), s->ctx.device.index(),
                                   true);
+        s->require_context();
         require_eager(s->query_capture, s->ctx);
         s->collect(Collection::Drain);
         s->maintain(true);
@@ -389,10 +403,17 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
   if (!batches || !bytes || !capabilities(ctx.device).events)
     throw std::invalid_argument("completion queue unavailable");
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
+  const auto features = r::GetExtensionCapabilities();
   state_.reset(new State{ctx, batches, bytes});
-  if (ctx.device.type() != Type::kCpu)
+  if (ctx.device.type() != Type::kCpu) {
+    if (features.stream_context || features.current_context) {
+      state_->native = r::PoolContext(ctx.stream);
+      if (!state_->native.valid())
+        throw std::invalid_argument("unknown or foreign queue stream context");
+    }
     state_->reclaimer = std::make_shared<detail::Reclaimer>(ctx.device);
-  state_->query_capture = r::GetExtensionCapabilities().capture_query;
+  }
+  state_->query_capture = features.capture_query;
 }
 void CompletionQueue::submit(Resources incoming,
                              const std::function<void()>& work) {
@@ -413,7 +434,7 @@ Completion CompletionQueue::submit_impl(Resources incoming,
   State::Scope scope(s);
   Resources resources = std::move(pending);
   resources.validate(s.ctx.device);
-  s.queue.check();
+  s.require_context();
   require_eager(s.query_capture, s.ctx);
   if (s.ctx.device.type() == Type::kCpu) {
     auto ready = track ? Completion(s.ctx) : Completion{};
@@ -457,6 +478,7 @@ void CompletionQueue::poll() {
   auto& s = state();
   State::Scope scope(s);
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  s.require_context();
   require_eager(s.query_capture, s.ctx);
   s.collect(State::Collection::Poll);
   if (s.reclaimer)
@@ -466,6 +488,7 @@ void CompletionQueue::drain() {
   auto& s = state();
   State::Scope scope(s);
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
+  s.require_context();
   require_eager(s.query_capture, s.ctx);
   s.collect(State::Collection::Drain);
   s.maintain(true);
@@ -531,8 +554,7 @@ struct detail::GraphState : detail::HandleNode {
       replay_cleanup = std::make_shared<Reclaimer>(ctx.device);
     else
       Check(replay_cleanup->collect_handles(false), "retire replay events");
-    replay_cleanup->check_pressure(
-        ::infini::rt::CompletionQueue::default_max_batches - 1, SIZE_MAX);
+    replay_cleanup->check_replay_capacity();
     return replay_cleanup;
   }
   // While recording, own graphs retired by the callback without allocating
@@ -567,15 +589,22 @@ struct detail::GraphState : detail::HandleNode {
       state->resources = Resources{};
     }
     state->close = [](HandleNode* node) noexcept {
-      delete static_cast<GraphState*>(node);
-      return r::kSuccess;
+      std::unique_ptr<GraphState> graph(static_cast<GraphState*>(node));
+      return graph->close_native();
     };
-    Reclaimer::Scope::retire(state);
+    Reclaimer::Scope::retire_graph(state);
+  }
+  r::Error close_native() noexcept {
+    auto first = r::kSuccess;
+    if (exec) first = r::GraphExecDestroy(std::exchange(exec, nullptr));
+    if (graph) {
+      auto status = r::GraphDestroy(std::exchange(graph, nullptr));
+      if (first == r::kSuccess) first = status;
+    }
+    return first;
   }
   ~GraphState() {
-    if (exec && r::GraphExecDestroy(exec) != r::kSuccess)
-      std::fputs("InfiniRT graph executable destruction failed\n", stderr);
-    if (graph && r::GraphDestroy(graph) != r::kSuccess)
+    if (close_native() != r::kSuccess)
       std::fputs("InfiniRT graph destruction failed\n", stderr);
   }
 };
@@ -692,7 +721,7 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   if (!s.replay_stream_ready())
     throw std::logic_error("foreign or capturing graph context");
-  q.queue.check();
+  q.require_context();
   q.maintain(false);
   detail::Reclaimer::Scope retire(q.reclaimer.get());
   Completion result = s.submitted ? last_completion() : Completion(s.ctx);

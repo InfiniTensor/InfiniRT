@@ -46,7 +46,6 @@ Error PeekAtLastError();
 Error GetLastError();
 Error EventRecordWithFlags(Event, Stream, unsigned flags);
 
-enum class CaptureState { Unknown, Detached, Active, Invalidated };
 Error StreamGetCaptureState(Stream, CaptureState*);
 #ifdef INFINI_RT_HAS_GRAPH_API
 struct CaptureResult {

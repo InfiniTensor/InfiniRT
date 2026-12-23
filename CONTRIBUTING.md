@@ -22,9 +22,11 @@ Please review these details before committing, especially for AI-generated code.
 
 1. Follow the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html)
    and the repository `.clang-format`.
-2. Do not use exceptions in runtime code. Return status values where an API
-   surface requires runtime error propagation, and use assertions only for
-   internal invariants.
+2. Return SDK status values from low-level runtime and backend entry points.
+   Never propagate an exception across a status-returning API or a destructor.
+   The managed C++ APIs (tensors, pools, queues and completions) translate
+   failed statuses to exceptions at their boundary. Use the shared
+   `detail::Check` for this translation and assertions for internal invariants.
 3. Error and warning messages follow the
    [LLVM Coding Standards](https://llvm.org/docs/CodingStandards.html#error-and-warning-messages).
 4. Initializer list order must match member declaration order.

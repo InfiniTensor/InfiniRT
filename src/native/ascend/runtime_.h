@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 // clang-format off
@@ -42,11 +43,22 @@ struct Runtime<Device::Type::kAscend>
   using StreamState = aclrtStreamStatus;
   using CaptureMode = aclmdlRICaptureMode;
   using CaptureStatus = aclmdlRICaptureStatus;
+  static constexpr auto kThreadErrors = ACL_RT_THREAD_LEVEL;
+  static constexpr auto kComplete = ACL_STREAM_STATUS_COMPLETE;
+  static constexpr auto kPending = ACL_STREAM_STATUS_NOT_READY;
+  static constexpr auto kDetached = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  static constexpr auto kActive = ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
+  static constexpr auto kInvalid = ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED;
 #else
   using LastErrorLevel = int;
   using StreamState = int;
   using CaptureMode = int;
   using CaptureStatus = int;
+  // Older ACL headers lack these enum declarations. Keep their C ABI values
+  // local to the dynamic adapter.
+  static constexpr LastErrorLevel kThreadErrors = 0;
+  static constexpr StreamState kComplete = 0, kPending = 1;
+  static constexpr CaptureStatus kDetached = 0, kActive = 1, kInvalid = 2;
 #endif
 
  public:
@@ -80,13 +92,12 @@ struct Runtime<Device::Type::kAscend>
 
   static Error PeekAtLastError() {
     const auto peek = Extensions().PeekAtLastError;
-    return peek ? peek(LastErrorLevel{})
-                : Unsupported();  // ACL_RT_THREAD_LEVEL
+    return peek ? peek(kThreadErrors) : Unsupported();
   }
 
   static Error GetLastError() {
     const auto get = Extensions().GetLastError;
-    return get ? get(LastErrorLevel{}) : Unsupported();  // ACL_RT_THREAD_LEVEL
+    return get ? get(kThreadErrors) : Unsupported();
   }
 
   static Error AllocationPendingError() {
@@ -229,7 +240,7 @@ struct Runtime<Device::Type::kAscend>
   static constexpr auto StreamSynchronize = aclrtSynchronizeStream;
 
   // A private completion sentinel; real ACL failures pass through unchanged.
-  static constexpr Error kEventNotReady = static_cast<Error>(-18766);
+  static constexpr Error kEventNotReady = (std::numeric_limits<Error>::min)();
 
   static bool SupportsStreamQuery() {
     return Extensions().StreamQuery != nullptr;
@@ -241,9 +252,8 @@ struct Runtime<Device::Type::kAscend>
     StreamState state{};
     const auto status = query(stream, &state);
     if (status != kSuccess) return status;
-    // ACL_STREAM_STATUS_COMPLETE and ACL_STREAM_STATUS_NOT_READY.
-    if (state == 0) return kSuccess;
-    return state == 1 ? kEventNotReady : Unsupported();
+    if (state == kComplete) return kSuccess;
+    return state == kPending ? kEventNotReady : Unsupported();
   }
 
   static Error StreamWaitEvent(Stream stream, Event event, unsigned int flags) {
@@ -307,13 +317,15 @@ struct Runtime<Device::Type::kAscend>
     return Extensions().CaptureGetInfo != nullptr;
   }
 
-  static Error StreamCaptureStatus(Stream stream, int* state) {
+  static Error StreamCaptureStatus(Stream stream, CaptureState* state) {
     const auto query = Extensions().CaptureGetInfo;
     if (!state || !query) return Unsupported();
     void* model = nullptr;
     CaptureStatus native{};
     const auto status = query(stream, &native, &model);
-    if (status == kSuccess) *state = static_cast<int>(native);
+    if (status == kSuccess)
+      *state =
+          capture_detail::DecodeCapture(native, kDetached, kActive, kInvalid);
     return status;
   }
 

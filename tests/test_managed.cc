@@ -7,6 +7,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+
+#include "device_probe.h"
+
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
 #define CHECK(x)                            \
@@ -105,7 +108,7 @@ void CheckMixedBackend(Device gpu, ExecutionContext host,
 }
 }  // namespace
 
-int main() {
+void CheckHost() {
   CHECK(header_abi == library_abi());
   Device cpu;
   CHECK(capabilities(cpu).device_available && !capabilities(cpu).graph);
@@ -194,16 +197,24 @@ int main() {
   ExecutionContext ctx{cpu, nullptr, 1};
   CompletionQueue q(ctx);
   reject([&] { ctx.wait(cpu, nullptr); });
-  const auto accelerator = r::generated_detail::kDefaultDeviceType;
-  if (accelerator != Device::Type::kCpu &&
-      capabilities({accelerator, 0}).device_available)
-    CheckMixedBackend({accelerator, 0}, ctx, q);
   Resources owners;
   owners.hold(x, Access::ReadOnly);
   owners.hold(ctx.workspace(512));
   q.submit(std::move(owners), [] {});
   q.drain();
   reject([&] { q.submit({}, [] { throw std::runtime_error("partial"); }); });
+}
+
+int main(int argc, char** argv) {
+  if (test::RunHostTests(argc, argv)) {
+    CheckHost();
+    return 0;
+  }
+  const auto accelerator = r::generated_detail::kDefaultDeviceType;
+  if (int status = test::ProbeDevices(accelerator)) return status;
+  ExecutionContext ctx{Device{}, nullptr, 1};
+  CompletionQueue host(ctx);
+  CheckMixedBackend({accelerator, 0}, ctx, host);
 #ifdef WITH_NVIDIA
   Device gpu{Device::Type::kNvidia, 0};
   DeviceGuard guard(gpu.type(), 0, true);

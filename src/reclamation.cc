@@ -1,5 +1,6 @@
 #include "reclamation.h"
 
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <optional>
@@ -20,8 +21,19 @@ std::atomic<unsigned> freeing{0}, closing{0};
 std::mutex admission;
 std::condition_variable idle;
 
-std::mutex index_mutex;
-Reclaimer* available = nullptr;
+// Keep unrelated device ordinals off the same lock on a multi-card host.
+// Give independent locks separate cache lines on common hosts. Sixteen
+// stripes cover typical single-node device counts with no dynamic allocation.
+// Collisions only share a list. Device and native context still have to match.
+struct alignas(64) StorageIndex {
+  std::mutex mutex;
+  Reclaimer* available = nullptr;
+};
+
+StorageIndex& storage_index(Device device) noexcept {
+  static std::array<StorageIndex, 16> indexes;
+  return indexes[static_cast<unsigned>(device.index()) % indexes.size()];
+}
 }  // namespace
 
 thread_local PhysicalPhase* PhysicalPhase::current_ = nullptr;
@@ -87,7 +99,13 @@ bool Reclaimer::Scope::cache(ReadyStorage* node) noexcept {
   if (!active_ || node->context.device.type() == Device::Type::kCpu)
     return false;
   auto* q = active_;
-  std::lock_guard<std::mutex> lock(index_mutex);
+  // An opaque owner can indirectly drop storage on a peer device. Retire it
+  // on its original device without linking a queue into a second index.
+  if (node->context.device != q->device_)
+    return defer(node, node->context.device, node->capacity);
+  auto& index = storage_index(q->device_);
+  std::lock_guard<std::mutex> lock(index.mutex);
+  auto& available = index.available;
   if (!q->ready_) {
     q->next_ = std::exchange(available, q);
     if (q->next_) q->next_->link_ = &q->next_;
@@ -109,8 +127,9 @@ void Reclaimer::unlink() noexcept {
 ReadyStorage* Reclaimer::take(const runtime::GraphContext& context,
                               std::size_t bytes) noexcept {
   if (!context.valid()) return nullptr;
-  std::lock_guard<std::mutex> lock(index_mutex);
-  for (auto* q = available; q; q = q->next_) {
+  auto& index = storage_index(context.device);
+  std::lock_guard<std::mutex> lock(index.mutex);
+  for (auto* q = index.available; q; q = q->next_) {
     ReclaimNode* previous = nullptr;
     for (auto* p = q->ready_; p;
          previous = p, p = static_cast<ReadyStorage*>(p->next)) {
@@ -138,6 +157,17 @@ void Reclaimer::check_pressure(std::size_t batches, std::size_t bytes) const {
 runtime::Error Reclaimer::Scope::retire(HandleNode* node) noexcept {
   if (!active_) return node->close(node);
   return active_->submit_handle(node);
+}
+
+void Reclaimer::Scope::retire_graph(HandleNode* node) noexcept {
+  const auto status = retire(node);
+  if (status == runtime::kSuccess) return;
+  if (!active_) {
+    std::fputs("InfiniRT graph destruction failed\n", stderr);
+    return;
+  }
+  auto expected = runtime::kSuccess;
+  active_->graph_error_.compare_exchange_strong(expected, status);
 }
 
 runtime::Error Reclaimer::submit_handle(HandleNode* node) noexcept {
@@ -194,7 +224,10 @@ void Reclaimer::handoff(
 }
 
 runtime::Error Reclaimer::collect_handles(bool wait) noexcept {
-  if (!has_handles()) return runtime::kSuccess;
+  if (!has_handles()) {
+    if (graph_error_.load() == runtime::kSuccess) return runtime::kSuccess;
+    return graph_error_.exchange(runtime::kSuccess);
+  }
   SdkPhase phase;
   if (!phase.active && !wait) return runtime::kSuccess;
   std::optional<PoolCleanupScope> guard;
@@ -209,7 +242,7 @@ runtime::Error Reclaimer::collect_handles(bool wait) noexcept {
     list = std::exchange(handles_, nullptr);
     has_handles_ = false;
   }
-  auto first = runtime::kSuccess;
+  auto first = graph_error_.exchange(runtime::kSuccess);
   while (list) {
     auto* item = list;
     list = item->next;
@@ -236,7 +269,7 @@ CleanupResult Reclaimer::drain() noexcept {
   }
   ReclaimNode* blocks;
   {
-    std::lock_guard<std::mutex> lock(index_mutex);
+    std::lock_guard<std::mutex> lock(storage_index(device_).mutex);
     blocks = std::exchange(ready_, nullptr);
     if (blocks) unlink();
   }

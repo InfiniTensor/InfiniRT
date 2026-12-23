@@ -65,6 +65,9 @@ class ReusableMemoryPool {
                                 runtime::Stream consumer_stream,
                                 const MemoryPressureHandler& reclaim);
   std::byte* allocate_exact(std::size_t size);
+  // Snapshot for a caller that serializes access to this allocation. It
+  // neither reserves the block nor observes work on other streams. Join all
+  // external users before relying on same-stream ordering.
   bool can_reuse_queued(std::byte*, runtime::Stream,
                         const runtime::GraphContext&) const;
   void deallocate(std::byte* ptr);

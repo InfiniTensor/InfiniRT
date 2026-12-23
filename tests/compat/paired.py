@@ -11,15 +11,20 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 HERE = Path(__file__).resolve().parent
-N = 8  # Prespecified. t(.95, 7) = 1.894579.
+N, T95 = 8, 1.894579  # Fixed pair count and one-sided t(.95, N - 1).
 OUT = ROOT / "evidence"
+
+
+def driver_paths(driver):
+    paths = [Path(line) for line in driver.with_suffix(".paths").read_text().splitlines()]
+    if len(paths) != 2 or any(not p.is_absolute() or not p.is_dir() for p in paths):
+        raise ValueError(f"Invalid library directories for {driver}")
+    return paths
 
 
 def sample(case, group, index, item):
     name = f"{item}-{index}-{group}"
     orig = group == "A"
-    version = "orig" if group != "C" else "rebuilt"
-    it = "A" if group != "C" else "rebuilt"
     binary = "A" if group != "C" else "C"
     python = sys.executable
     env = {
@@ -29,8 +34,11 @@ def sample(case, group, index, item):
         "HF_HUB_OFFLINE": "1",
         "TOKENIZERS_PARALLELISM": "false",
         "LANG": "C.UTF-8",
-        "CUDA_VISIBLE_DEVICES": "0",
     }
+    # Preserve scheduler masks, including an intentionally empty mask.
+    for key in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "CUDART_LIBRARY"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     if case in ("eager", "graph"):
         python = os.environ["LM_PYTHON"]
         site = Path(os.environ["LM_SITE"])
@@ -41,15 +49,9 @@ def sample(case, group, index, item):
         command = [python, "-B", str(HERE / "qwen.py"), os.environ["QWEN_MODEL"], case]
     else:
         rt = ROOT / (f"rt-{case}/lib" if orig else "final/lib")
-        paths = [rt]
-        if case == "lm":
-            paths += [
-                ROOT / f"lm-{version}/build/linux/x86_64/release",
-                ROOT / f"lm-{version}/lib",
-            ]
-        elif case == "it":
-            paths += [ROOT / f"it-{it}", ROOT / "ops-it/lib"]
-        command = [str(ROOT / f"{case}-{binary}-bench"), "100000"]
+        driver = ROOT / f"{case}-{binary}-bench"
+        paths = [rt, *driver_paths(driver)]
+        command = [str(driver), "100000"]
     CUDA = Path(os.environ["CUDA_HOME"])
     NCCL = Path(os.environ["NCCL_HOME"])
     env["LD_LIBRARY_PATH"] = ":".join(map(str, paths + [CUDA / "lib64", NCCL / "lib"]))
@@ -85,12 +87,19 @@ def sample(case, group, index, item):
             if "16 changing-input replays passed" not in audit:
                 raise RuntimeError("replay audit missing")
         result = run(command)
+    device = None
     for line in result.splitlines():
+        if line.startswith("DEVICE "):
+            _, pci, driver, runtime = line.split()
+            device = {"pci": pci, "driver": int(driver), "runtime": int(runtime)}
+        if line.startswith(("JSON ", "RESULT ")) and not device:
+            raise RuntimeError(f"{name}: missing device metadata")
         if line.startswith("JSON "):
-            return json.loads(line[5:])
+            return {**json.loads(line[5:]), "device": device}
         if line.startswith("RESULT "):
             _, us, cold, warm, used = line.split()
             return {
+                "device": device,
                 "path": str(rt / "libinfinirt.so"),
                 "us": float(us),
                 "load": float(cold) / 1e6,
@@ -106,6 +115,9 @@ def compare(case, candidate):
     for i in range(N):
         order = ["A", candidate] if i % 2 == 0 else [candidate, "A"]
         row = {g: sample(case, g, i + 1, f"{case}-{candidate}") for g in order}
+        expected = rows[0]["A"]["device"] if rows else row["A"]["device"]
+        if any(row[g]["device"] != expected for g in order):
+            raise RuntimeError("CUDA device or version mismatch")
         if "tokens" in row["A"]:
             reference = reference or row["A"]["tokens"]
             if not all(row[g]["tokens"] == reference for g in order):
@@ -118,9 +130,11 @@ def compare(case, candidate):
     sample_ratios = [r["ratio"] for r in rows]
     mean = statistics.mean(sample_ratios)
     sd = statistics.stdev(sample_ratios)
-    lower = mean - 1.894579 * sd / math.sqrt(N)
+    lower = mean - T95 * sd / math.sqrt(N)
     summary = {
         "case": case,
+        "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "device_order": os.environ.get("CUDA_DEVICE_ORDER"),
         "candidate": candidate,
         "mean": mean,
         "sd": sd,

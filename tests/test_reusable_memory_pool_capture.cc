@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "device_probe.h"
 #include "test_helper.h"
 
 namespace {
@@ -83,13 +84,7 @@ void TestCapture(test::TestContext& context) {
 
 int main() {
   test::TestContext context;
-  int count = 0;
-  if (runtime::GetDeviceCount(Device::Type::kNvidia, &count) !=
-          runtime::kSuccess ||
-      count == 0) {
-    std::cout << "Skipping pool capture test: no NVIDIA device.\n";
-    return 0;
-  }
+  if (int status = test::ProbeDevices(Device::Type::kNvidia)) return status;
   try {
     TestCapture(context);
   } catch (const std::exception& error) {

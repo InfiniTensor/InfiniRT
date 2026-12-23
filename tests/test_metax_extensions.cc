@@ -198,7 +198,7 @@ int main() {
   MACA_OK(rt::GetDeviceCount(&count));
   if (count == 0) {
     std::cout << "No MetaX devices available, skipping.\n";
-    return 0;
+    return 77;
   }
   MACA_OK(rt::SetDevice(0));
   CheckAllocationError();

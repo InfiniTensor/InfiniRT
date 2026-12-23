@@ -124,10 +124,13 @@ struct Runtime<Device::Type::kHygon>
   }
   static Error PeekAtLastError() { return cudaPeekAtLastError(); }
   static Error GetLastError() { return cudaGetLastError(); }
-  static Error StreamCaptureStatus(Stream stream, int* state) {
+  static Error StreamCaptureStatus(Stream stream, CaptureState* state) {
     cudaStreamCaptureStatus status;
     const auto e = cudaStreamIsCapturing(stream, &status);
-    if (e == kSuccess) *state = static_cast<int>(status);
+    if (e == kSuccess)
+      *state = capture_detail::DecodeCapture(
+          status, cudaStreamCaptureStatusNone, cudaStreamCaptureStatusActive,
+          cudaStreamCaptureStatusInvalidated);
     return e;
   }
 

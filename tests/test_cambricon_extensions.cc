@@ -193,13 +193,13 @@ void CheckSecondDevice(rt::Stream first, rt::Event event) {
   Success(rt::SetDevice(0));
 }
 
-void Run() {
+int Run() {
   infini::rt::set_runtime_device_type(Native::kDeviceType);
   int count = 0;
   Success(rt::GetDeviceCount(&count));
   if (!count) {
     std::puts("Skipping Cambricon extensions without a device");
-    return;
+    return 77;
   }
   Success(rt::SetDevice(0));
   cnrtMemPool_t pool = nullptr;
@@ -259,14 +259,14 @@ void Run() {
   Success(rt::Free(dst));
   Success(rt::StreamDestroy(b));
   Success(rt::StreamDestroy(a));
+  return 0;
 }
 
 }  // namespace
 
 int main() {
   try {
-    Run();
-    return 0;
+    return Run();
   } catch (const std::exception& error) {
     std::fprintf(stderr, "Cambricon extension test failed: %s\n", error.what());
     return 1;

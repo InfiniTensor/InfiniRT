@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iostream>
 
+#include "device_probe.h"
 #include "test_helper.h"
 
 namespace {
@@ -43,22 +44,15 @@ void ExpectStatus(infini::rt::test::TestContext* context,
   }
 }
 
-bool SelectDevice() {
-  int device_count = 0;
-  if (Runtime::GetDeviceCount(&device_count) != Runtime::kSuccess ||
-      device_count <= 0) {
-    std::cout << INFINI_RT_TEST_BACKEND_NAME
-              << " runtime skipped: no available device." << std::endl;
-    return false;
-  }
-
-  if (Runtime::SetDevice(0) != Runtime::kSuccess) {
-    std::cout << INFINI_RT_TEST_BACKEND_NAME
-              << " runtime skipped: device 0 is not available." << std::endl;
-    return false;
-  }
-
-  return true;
+int SelectDevice() {
+  int count = -1;
+  const auto status = Runtime::GetDeviceCount(&count);
+  if (int result = infini::rt::test::DeviceProbeResult(
+          INFINI_RT_TEST_DEVICE_TYPE, status, Runtime::kSuccess, count))
+    return result;
+  if (Runtime::SetDevice(0) == Runtime::kSuccess) return 0;
+  std::cerr << INFINI_RT_TEST_BACKEND_NAME " device selection failed.\n";
+  return 1;
 }
 
 bool CreateStream(infini::rt::test::TestContext* context,
@@ -564,9 +558,7 @@ void TestMetaXAllocationRecovery(infini::rt::test::TestContext* context) {
 int main() {
   infini::rt::test::TestContext context;
 
-  if (!SelectDevice()) {
-    return context.ExitCode();
-  }
+  if (int status = SelectDevice()) return status;
 
   TestDevice(&context);
 #ifdef WITH_METAX

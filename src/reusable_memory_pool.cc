@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -16,18 +17,13 @@
 
 #include "capture_scope.h"
 #include "device_scope.h"
+#include "event_ops.h"
 #include "extension_capabilities.h"
 #include "reclamation.h"
 #include "stream_dependency.h"
 
 namespace infini::rt {
 namespace {
-void check(runtime::Error status, const char* operation) {
-  if (status != runtime::kSuccess)
-    throw std::runtime_error(std::string(operation) +
-                             " failed with error code " +
-                             std::to_string(static_cast<long long>(status)));
-}
 void warn(runtime::Error status, const char* operation) noexcept {
   if (status != runtime::kSuccess)
     std::fprintf(stderr, "ReusableMemoryPool cleanup %s error=%lld\n",
@@ -174,7 +170,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     detail::DeviceScope guard{device_.type(), device_.index(), true};
     runtime::ExtensionCapabilities caps;
     try {
-      check(runtime::StreamCreate(&stream_), "create pool stream");
+      detail::Check(runtime::StreamCreate(&stream_), "create pool stream");
       caps = runtime::GetExtensionCapabilities();
       // Adaptive pools are reclaimed inside Cache's own context binding.
       // Legacy pools keep device-only cleanup if context lookup fails.
@@ -204,14 +200,15 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     }
   }
 
-  runtime::Error allocate_block_(void** ptr, std::size_t size) {
+  runtime::Error allocate_block_(void** ptr, std::size_t size,
+                                 bool allow_retry) {
     if (device_.type() != Device::Type::kCpu &&
         detail::managed_capture_active())
       throw std::runtime_error("pool cannot grow during managed capture");
     if (query_capture_) {
       runtime::CaptureState status;
-      check(runtime::StreamGetCaptureState(stream_, &status),
-            "query pool stream capture");
+      detail::Check(runtime::StreamGetCaptureState(stream_, &status),
+                    "query pool stream capture");
       if (status != runtime::CaptureState::Detached)
         throw std::runtime_error(
             "pool cannot grow during capture; preallocate blocks before "
@@ -229,16 +226,20 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     auto retry = allocation_policy(
         device_.type(), [&](auto p) { return p.retry(e, size); }, e);
     if (retry == runtime::kSuccess) {
-      if (pinned_mode_ || recovering_) return e;
+      if (!allow_retry) return e;
       throw Exhausted(e);
     }
     return retry;
   }
   void free_block_(const Block& block) {
-    // Covers synchronous trim and rollback as well as final disposal.
+    // Rollback has no outer reclamation phase. Final disposal already does.
     std::optional<detail::PhysicalPhase> phase;
     if (!allocation_stream_ && device_.type() != Device::Type::kCpu)
       phase.emplace();
+    submit_free_(block);
+  }
+
+  void submit_free_(const Block& block) {
     const auto status = allocation_stream_ != nullptr
                             ? runtime::FreeAsync(block.ptr, allocation_stream_)
                             : runtime::Free(block.ptr);
@@ -247,6 +248,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     // from the error code, or retry an address the SDK may have recycled.
     if (status != runtime::kSuccess) {
       detail::PhysicalPhase::report(status, block.size);
+      std::lock_guard<std::mutex> lock(mutex_);
       ++free_diagnostics_.ambiguous_blocks;
       free_diagnostics_.ambiguous_bytes += block.size;
       free_diagnostics_.last_error = status;
@@ -280,89 +282,72 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
         throw std::invalid_argument("exact allocator request must be nonzero");
       return nullptr;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     size = align_up(size, 256);
     const uint64_t generation =
         pinned_mode_ && pin_owner_ == std::this_thread::get_id()
             ? capture_generation_
             : 0;
-    std::shared_ptr<Block> block;
-    for (std::size_t class_index = 0;
-         !exact && class_index < size_classes_.size(); ++class_index) {
-      auto& cls = size_classes_[class_index];
-      if (size <= cls.block_size) {
-        const auto free_block = std::find_if(
-            cls.free_blocks.begin(), cls.free_blocks.end(),
-            [](const auto& candidate) { return !candidate->in_use; });
-        if (free_block != cls.free_blocks.end()) {
-          block = *free_block;
-          freeze_for_capture_(block);
-          block->allocation_capture_generation = generation;
-          cls.free_blocks.erase(free_block);
-          block->in_use = true;
-          block->use_count = 1;
-          return reinterpret_cast<std::byte*>(block->ptr);
-        }
-        cls.reserve_return_slot();
-        block = std::make_shared<Block>();
-        block->size = cls.block_size;
-        block->kind = Block::Kind::SizeClass;
-        block->class_index = class_index;
-        block->in_use = true;
-        block->use_count = 1;
-        try {
-          check(allocate_block_(&block->ptr, block->size),
-                "allocate size-class block");
-          all_blocks_.emplace(block->ptr, block);
-          freeze_for_capture_(block);
-          block->allocation_capture_generation = generation;
-          ++cls.block_count;
-        } catch (...) {
-          if (block->ptr) {
-            all_blocks_.erase(block->ptr);
-            free_block_(*block);
-          }
-          throw;
-        }
-        return reinterpret_cast<std::byte*>(block->ptr);
-      }
-    }
     // Pinned free blocks remain reusable after their logical owners release
     // them: pinning preserves the address, not exclusive graph ownership.
-    auto it = std::find_if(
-        large_blocks_.begin(), large_blocks_.end(),
-        [size, exact](const std::shared_ptr<Block>& candidate) {
-          return !candidate->in_use &&
-                 candidate->kind ==
-                     (exact ? Block::Kind::Exact : Block::Kind::Large) &&
-                 (exact ? candidate->size == size : candidate->size >= size);
-        });
-    if (it != large_blocks_.end()) {
-      block = *it;
+    SizeClass* cls = nullptr;
+    if (!exact) {
+      for (auto& candidate : size_classes_) {
+        if (size <= candidate.block_size) {
+          cls = &candidate;
+          break;
+        }
+      }
+    }
+    const auto kind = cls     ? Block::Kind::SizeClass
+                      : exact ? Block::Kind::Exact
+                              : Block::Kind::Large;
+    auto& blocks = cls ? cls->free_blocks : large_blocks_;
+    auto it = std::find_if(blocks.begin(), blocks.end(), [&](const auto& b) {
+      return !b->in_use && b->kind == kind &&
+             (exact ? b->size == size : b->size >= size);
+    });
+    if (it != blocks.end()) {
+      auto block = *it;
       freeze_for_capture_(block);
       block->allocation_capture_generation = generation;
+      if (cls) blocks.erase(it);
       block->in_use = true;
       block->use_count = 1;
       return reinterpret_cast<std::byte*>(block->ptr);
     }
-    block = std::make_shared<Block>();
-    block->size = size;
-    block->kind = exact ? Block::Kind::Exact : Block::Kind::Large;
+
+    auto block = std::make_shared<Block>();
+    block->size = cls ? cls->block_size : size;
+    block->kind = kind;
     block->in_use = true;
     block->use_count = 1;
+    block->allocation_capture_generation = generation;
+    if (cls) {
+      block->class_index = cls - size_classes_.data();
+      cls->reserve_return_slot();
+      // Include in-flight allocations so concurrent misses reserve distinct
+      // return slots. Size classes never move after construction.
+      ++cls->block_count;
+    }
+    const bool allow_retry = !pinned_mode_ && !recovering_;
+    lock.unlock();
     try {
-      check(allocate_block_(&block->ptr, block->size),
-            "allocate large/exact block");
+      detail::Check(
+          allocate_block_(&block->ptr, block->size, allow_retry),
+          cls ? "allocate size-class block" : "allocate large/exact block");
+      lock.lock();
       all_blocks_.emplace(block->ptr, block);
-      large_blocks_.push_back(block);
+      if (!cls) large_blocks_.push_back(block);
       freeze_for_capture_(block);
-      block->allocation_capture_generation = generation;
     } catch (...) {
+      if (!lock.owns_lock()) lock.lock();
+      if (cls) --cls->block_count;
       if (block->ptr) {
-        large_blocks_.erase(
-            std::remove(large_blocks_.begin(), large_blocks_.end(), block),
-            large_blocks_.end());
+        if (!cls && !large_blocks_.empty() && large_blocks_.back() == block)
+          large_blocks_.pop_back();
         all_blocks_.erase(block->ptr);
+        lock.unlock();
         free_block_(*block);
       }
       throw;
@@ -417,7 +402,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       delete static_cast<State*>(node);
     };
     if (!detail::Reclaimer::Scope::defer(state, state->device_,
-                                          state->retained_bytes()))
+                                         state->retained_bytes()))
       delete state;
   }
   ~State() noexcept {
@@ -435,7 +420,6 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
           return;
         }
       }
-      std::lock_guard<std::mutex> lock(mutex_);
       for (auto& entry : all_blocks_)
         if (entry.second->ptr) free_block_(*entry.second);
       if (free_diagnostics_.ambiguous_blocks)
@@ -528,7 +512,8 @@ std::byte* ReusableMemoryPool::allocate_on_stream(
     for (auto s : {stream(), consumer}) {
       if (!s) continue;
       runtime::CaptureState capture;
-      check(runtime::StreamGetCaptureState(s, &capture), "query capture");
+      detail::Check(runtime::StreamGetCaptureState(s, &capture),
+                    "query capture");
       if (capture != runtime::CaptureState::Detached)
         throw std::logic_error("consumer allocation during capture");
     }
@@ -676,31 +661,49 @@ void ReusableMemoryPool::trim() {
                             true};
   if (state_->query_capture_) {
     runtime::CaptureState capture;
-    check(runtime::StreamGetCaptureState(stream(), &capture), "query capture");
+    detail::Check(runtime::StreamGetCaptureState(stream(), &capture),
+                  "query capture");
     if (capture != runtime::CaptureState::Detached)
       throw std::logic_error("pool trim during capture");
   }
-  std::lock_guard<std::mutex> lock(state_->mutex_);
-  auto trim_blocks = [&](auto& blocks, State::SizeClass* cls) {
-    for (auto it = blocks.begin(); it != blocks.end();) {
-      auto block = *it;
-      if (block->pin_count || block->in_use) {
-        ++it;
-        continue;
-      }
-      // Preserve both indexes and the caller's pending error until a free
-      // can actually be submitted. Never consume prior asynchronous errors.
-      if (state_->query_error_)
-        check(runtime::PeekAtLastError(), "pending error before pool free");
-      it = blocks.erase(it);
+  // Snapshot identities, not addresses: another trim may release a block
+  // and a cold allocation may already have recycled its address. Never
+  // carry an iterator or a metadata lock through SDK admission or calls.
+  std::vector<std::shared_ptr<State::Block>> candidates;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    auto collect = [&](const auto& blocks) {
+      for (auto it = blocks.rbegin(); it != blocks.rend(); ++it)
+        if (!(*it)->pin_count && !(*it)->in_use) candidates.push_back(*it);
+    };
+    for (const auto& cls : state_->size_classes_) collect(cls.free_blocks);
+    collect(state_->large_blocks_);
+  }
+  std::optional<detail::PhysicalPhase> phase;
+  if (!candidates.empty() && !state_->allocation_stream_ &&
+      device().type() != Device::Type::kCpu)
+    phase.emplace();
+  for (const auto& block : candidates) {
+    // Preflight can fail. Leave both indexes intact until we can submit.
+    if (state_->query_error_)
+      detail::Check(runtime::PeekAtLastError(),
+                    "pending error before pool free");
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex_);
+      if (block->pin_count || block->in_use) continue;
+      auto* cls = block->kind == State::Block::Kind::SizeClass
+                      ? &state_->size_classes_[block->class_index]
+                      : nullptr;
+      auto& blocks = cls ? cls->free_blocks : state_->large_blocks_;
+      auto it = std::find(blocks.rbegin(), blocks.rend(), block);
+      if (it == blocks.rend()) continue;  // Claimed by a concurrent trim.
+      blocks.erase(std::next(it).base());
       if (cls) --cls->block_count;
       state_->all_blocks_.erase(block->ptr);
-      state_->free_block_(*block);
     }
-  };
-  for (auto& cls : state_->size_classes_) trim_blocks(cls.free_blocks, &cls);
-  trim_blocks(state_->large_blocks_, nullptr);
-  const auto& diag = state_->free_diagnostics_;
+    state_->submit_free_(*block);
+  }
+  const auto diag = free_diagnostics();
   if (diag.ambiguous_blocks)
     throw std::runtime_error(
         "uncertain pool free outcome for " +

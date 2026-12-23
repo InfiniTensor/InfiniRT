@@ -172,7 +172,7 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   result.context = current;
 #elif defined(WITH_NVIDIA)
   CUcontext current = nullptr, owner = nullptr;
-  if (!current_context() || !stream_context()) {
+  if (!current_context() || (!bind && !stream_context())) {
     result.native_status = CUDA_ERROR_NOT_SUPPORTED;
     return result;
   }
@@ -181,6 +181,15 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
     result.native_status = SetDevice(index);
     if (!result.native_status)
       result.native_status = current_context()(&current);
+  }
+  // Older drivers may expose only the current context. Borrowed queues
+  // can validate thread handoff, but cannot certify stream ownership.
+  if (!stream_context()) {
+    if (!result.native_status && current) {
+      result.context = current;
+      result.scope = GraphContext::Scope::Current;
+    }
+    return result;
   }
   if (!result.native_status)
     result.native_status = stream_context()(stream, &owner);
@@ -219,20 +228,10 @@ GraphContext AllocationContext(Device device) noexcept {
     result.context = current;
     result.scope = GraphContext::Scope::Current;
   }
-#elif defined(WITH_CAMBRICON) && defined(__linux__) && __has_include(<cn_api.h>)
-  CNcontext current = nullptr;
-  static const auto get = [] {
-    auto* driver = dlopen("libcndrv.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!driver) driver = dlopen("libcndrv.so.0", RTLD_LAZY | RTLD_LOCAL);
-    return driver ? reinterpret_cast<decltype(&cnCtxGetCurrent)>(
-                        dlsym(driver, "cnCtxGetCurrent"))
-                  : nullptr;
-  }();
-  if (device.type() == Type::kCambricon && get && get(&current) == CN_SUCCESS &&
-      current) {
-    result.context = current;
+#elif defined(WITH_CAMBRICON)
+  if (device.type() == Type::kCambricon &&
+      Native::ActiveContext(&result.context) == kSuccess && result.context)
     result.scope = GraphContext::Scope::Current;
-  }
 #endif
   return result;
 }
@@ -354,30 +353,18 @@ Error StreamGetCaptureState(Stream s, CaptureState* state) {
   if (!state) return unavailable;
   *state = CaptureState::Unknown;
   if (!selected()) return unavailable;
-  int value = -1;
 #ifdef INFINI_RT_NATIVE_EXTENSIONS
-  const auto e = Native::StreamCaptureStatus(s, &value);
+  const auto e = Native::StreamCaptureStatus(s, state);
   if (e != kSuccess) return e;
 #elif defined(WITH_NVIDIA)
   cudaStreamCaptureStatus native;
   const auto e = cudaStreamIsCapturing(s, &native);
   if (e != kSuccess) return e;
-  value = static_cast<int>(native);
+  *state = capture_detail::DecodeCapture(native, cudaStreamCaptureStatusNone,
+                                         cudaStreamCaptureStatusActive,
+                                         cudaStreamCaptureStatusInvalidated);
 #endif
-  switch (value) {
-    case 0:
-      *state = CaptureState::Detached;
-      break;
-    case 1:
-      *state = CaptureState::Active;
-      break;
-    case 2:
-      *state = CaptureState::Invalidated;
-      break;
-    default:
-      return unavailable;
-  }
-  return kSuccess;
+  return *state == CaptureState::Unknown ? unavailable : kSuccess;
 }
 #ifdef INFINI_RT_HAS_GRAPH_API
 CaptureResult StreamEndCaptureChecked(Stream s) {

@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include "../src/completion_queue.h"
+#include "device_probe.h"
 #include "test_helper.h"
 
 namespace {
@@ -56,6 +57,8 @@ std::string Message(std::string_view backend_name, std::string_view message) {
          std::string{message} + ".";
 }
 
+bool skipped_device = false;
+
 bool SelectDevice(infini::rt::test::TestContext* context,
                   infini::rt::Device::Type device_type,
                   const char* backend_name) {
@@ -65,21 +68,15 @@ bool SelectDevice(infini::rt::test::TestContext* context,
     return false;
   }
 
-  int device_count = 0;
-  if (runtime::GetDeviceCount(&device_count) != runtime::kSuccess ||
-      device_count <= 0) {
-    std::cout << backend_name << " dispatch skipped: no available device."
-              << std::endl;
+  if (int result = infini::rt::test::ProbeDevices(device_type)) {
+    if (result == 77)
+      skipped_device = true;
+    else
+      context->Expect(false, Message(backend_name, "enumerate devices"));
     return false;
   }
-
-  if (runtime::SetDevice(0) != runtime::kSuccess) {
-    std::cout << backend_name << " dispatch skipped: device 0 is not available."
-              << std::endl;
-    return false;
-  }
-
-  return true;
+  return context->Expect(runtime::SetDevice(0) == runtime::kSuccess,
+                         Message(backend_name, "select device 0"));
 }
 
 bool CreateStream(infini::rt::test::TestContext* context,
@@ -420,12 +417,12 @@ void TestCompletion(infini::rt::test::TestContext& test) {
   queue.retire(2, independent);
   independent.reset();
   events.ready[2] = true;
-  for (int i = 0; i < 16; ++i) queue.collect();
+  queue.collect(false, true);
   test.Expect(!owner.expired(), "The delayed stream must retain the block.");
   test.Expect(independent_owner.expired(),
               "A delayed stream must not stall an independent stream.");
   events.ready[1] = true;
-  for (int i = 0; i < 16; ++i) queue.collect();
+  queue.collect(false, true);
   test.Expect(owner.expired(), "Both completions must release the block.");
   queue.collect(true);
 
@@ -442,6 +439,10 @@ void TestCompletion(infini::rt::test::TestContext& test) {
   }
   test.Expect(reported && !owner.expired(),
               "A failed checkpoint must retain the block and report failure.");
+  events.fail = false;
+  queue.collect(true);
+  test.Expect(owner.expired() && queue.drained(),
+              "Retry must release the block.");
 }
 
 void TestPool(infini::rt::test::TestContext* context,
@@ -637,5 +638,6 @@ int main() {
                {true, true, false, true, true, true, true, true});
 #endif
 
+  if (!context.ExitCode() && skipped_device) return 77;
   return context.ExitCode();
 }

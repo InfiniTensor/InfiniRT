@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -12,139 +13,13 @@
 #include <type_traits>
 #include <utility>
 
-#include "../src/completion_queue.h"
+#include "device_probe.h"
 
 #if defined(__linux__) && defined(WITH_NVIDIA)
 #include <dlfcn.h>
 #endif
 
-#if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
-// Interpose only the generic entry points in this test executable. Force a
-// pending handoff independently of replay speed or SDK host callback support.
-namespace infini::rt::runtime {
-namespace {
-using Backend = generated_detail::DefaultErrorRuntime;
-// CNRT uses 1 for not-ready. A query failure must be distinguishable from
-// a successful poll of unfinished work on every backend.
-constexpr Error injected_error = static_cast<Error>(
-    Backend::kEventNotReady == static_cast<Error>(1) ? 2 : 1);
-thread_local Completion* observing = nullptr;
-thread_local CompletionQueue* collecting = nullptr;
-thread_local bool published = false;
-thread_local bool pending = false, fail_destroy = false, fail_query = false;
-thread_local bool fail_wait = false, fail_create = false, fail_record = false;
-thread_local int frees = 0, streams_destroyed = 0, events_destroyed = 0;
-thread_local int record_attempts = 0, wait_attempts = 0, query_attempts = 0;
-std::atomic<bool> hold_wait{false}, entered_wait{false};
-}  // namespace
-
-Error EventCreate(Event* event) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(Runtime<Device::Type::kCpu>::EventCreate(
-        reinterpret_cast<Runtime<Device::Type::kCpu>::Event*>(event)));
-#endif
-  if (std::exchange(fail_create, false)) return injected_error;
-  return Backend::EventCreate(reinterpret_cast<Backend::Event*>(event));
-}
-
-Error EventRecord(Event event, Stream stream) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu) {
-    using Host = Runtime<Device::Type::kCpu>;
-    return static_cast<Error>(
-        Host::EventRecord(reinterpret_cast<Host::Event>(event),
-                          reinterpret_cast<Host::Stream>(stream)));
-  }
-#endif
-  ++record_attempts;
-  if (std::exchange(fail_record, false)) return injected_error;
-  return Backend::EventRecord(reinterpret_cast<Backend::Event>(event), stream);
-}
-
-// Stop a real waiter while it owns the observation lock, including on
-// devices without a stream host callback. Never replace the SDK wait.
-Error EventSynchronize(Event event) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(
-        Runtime<Device::Type::kCpu>::EventSynchronize(event));
-#endif
-  ++wait_attempts;
-  if (std::exchange(fail_wait, false)) return injected_error;
-  if (hold_wait.load()) {
-    entered_wait.store(true);
-    const auto limit =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (hold_wait.load() && std::chrono::steady_clock::now() < limit)
-      std::this_thread::yield();
-  }
-  return Backend::EventSynchronize(reinterpret_cast<Backend::Event>(event));
-}
-
-Error EventQuery(Event event) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(Runtime<Device::Type::kCpu>::EventQuery(event));
-#endif
-  ++query_attempts;
-  if (pending) return Backend::kEventNotReady;
-  if (std::exchange(fail_query, false)) return injected_error;
-  return Backend::EventQuery(reinterpret_cast<Backend::Event>(event));
-}
-
-Error EventDestroy(Event event) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(Runtime<Device::Type::kCpu>::EventDestroy(event));
-#endif
-  if (auto* copy = std::exchange(observing, nullptr)) {
-    // Neither completion lock may span a native handle destructor.
-    published = copy->query();
-    collecting->poll();
-  }
-  auto status = Backend::EventDestroy(reinterpret_cast<Backend::Event>(event));
-  if (status == kSuccess) ++events_destroyed;
-  if (status == kSuccess && std::exchange(fail_destroy, false))
-    return injected_error;
-  return status;
-}
-
-Error Free(void* ptr) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(Runtime<Device::Type::kCpu>::Free(ptr));
-#endif
-  auto status = Backend::Free(ptr);
-  if (status == kSuccess && ptr) ++frees;
-  return status;
-}
-
-Error FreeAsync(void* ptr, Stream stream) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(Runtime<Device::Type::kCpu>::FreeAsync(
-        ptr, reinterpret_cast<Runtime<Device::Type::kCpu>::Stream>(stream)));
-#endif
-  auto status =
-      Backend::FreeAsync(ptr, reinterpret_cast<Backend::Stream>(stream));
-  if (status == kSuccess && ptr) ++frees;
-  return status;
-}
-
-Error StreamDestroy(Stream stream) {
-#ifdef WITH_CPU
-  if (runtime_device_type() == Device::Type::kCpu)
-    return static_cast<Error>(Runtime<Device::Type::kCpu>::StreamDestroy(
-        reinterpret_cast<Runtime<Device::Type::kCpu>::Stream>(stream)));
-#endif
-  auto status =
-      Backend::StreamDestroy(reinterpret_cast<Backend::Stream>(stream));
-  if (status == kSuccess) ++streams_destroyed;
-  return status;
-}
-}  // namespace infini::rt::runtime
-#endif
+#include "completion_faults.h"
 
 namespace {
 using namespace infini::rt;
@@ -183,134 +58,6 @@ void failed(F operation) {
     return;
   }
   throw std::runtime_error("expected backend error");
-}
-
-void batched_cleanup() {
-  struct Ops {
-    int* destroyed;
-    int next = 0;
-    int create() { return ++next; }
-    void record(int, int) {}
-    bool ready(int) { return false; }
-    void wait(int) {}
-    void destroy(int) {
-      if (++*destroyed == 1) throw std::runtime_error("destroy");
-    }
-  };
-  int destroyed = 0;
-  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops> queue(
-      Ops{&destroyed});
-  auto owner = std::make_shared<int>(0);
-  queue.retire(1, owner);
-  queue.retire(2, owner);
-  // Seal both lanes before waiting so the second cannot reuse the first
-  // event. This exercises destruction of two independent native handles.
-  queue.collect(false, true);
-  failed([&] { queue.collect(true); });
-  check(queue.drained() && destroyed == 2 && owner.use_count() == 1,
-        "cleanup failure blocked another event");
-  queue.retire(1, owner);
-  queue.collect(true);
-  check(destroyed == 3, "destroyed event retried");
-}
-
-void deferred_checkpoint() {
-  struct Permit {
-    bool active = false;
-    static bool completed(int stream, bool wait) {
-      if (stream == 1 && !wait) throw std::runtime_error("query failed");
-      return wait || stream == 2;
-    }
-  };
-  struct Ops {
-    int create() { throw std::logic_error("created during release"); }
-    void record(int, int) { throw std::logic_error("recorded during release"); }
-    bool ready(int) { return false; }
-    void wait(int) {}
-    void destroy(int) {}
-  };
-  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops, Permit> queue;
-  auto owner = std::make_shared<int>(0);
-  queue.retire(2, owner);
-  queue.collect(false, true);
-  check(!queue.deferred() && owner.use_count() == 1, "idle batch retained");
-  queue.retire(3, owner);
-  queue.collect(false, true);
-  check(queue.deferred() && owner.use_count() == 2, "busy batch retired");
-  queue.retire(1, owner);
-  failed([&] { queue.collect(false, true); });
-  check(queue.deferred() && owner.use_count() == 3, "query lost ownership");
-  queue.collect(true);
-  check(queue.drained() && !queue.deferred() && owner.use_count() == 1,
-        "stream wait did not retire deferred batches");
-}
-
-void sealed_before_marker_failure() {
-  struct Marker {};
-  struct Counts {
-    int created = 0, records = 0, polls = 0, waits = 0, destroyed = 0;
-    bool complete = false;
-  };
-  struct Ops {
-    Counts& c;
-    bool fail_create;
-    int create() {
-      if (++c.created == 2 && fail_create) throw Marker{};
-      return c.created;
-    }
-    void record(int event, int) {
-      ++c.records;
-      if (event == 2) throw Marker{};
-    }
-    bool ready(int event) {
-      check(event == 1, "queried unrecorded event");
-      ++c.polls;
-      return c.complete;
-    }
-    void wait(int event) {
-      check(event == 1, "waited on unrecorded event");
-      ++c.waits;
-    }
-    void destroy(int event) {
-      check(event == 1 || (event == 2 && !fail_create), "invalid destroy");
-      check(!(c.destroyed & event), "repeated destroy");
-      c.destroyed |= event;
-    }
-  };
-  auto expect_marker = [](auto operation) {
-    try {
-      operation();
-    } catch (const Marker&) {
-      return;
-    }
-    throw std::runtime_error("lost marker failure");
-  };
-  for (bool create : {false, true}) {
-    for (int ready_at : {0, 1, 2}) {
-      Counts c;
-      detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops> queue(
-          Ops{c, create});
-      auto earlier = std::make_shared<int>(0);
-      auto later = std::make_shared<int>(1);
-      queue.retire(1, earlier);
-      queue.collect(false, true);
-      queue.retire(1, later);
-      for (int i = 0; i < 3; ++i) {
-        c.complete = i == ready_at;
-        expect_marker([&] { queue.collect(i == 2, true); });
-        check(earlier.use_count() == (i < ready_at ? 2 : 1) &&
-                  queue.empty() == (i >= ready_at),
-              "sealed batch did not progress");
-      }
-      expect_marker([&] { queue.retire(1, earlier); });
-      expect_marker([&] { queue.collect(true); });
-      check(!queue.drained() && later.use_count() == 2 && c.created == 2 &&
-                c.records == (create ? 1 : 2) && c.waits == (ready_at == 2) &&
-                c.polls == (ready_at == 0 ? 2 : 3) &&
-                c.destroyed == (create ? 1 : 3),
-            "failed batch retried or released");
-    }
-  }
 }
 
 void empty_handle() {
@@ -547,6 +294,7 @@ void user_context(ExecutionContext ctx, int devices) {
             create(&owner, 0, 0) == CUDA_SUCCESS && owner != primary,
         "create user context");
   check(!r::CurrentGraphContext(ctx.stream).valid(), "accepted foreign stream");
+  rejected([&] { CompletionQueue foreign(ctx); });
   check(r::StreamCreate(&ctx.stream) == r::kSuccess, "user context stream");
   auto verify = [&] {
     CUcontext active{};
@@ -588,6 +336,14 @@ void user_context(ExecutionContext ctx, int devices) {
   }
   {
     CompletionQueue queue(ctx);
+    bool invoked = false;
+    std::async(std::launch::async, [&] {
+      check(select(primary) == CUDA_SUCCESS, "select foreign context");
+      rejected([&] { queue.submit({}, [&] { invoked = true; }); });
+      check(select(owner) == CUDA_SUCCESS, "select queue context");
+      queue.poll();
+    }).get();
+    check(!invoked, "foreign queue callback ran");
     verify();
     auto scratch = ctx.workspace(256);
     verify();
@@ -974,25 +730,25 @@ void graphs(ExecutionContext ctx) {
 #endif
 }  // namespace
 
-int main() {
-  batched_cleanup();
-  deferred_checkpoint();
-  sealed_before_marker_failure();
-  empty_handle();
-  if (DeviceEnabled<Device::Type::kCpu>::value) {
+int main(int argc, char** argv) {
+  const auto type = r::generated_detail::kDefaultDeviceType;
+  if (type == Device::Type::kCpu ||
+      (argc == 2 && std::strcmp(argv[1], "--host") == 0)) {
+    empty_handle();
     destroy_in_callback();
     submissions({Device{}, nullptr, 1}, 1);
-  }
-  const auto type = r::generated_detail::kDefaultDeviceType;
-  if (type == Device::Type::kCpu) return 0;
-  int devices = 0;
-  if (r::GetDeviceCount(type, &devices) != r::kSuccess || devices < 1) {
-    std::puts("completion accelerator tests skipped: no device");
     return 0;
   }
+  int devices;
+  if (int status = test::ProbeDevices(type, devices)) return status;
   DeviceGuard guard(type, 0, true);
   ExecutionContext ctx{Device(type), nullptr, 1};
   check(r::StreamCreate(&ctx.stream) == r::kSuccess, "create stream");
+  if (devices > 1 && r::GetExtensionCapabilities().stream_context) {
+    auto foreign = ctx;
+    foreign.device = Device(type, 1);
+    rejected([&] { CompletionQueue wrong(foreign); });
+  }
   submissions(ctx, devices);
   destructor_reentry(ctx);
 #ifdef WITH_NVIDIA
