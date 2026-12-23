@@ -5,6 +5,7 @@
 #include <mutex>
 #include <new>
 #include <unordered_map>
+#include <utility>
 
 #include "native/cuda/hygon/runtime_.h"
 
@@ -59,13 +60,30 @@ struct GraphReplay : Hygon {
   // DTK 26.04 can report a completed graph while its final D2D copy still
   // contains stale data, even without a preceding wait. Close each batch
   // with a device marker before observing completion. No host wait is added.
+  // Only a successful native stream synchronization can make a tail
+  // reusable. A concurrent observer uses its own event while this one is
+  // checked out. SDK-created streams have no RT lifetime to attach it to.
+  struct Tail {
+    unsigned long long id = 0;
+    Event event = nullptr;
+  };
   static Error RecordTail(Stream stream) {
+    return RecordTailImpl(stream, nullptr);
+  }
+
+  static Error RecordTailImpl(Stream stream, Event* reusable) {
     auto status = CheckMarker(stream);
     if (status != kSuccess) return status;
-    Event tail = nullptr;
-    status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
-    if (status != kSuccess) return status;
+    Event tail = reusable ? std::exchange(*reusable, nullptr) : nullptr;
+    if (!tail) {
+      status = cudaEventCreateWithFlags(&tail, cudaEventDisableTiming);
+      if (status != kSuccess) return status;
+    }
     status = cudaEventRecord(tail, stream);
+    if (status == kSuccess && reusable) {
+      *reusable = tail;
+      return status;
+    }
     const auto cleanup = cudaEventDestroy(tail);
     return status == kSuccess ? cleanup : status;
   }
@@ -73,17 +91,19 @@ struct GraphReplay : Hygon {
   // On DTK, popping the context can leave the runtime device changed
   // even when the driver stack has an explicit parent. Restore both.
   static Error RecordOwnedTail(const ContextDriver& d, Stream stream,
-                               CUcontext owner, int implicit_device) {
+                               CUcontext owner, int implicit_device,
+                               Event* reuse) {
     CUcontext current = nullptr;
     auto result = d.current(&current);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
-    if (current == owner) return RecordTail(stream);
+    if (current == owner) return RecordTailImpl(stream, reuse);
     int device = 0;
     const auto saved = cudaGetDevice(&device);
     if (saved != kSuccess) return saved;
     // An empty driver stack on the same device already selects the
     // primary context verified at launch. No stack mutation is needed.
-    if (!current && device == implicit_device) return RecordTail(stream);
+    if (!current && device == implicit_device)
+      return RecordTailImpl(stream, reuse);
     result = d.push(owner);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
     const auto status = RecordTail(stream);
@@ -291,6 +311,7 @@ struct GraphReplay : Hygon {
       std::mutex mutex;
       std::list<Retry> spare;
       std::unordered_map<Stream, Batch> streams;
+      std::unordered_map<Stream, Tail> owned;
       std::array<std::size_t, kSlots> counts{};
       std::atomic<Mask> devices{0};
 
@@ -409,7 +430,36 @@ struct GraphReplay : Hygon {
     return kSuccess;
   }
 
-  static Error SealGraphs(Stream stream) {
+  static void TrackStream(Stream stream) {
+    auto* pending = GraphBatches();
+    if (!pending) return;
+    unsigned long long id;
+    if (cudaStreamGetId(stream, &id) != kSuccess) return;
+    auto& shard = pending->For(stream);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    try {
+      shard.owned.emplace(stream, Tail{id, nullptr});
+    } catch (const std::bad_alloc&) {
+      // Registration is optional. Fall back to a fresh marker per batch.
+    }
+  }
+
+  static Error ReleaseStream(Stream stream) {
+    auto* pending = GraphBatches();
+    if (!pending) return kSuccess;
+    auto& shard = pending->For(stream);
+    Event event = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      auto it = shard.owned.find(stream);
+      if (it == shard.owned.end()) return kSuccess;
+      event = it->second.event;
+      shard.owned.erase(it);
+    }
+    return event ? cudaEventDestroy(event) : kSuccess;
+  }
+
+  static Error SealGraphs(Stream stream, Tail* borrowed = nullptr) {
     if (!stream || stream == cudaStreamLegacy)
       return SealDevice(Scope::kDefault);
     const auto retry = RetryMarkers(Scope::kStream, stream);
@@ -426,10 +476,22 @@ struct GraphReplay : Hygon {
     const auto& d = Driver();
     const auto result = d.owner(stream, &owner);
     if (result != CUDA_SUCCESS) return static_cast<Error>(result);
-    const auto status =
-        owner == it->second.context
-            ? RecordOwnedTail(d, stream, owner, it->second.implicit_device)
-            : kSuccess;
+    Error status = kSuccess;
+    if (owner == it->second.context) {
+      Tail* slot = nullptr;
+      if (borrowed) {
+        auto cached = shard.owned.find(stream);
+        // A native owner may destroy a stream and reuse its address.
+        if (cached != shard.owned.end() &&
+            cudaStreamGetId(stream, &borrowed->id) == kSuccess &&
+            cached->second.id == borrowed->id)
+          slot = &cached->second;
+      }
+      status = RecordOwnedTail(d, stream, owner, it->second.implicit_device,
+                               slot ? &slot->event : nullptr);
+      if (status == kSuccess && slot)
+        borrowed->event = std::exchange(slot->event, nullptr);
+    }
     if (status == kSuccess) {
       shard.Complete(it->second);
       shard.streams.erase(it);
@@ -550,14 +612,43 @@ Hygon::Error Hygon::Memcpy(void* dst, const void* src, std::size_t bytes,
   return cudaMemcpy(dst, src, bytes, kind);
 }
 
+Hygon::Error Hygon::StreamCreate(Stream* out) {
+  const auto status = cudaStreamCreate(out);
+  if (status == kSuccess) GraphReplay::TrackStream(*out);
+  return status;
+}
+
+Hygon::Error Hygon::StreamCreateWithPriority(Stream* out, int priority) {
+  const auto status =
+      cudaStreamCreateWithPriority(out, cudaStreamDefault, priority);
+  if (status == kSuccess) GraphReplay::TrackStream(*out);
+  return status;
+}
+
 Hygon::Error Hygon::StreamDestroy(Stream stream) {
-  const auto status = GraphReplay::SealGraphs(stream);
+  auto status = GraphReplay::SealGraphs(stream);
+  if (status == kSuccess) status = GraphReplay::ReleaseStream(stream);
   return status == kSuccess ? cudaStreamDestroy(stream) : status;
 }
 
 Hygon::Error Hygon::StreamSynchronize(Stream stream) {
-  const auto status = GraphReplay::SealGraphs(stream);
-  return status == kSuccess ? cudaStreamSynchronize(stream) : status;
+  GraphReplay::Tail tail;
+  auto status = GraphReplay::SealGraphs(stream, &tail);
+  if (status != kSuccess) return status;
+  status = cudaStreamSynchronize(stream);
+  if (!tail.event) return status;
+  if (status == kSuccess) {
+    auto& shard = GraphReplay::GraphBatches()->For(stream);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.owned.find(stream);
+    if (it != shard.owned.end() && it->second.id == tail.id &&
+        !it->second.event) {
+      it->second.event = tail.event;
+      return kSuccess;
+    }
+  }
+  const auto cleanup = cudaEventDestroy(tail.event);
+  return status == kSuccess ? cleanup : status;
 }
 
 Hygon::Error Hygon::RecordEventImpl(Event event, Stream stream) {

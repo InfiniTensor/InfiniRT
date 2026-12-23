@@ -73,6 +73,13 @@ submission failures. Do not retry a failed operation on a second path.
 even for submissions with empty resource lists or callbacks that threw after
 enqueuing work. Keep ordinary queue operations outside graph capture.
 
+Ordinary `submit` calls can share a checkpoint. If later work needs a
+signal from an earlier owner's deleter, call `poll()` **before** enqueuing
+that work to seal the earlier batch, or use `submit_async` for the earlier
+submission. Otherwise the checkpoint may follow the work waiting for the
+signal. Sealing alone does not release owners. Keep polling for completion
+or drain the queue while the dependent work is pending.
+
 Batch and retained byte thresholds trigger collection and can block. Regions
 of the same allocation count once per submission at the full retained size.
 Separate imports count independently. One large submission can exceed the
@@ -228,7 +235,7 @@ done.release();
   may run on the observing thread. `release()` drops only this reference.
   The queue retains pending work even when every external handle is gone.
   Call `poll()` or `drain()` to reclaim discarded work and queue entries.
-  There is no background worker. If enqueueing or recording the event fails,
+  No worker polls events for you. If enqueueing or recording the event fails,
   drain the queue before reusing resources. Never repeat a partial submission.
   The queue records any missing submission marker before accepting a new
   callback. A failed marker retry rejects that callback and keeps the
@@ -240,6 +247,34 @@ done.release();
   returning. A subsequent drain skips retired entries. If recording, querying
   or waiting fails, completion remains uncertain and the queue retains the
   affected resources. Destruction may quarantine them.
+
+### Device readiness and resource reclamation
+
+An event confirms device work through that checkpoint. InfiniRT publishes
+the result before dropping owners, outside the observation and transfer
+locks. An imported owner can run arbitrary code on the observing thread.
+Keep such deleters nonblocking. In particular, do not wait for later work
+that needs the observing thread to proceed.
+
+The last reference to built-in device storage can cause a synchronous free.
+The last owner of a closed multi-stream pool may need to wait for work on
+other streams. During completion observation, batch collection and graph
+retirement, InfiniRT defers these finalizers. Only the final teardown is
+deferred. Returning a block to a live pool still happens at retirement.
+On NVIDIA and Hygon a queue can lazily start a cleanup thread when it has
+native context identity. It binds the same context before cleanup. On
+other backends, or if starting or binding that thread fails, cleanup stays
+with the queue until a successful drain or destruction.
+
+Keep the queue, streams and contexts alive until all observers return.
+Then drain the queue before destroying streams or contexts. A concurrent
+drain may finish before an observer hands off its resources. Drain
+periodically to release deferred memory. Drain processes device
+checkpoints and independent owners before
+finishing physical reclamation. Do not make unrelated work wait for the
+drain or queue destructor that must reclaim its resources. On a failed
+wait, collection switches to polling, keeps the failed item and returns
+the first error for retry without resubmission.
 
 ## Graph replay and retirement
 

@@ -114,9 +114,7 @@ struct Runtime<Device::Type::kHygon>
   static Error DeviceGetStreamPriorityRange(int* least, int* greatest) {
     return cudaDeviceGetStreamPriorityRange(least, greatest);
   }
-  static Error StreamCreateWithPriority(Stream* out, int priority) {
-    return cudaStreamCreateWithPriority(out, cudaStreamDefault, priority);
-  }
+  static Error StreamCreateWithPriority(Stream* out, int priority);
   static Error StreamGetPriority(Stream stream, int* priority) {
     return cudaStreamGetPriority(stream, priority);
   }
@@ -254,9 +252,7 @@ struct Runtime<Device::Type::kHygon>
     return cudaMemsetAsync(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto StreamCreate = [](auto&&... args) {
-    return cudaStreamCreate(std::forward<decltype(args)>(args)...);
-  };
+  static Error StreamCreate(Stream* out);
 
   static Error StreamDestroy(Stream stream);
 

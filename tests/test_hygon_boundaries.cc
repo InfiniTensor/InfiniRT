@@ -28,6 +28,8 @@ namespace r = infini::rt::runtime;
 // A wrong batch table often returns correct bytes by chance.
 thread_local int records = 0;
 thread_local int launches = 0;
+thread_local int tail_creates = 0;
+thread_local int event_destroys = 0;
 thread_local bool fail_record = false;
 thread_local CUcontext last_context = nullptr;
 }  // namespace
@@ -39,6 +41,25 @@ extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t exec,
   CHECK(launch);
   ++launches;
   return launch(exec, stream);
+}
+
+extern "C" cudaError_t cudaEventCreateWithFlags(cudaEvent_t* event,
+                                                unsigned flags) {
+  static auto create = reinterpret_cast<decltype(&cudaEventCreateWithFlags)>(
+      dlsym(RTLD_NEXT, "cudaEventCreateWithFlags"));
+  CHECK(create);
+  const auto status = create(event, flags);
+  if (status == cudaSuccess && (flags & cudaEventDisableTiming)) ++tail_creates;
+  return status;
+}
+
+extern "C" cudaError_t cudaEventDestroy(cudaEvent_t event) {
+  static auto destroy = reinterpret_cast<decltype(&cudaEventDestroy)>(
+      dlsym(RTLD_NEXT, "cudaEventDestroy"));
+  CHECK(destroy);
+  const auto status = destroy(event);
+  if (status == cudaSuccess) ++event_destroys;
+  return status;
 }
 
 extern "C" cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
@@ -92,6 +113,7 @@ struct CopyGraph {
 
 void plugin_boundaries(unsigned flags) {
   CopyGraph copy(flags);
+  tail_creates = event_destroys = 0;
   for (int i = 1; i <= 128; ++i) {
     OK(r::MemsetAsync(copy.src, i, copy.bytes.size(), copy.stream));
     records = 0;
@@ -103,7 +125,36 @@ void plugin_boundaries(unsigned flags) {
       OK(plugin_sync(copy.stream));
     }
     CHECK(records == 1);
+    // An SDK-created stream may disappear without an RT destroy call.
+    CHECK(tail_creates == i && event_destroys == i);
     copy.verify(i);
+  }
+}
+
+void replay_tail_reuse() {
+  CopyGraph copy(cudaStreamDefault);
+  for (bool inject : {false, true}) {
+    tail_creates = event_destroys = records = launches = 0;
+    r::Stream stream{};
+    OK(r::StreamCreate(&stream));
+    for (int i = 1; i <= 32; ++i) {
+      OK(r::MemsetAsync(copy.src, i, copy.bytes.size(), stream));
+      OK(r::GraphLaunch(copy.exec, stream));
+      if (inject && i == 16) {
+        fail_record = true;
+        CHECK(r::StreamSynchronize(stream) == cudaErrorMemoryAllocation);
+        CHECK(!fail_record && records == i - 1 && launches == i);
+      }
+      OK(r::StreamSynchronize(stream));
+      CHECK(records == i && launches == i);
+      // A failed marker may invalidate the event. Recovery must not
+      // resubmit the graph or leak either the original or its replacement.
+      if (!inject) CHECK(tail_creates == 1 && event_destroys == 0);
+      copy.verify(i);
+    }
+    OK(r::StreamDestroy(stream));
+    CHECK(tail_creates == event_destroys);
+    if (!inject) CHECK(event_destroys == 1);
   }
 }
 
@@ -247,6 +298,7 @@ int main() {
   OK(r::SetDevice(0));
   plugin_boundaries(cudaStreamDefault);
   plugin_boundaries(cudaStreamNonBlocking);
+  replay_tail_reuse();
   saved_record();
   retry_primary();
   retry_context();

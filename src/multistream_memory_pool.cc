@@ -16,6 +16,7 @@
 #include "device_scope.h"
 #include "explicit_stream.h"
 #include "extension_capabilities.h"
+#include "reclamation.h"
 #include "stream_dependency.h"
 
 namespace infini::rt {
@@ -34,16 +35,51 @@ struct MultiStreamMemoryPool::State {
   std::shared_ptr<Cache> cache;
 };
 
-struct MultiStreamMemoryPool::State::Cache {
+struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
   // Stable nodes in blocks and bins let a final owner retire without
   // allocating memory, touching the SDK, or waiting for the device.
   struct Block;
   struct Lane {
     Block* head = nullptr;
+    // Includes live blocks and blocks detached by an in-flight drain.
+    std::size_t owners = 0;
   };
-  using Bin = std::map<Stream, Lane>;
+  struct Bin {
+    // Keep the common single-stream case in the bin. Never move a lane:
+    // live blocks and detached drain lists both point into it.
+    Stream primary{};
+    Lane first;
+    std::map<Stream, Lane> extra;
+
+    Lane* find(Stream stream) {
+      if (first.owners && primary == stream) return &first;
+      auto it = extra.find(stream);
+      return it == extra.end() ? nullptr : &it->second;
+    }
+
+    Lane* retain(Stream stream) {
+      auto* lane = find(stream);
+      if (!lane) {
+        if (!first.owners) {
+          primary = stream;
+          lane = &first;
+        } else {
+          lane = &extra[stream];
+        }
+      }
+      ++lane->owners;
+      return lane;
+    }
+
+    void drop(Stream stream, Lane* lane) {
+      if (!--lane->owners && lane != &first) extra.erase(stream);
+    }
+
+    bool empty() const { return !first.owners && extra.empty(); }
+  };
   struct Block {
     std::byte* ptr;
+    std::size_t size;
     Bin* bin;
     Lane* lane;
     Stream primary;
@@ -86,16 +122,53 @@ struct MultiStreamMemoryPool::State::Cache {
 
   // Validate every source before changing stream order. On any failure the
   // old ownership remains intact, so a retry can safely repeat the joins.
-  void join(Block& block, Stream target, Lane& lane) {
+  void join(Block& block, Stream target) {
     if (block.primary != target) validate(block.primary);
     for (auto reader : block.readers)
       if (reader != target) validate(reader);
     detail::OrderAfter(target, block.primary, caps.stream_query);
     for (auto reader : block.readers)
       detail::OrderAfter(target, reader, caps.stream_query);
+    auto& bin = *block.bin;
+    if (block.primary != target) {
+      if (block.lane == &bin.first && bin.first.owners == 1 &&
+          bin.extra.empty()) {
+        bin.primary = target;
+        if (!block.live) bin.first.head = block.next;
+      } else {
+        // Establish the destination before detaching the source. Growth
+        // may throw, but the old lane remains available for retry.
+        auto* lane = bin.retain(target);
+        if (!block.live) block.lane->head = block.next;
+        bin.drop(block.primary, block.lane);
+        block.lane = lane;
+      }
+      block.primary = target;
+    } else if (!block.live) {
+      block.lane->head = block.next;
+    }
     block.readers.clear();
-    block.primary = target;
-    block.lane = &lane;
+  }
+
+  Block* transferable(Lane& lane) {
+    auto* head = lane.head;
+#ifdef WITH_ASCEND
+    // ACL cannot prove visibility with a stream query. Keep one block
+    // local to each active stream until trim or allocation pressure.
+    if (head && !head->next) {
+      validate(head->primary);
+      return nullptr;
+    }
+#endif
+    return head;
+  }
+
+  Block* available(Bin& bin, Stream stream) {
+    if (auto* lane = bin.find(stream); lane && lane->head) return lane->head;
+    if (auto* block = transferable(bin.first)) return block;
+    for (auto& entry : bin.extra)
+      if (auto* block = transferable(entry.second)) return block;
+    return nullptr;
   }
 
   std::byte* checkout(std::size_t bytes, Stream stream, bool shared) {
@@ -115,45 +188,40 @@ struct MultiStreamMemoryPool::State::Cache {
     std::unique_lock<std::mutex> lock(mutex);
     validate(stream);
     const auto size = ReusableMemoryPool::bucket_size_(bytes);
-    auto& bin = bins[size];
-    auto& target = bin[stream];
-    Lane* source = &target;
-    if (!source->head) {
-      for (auto& entry : bin)
-        if (entry.second.head) {
-#ifdef WITH_ASCEND
-          // ACL cannot prove visibility with a stream query. Keep one
-          // block local to each active stream instead of bouncing it
-          // through an event on every handoff. Excess blocks can move,
-          // and trim or allocation pressure drains the whole idle set.
-          if (!entry.second.head->next) {
-            validate(entry.first);
-            continue;
-          }
-#endif
-          source = &entry.second;
-          break;
-        }
-    }
-    if (auto* block = source->head) {
-      join(*block, stream, target);
-      source->head = block->next;
-      block->next = nullptr;
-      block->live = true;
-      block->shared = shared;
-      return block->ptr;
+    auto bin = bins.find(size);
+    if (bin != bins.end()) {
+      if (auto* block = available(bin->second, stream)) {
+        if (block->primary == stream && block->readers.empty())
+          block->lane->head = block->next;
+        else
+          join(*block, stream);
+        block->next = nullptr;
+        block->live = true;
+        block->shared = shared;
+        return block->ptr;
+      }
     }
 
     // Growth may reclaim idle blocks and wait for device work. A concurrent
     // trim can clear the empty bins, so look up the lane again afterwards.
     lock.unlock();
     auto* data = pool.allocate_on_stream(bytes, stream, [this] { drain(); });
+    Lane* reserved = nullptr;
     try {
       lock.lock();
       auto& current = bins[size];
+      reserved = current.retain(stream);
       blocks.emplace(data,
-                     Block{data, &current, &current[stream], stream, shared});
+                     Block{data, size, &current, reserved, stream, shared});
     } catch (...) {
+      if (lock.owns_lock()) {
+        auto it = bins.find(size);
+        if (it != bins.end()) {
+          if (reserved) it->second.drop(stream, reserved);
+          if (it->second.empty()) bins.erase(it);
+        }
+        lock.unlock();
+      }
       pool.deallocate(data);
       throw;
     }
@@ -170,7 +238,7 @@ struct MultiStreamMemoryPool::State::Cache {
     auto& block = find(ptr);
     validate(stream);
     if (exclusive) {
-      join(block, stream, (*block.bin)[stream]);
+      join(block, stream);
     } else if (block.primary != stream &&
                std::find(block.readers.begin(), block.readers.end(), stream) ==
                    block.readers.end()) {
@@ -244,16 +312,17 @@ struct MultiStreamMemoryPool::State::Cache {
     }
     dirty = false;
     Block* pending = nullptr;
-    for (auto& bin : bins) {
-      for (auto& entry : bin.second) {
-        auto& head = entry.second.head;
-        while (head) {
-          auto* block = head;
-          head = block->next;
-          block->next = pending;
-          pending = block;
-        }
+    auto detach = [&](Lane& lane) {
+      while (lane.head) {
+        auto* block = lane.head;
+        lane.head = block->next;
+        block->next = pending;
+        pending = block;
       }
+    };
+    for (auto& bin : bins) {
+      detach(bin.second.first);
+      for (auto& entry : bin.second.extra) detach(entry.second);
     }
     try {
       if (!checkpoints.empty()) {
@@ -264,10 +333,11 @@ struct MultiStreamMemoryPool::State::Cache {
       while (pending) {
         auto* ptr = pending->ptr;
         pool.deallocate(ptr);
+        pending->bin->drop(pending->primary, pending->lane);
+        if (pending->bin->empty()) bins.erase(pending->size);
         pending = pending->next;
         blocks.erase(ptr);
       }
-      if (blocks.empty()) bins.clear();
     } catch (...) {
       // Restore reuse without allocating. Keep unfinished events for retry.
       // Every subsequent release, including during the wait, sets dirty.
@@ -283,6 +353,13 @@ struct MultiStreamMemoryPool::State::Cache {
   }
 
   static void dispose(Cache* state) noexcept {
+    state->destroy = reclaim;
+    if (!detail::Reclaimer::Scope::defer(state, state->pool.device()))
+      reclaim(state);
+  }
+
+  static void reclaim(detail::ReclaimNode* node) noexcept {
+    auto* state = static_cast<Cache*>(node);
     try {
       auto device = state->pool.device();
       detail::PoolCleanupScope guard(device, state->context);

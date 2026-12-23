@@ -31,7 +31,7 @@ constexpr Error injected_error = static_cast<Error>(
 thread_local bool pending = false, fail_destroy = false, fail_query = false;
 thread_local bool fail_wait = false, fail_create = false, fail_record = false;
 thread_local int frees = 0, streams_destroyed = 0, events_destroyed = 0;
-thread_local int record_attempts = 0;
+thread_local int record_attempts = 0, wait_attempts = 0, query_attempts = 0;
 std::atomic<bool> hold_wait{false}, entered_wait{false};
 }  // namespace
 
@@ -67,6 +67,7 @@ Error EventSynchronize(Event event) {
     return static_cast<Error>(
         Runtime<Device::Type::kCpu>::EventSynchronize(event));
 #endif
+  ++wait_attempts;
   if (std::exchange(fail_wait, false)) return injected_error;
   if (hold_wait.load()) {
     entered_wait.store(true);
@@ -83,6 +84,7 @@ Error EventQuery(Event event) {
   if (runtime_device_type() == Device::Type::kCpu)
     return static_cast<Error>(Runtime<Device::Type::kCpu>::EventQuery(event));
 #endif
+  ++query_attempts;
   if (pending) return Backend::kEventNotReady;
   if (std::exchange(fail_query, false)) return injected_error;
   return Backend::EventQuery(reinterpret_cast<Backend::Event>(event));
@@ -591,6 +593,26 @@ void drain_query_failure(ExecutionContext ctx) {
   check(single.expired(), "drain query retry");
 }
 
+void drain_wait_failure(ExecutionContext ctx) {
+  CompletionQueue queue(ctx);
+  std::weak_ptr<int> first, second;
+  int runs = 0;
+  r::pending = true;
+  queue.submit_async(tracked(first), [&] { ++runs; }).release();
+  queue.submit_async(tracked(second), [&] { ++runs; }).release();
+  r::wait_attempts = r::query_attempts = 0;
+  r::fail_wait = true;
+  failed([&] { queue.drain(); });
+  r::pending = false;
+  // Both were polled before the wait. Only the second may be polled again.
+  check(r::wait_attempts == 1 && r::query_attempts == 3 && !first.expired() &&
+            !second.expired(),
+        "drain blocked or lost pending work after a wait error");
+  queue.drain();
+  check(first.expired() && second.expired() && runs == 2,
+        "drain wait retry leaked or repeated work");
+}
+
 void pool_cleanup(ExecutionContext ctx) {
   for (auto* fault : {&r::fail_create, &r::fail_record, &r::fail_wait}) {
     MultiStreamMemoryPool pool(ctx.device);
@@ -851,6 +873,7 @@ int main() {
 #ifdef __linux__
   delayed_marker(ctx);
   drain_query_failure(ctx);
+  drain_wait_failure(ctx);
   pool_cleanup(ctx);
 #endif
   if (capabilities(ctx.device).graph) {

@@ -1,5 +1,7 @@
 add_library(infinirt SHARED)
 add_library(InfiniRT::infinirt ALIAS infinirt)
+find_package(Threads REQUIRED)
+target_link_libraries(infinirt PRIVATE Threads::Threads)
 
 function(_infinirt_use_backend_runtime include_dirs link_libraries)
     add_library(InfiniRT::BackendRuntime INTERFACE IMPORTED GLOBAL)

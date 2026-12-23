@@ -49,9 +49,14 @@ std::optional<r::Error> Completion::State::finish(bool block) {
   std::unique_lock<std::mutex> transfer(ownership);
   event = nullptr;
   // External deleters can re-enter the API. Publish the completed state first.
+  auto destination = std::move(reclaimer);
   auto retired = std::move(owner);
   transfer.unlock();
   lock.unlock();
+  // Publish readiness before retiring arbitrary owners. Only built-in
+  // finalizers that can wait on later device work are handed off.
+  detail::Reclaimer::Scope retire(destination.get());
+  retired.reset();
   return cleanup;
 }
 

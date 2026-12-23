@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "device_scope.h"
+#include "reclamation.h"
 
 namespace infini::rt {
 namespace {
@@ -87,6 +88,28 @@ Layout layout(const TensorView& v) {
           v.dtype(),
           {v.strides().begin(), v.strides().end()}};
 }
+struct DeviceAllocation : detail::ReclaimNode {
+  explicit DeviceAllocation(Device d) : device(d) {}
+  Device device;
+  void* address = nullptr;
+
+  static void release(DeviceAllocation* allocation) noexcept {
+    allocation->destroy = reclaim;
+    if (!allocation->address ||
+        !detail::Reclaimer::Scope::defer(allocation, allocation->device))
+      reclaim(allocation);
+  }
+  static void reclaim(detail::ReclaimNode* node) noexcept {
+    std::unique_ptr<DeviceAllocation> allocation(
+        static_cast<DeviceAllocation*>(node));
+    if (!allocation->address) return;
+    auto d = allocation->device;
+    detail::DeviceScope guard(d.type(), d.index());
+    if (!guard.active() ||
+        runtime::Free(allocation->address) != runtime::kSuccess)
+      std::fputs("InfiniRT storage cleanup failed\n", stderr);
+  }
+};
 std::atomic<uint64_t> next_id{1};
 }  // namespace
 
@@ -141,6 +164,9 @@ Storage Storage::import(Device d, void* p, Size n, std::shared_ptr<void> owner,
 }
 Storage Storage::allocate(Device d, Size n) {
   detail::DeviceScope guard(d.type(), d.index(), true);
+  // Reserve cleanup metadata before allocating device memory.
+  std::shared_ptr<DeviceAllocation> allocation(new DeviceAllocation(d),
+                                               DeviceAllocation::release);
   void* p = nullptr;
   if (n) {
     auto e = runtime::Malloc(&p, n);
@@ -148,12 +174,8 @@ Storage Storage::allocate(Device d, Size n) {
       throw std::runtime_error("Malloc: " +
                                std::to_string(static_cast<long long>(e)));
   }
-  std::shared_ptr<void> owner(p, [d](void* data) noexcept {
-    if (!data) return;
-    detail::DeviceScope guard(d.type(), d.index());
-    if (!guard.active() || runtime::Free(data) != runtime::kSuccess)
-      std::fputs("InfiniRT storage cleanup failed\n", stderr);
-  });
+  allocation->address = p;
+  std::shared_ptr<void> owner(allocation, p);
   return Storage(
       d, p, n, std::move(owner),
       d.type() == Device::Type::kCpu ? MemoryKind::Host : MemoryKind::Device,

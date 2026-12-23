@@ -155,6 +155,7 @@ struct CompletionQueue::State {
   State(ExecutionContext c, std::size_t n, std::size_t b)
       : ctx(c), max_batches(n), max_bytes(b) {}
   ExecutionContext ctx;
+  std::shared_ptr<detail::Reclaimer> reclaimer;
   std::size_t max_batches, max_bytes;
   std::atomic_flag busy = ATOMIC_FLAG_INIT;
   bool detached = false;
@@ -199,33 +200,41 @@ struct CompletionQueue::State {
   void track(const Completion& completion, std::size_t retained,
              bool retirement = false) {
     tracked.push_back({completion, retained, retirement});
+    completion.state_->reclaimer = reclaimer;
     if (retirement) ++retirements;
     ++count;
     bytes += retained;
   }
 
   void collect(bool wait, bool force = false) {
+    detail::Reclaimer::Scope retire(reclaimer.get());
     std::exception_ptr failure;
-    r::Error status = r::kSuccess;
     auto scan = [&](bool block) {
       for (auto it = tracked.begin(); it != tracked.end();) {
+        bool confirmed = false;
         try {
           auto* checkpoint = it->completion.state_.get();
           if (checkpoint == unrecorded) record_submission();
-          auto result = checkpoint->finish(block);
+          // A later item may need the caller to retry the failed wait.
+          // Still poll independent checkpoints after the first error.
+          auto result = checkpoint->finish(block && !failure);
           if (!result) {
             // A failed submission must be sealed before any new work,
             // even behind a pending event. Otherwise FIFO waits can
             // block on a marker recorded after a later submission.
-            if (!force && !wait && !unrecorded) break;
+            if (!force && !wait && !unrecorded && !failure) break;
             ++it;
             continue;
           }
-          if (status == r::kSuccess) status = *result;
+          // A destroy error still consumes the confirmed event.
+          confirmed = true;
+          Check(*result, "destroy completion event");
         } catch (...) {
           if (!failure) failure = std::current_exception();
-          ++it;
-          continue;
+          if (!confirmed) {
+            ++it;
+            continue;
+          }
         }
         --count;
         if (it->retirement) --retirements;
@@ -260,7 +269,6 @@ struct CompletionQueue::State {
     }
     if (!wait || !failure) scan(wait);
     if (failure) std::rethrow_exception(failure);
-    Check(status, "destroy completion event");
   }
 
   bool full(std::size_t incoming) const {
@@ -309,6 +317,11 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
     throw std::invalid_argument("completion queue unavailable");
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
   state_.reset(new State{ctx, batches, bytes});
+  if (ctx.device.type() != Type::kCpu) {
+    auto native = r::CurrentGraphContext(ctx.stream);
+    native.device = ctx.device;
+    state_->reclaimer = std::make_shared<detail::Reclaimer>(native);
+  }
   state_->query_capture = r::GetExtensionCapabilities().capture_query;
 }
 void CompletionQueue::submit(Resources incoming,
@@ -378,6 +391,7 @@ void CompletionQueue::drain() {
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   require_eager(s.query_capture, s.ctx);
   s.collect(true);
+  if (s.reclaimer) s.reclaimer->drain();
 }
 CompletionQueue::State& CompletionQueue::state() const {
   if (!state_) throw std::logic_error("queue destruction in progress");
@@ -555,6 +569,7 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   if (!s.replay_stream_ready())
     throw std::logic_error("foreign or capturing graph context");
   q.queue.check();
+  detail::Reclaimer::Scope retire(q.reclaimer.get());
   Completion result = s.submitted ? last_completion() : Completion(s.ctx);
   // Once the event has completed the graph is safe to retire. Preserve
   // any destruction error on the returned handle and all replay copies.

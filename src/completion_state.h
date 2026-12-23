@@ -5,6 +5,8 @@
 #include <mutex>
 #include <optional>
 
+#include "reclamation.h"
+
 namespace infini::rt {
 
 // A checkpoint never reuses its native event for another submission.
@@ -24,6 +26,7 @@ struct Completion::State {
   std::mutex observer;
   std::mutex ownership;
   runtime::Error cleanup = runtime::kSuccess;
+  std::shared_ptr<detail::Reclaimer> reclaimer;
   std::shared_ptr<void> owner;
 };
 

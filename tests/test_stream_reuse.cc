@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -14,7 +16,35 @@
 
 #if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
 #include "../src/extension_capabilities.h"
+
+namespace {
+thread_local long outstanding = 0;
+thread_local bool deny_growth = false;
+}  // namespace
+
+void* operator new(std::size_t size) {
+  if (auto* ptr = std::malloc(size ? size : 1)) {
+    ++outstanding;
+    return ptr;
+  }
+  throw std::bad_alloc();
+}
+void operator delete(void* ptr) noexcept {
+  if (ptr) --outstanding;
+  std::free(ptr);
+}
+void operator delete(void* ptr, std::size_t) noexcept {
+  ::operator delete(ptr);
+}
+
 namespace infini::rt::runtime {
+Error Malloc(void** ptr, std::size_t size) {
+  using Backend = generated_detail::DefaultErrorRuntime;
+  if (!deny_growth) return Backend::Malloc(ptr, size);
+  *ptr = nullptr;
+  return Backend::kErrorMemoryAllocation;
+}
+
 thread_local bool probe_context = false;
 thread_local long long probe_status = 0;
 ExtensionCapabilities GetExtensionCapabilities() {
@@ -192,6 +222,29 @@ void concurrent(Device device, r::Stream a, r::Stream b) {
 }
 
 #if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
+void failed_growth() {
+  MultiStreamMemoryPool pool(Device{});
+  auto* live = pool.allocate(1, nullptr);
+  deny_growth = true;
+  auto fail = [&](std::size_t i) {
+    try {
+      pool.allocate((256u << 20) + i * 256, nullptr);
+    } catch (const std::runtime_error&) {
+      return;
+    }
+    throw std::runtime_error("injected allocation failure ignored");
+  };
+  fail(1);
+  pool.trim();
+  const auto baseline = outstanding;
+  for (std::size_t i = 2; i <= 257; ++i) fail(i);
+  deny_growth = false;
+  check(outstanding == baseline, "failed growth retained empty bins");
+  pool.trim();
+  check(outstanding == baseline, "trim retained empty bins");
+  pool.release(live);
+}
+
 void invalid_context() {
   for (auto status : {0, 801}) {
     r::probe_context = true;
@@ -252,6 +305,27 @@ void expect_waits(
   r::trace.edges.clear();
 }
 #endif
+
+void lane_lifetime(Device device, r::Stream a, r::Stream b, r::Stream c) {
+  MultiStreamMemoryPool pool(device);
+  auto* first = pool.allocate(bytes, a);
+  auto* other = pool.allocate(bytes, b);
+  pool.release(first);
+  pool.trim();
+  // An empty inline slot must not shadow an existing secondary lane.
+  auto* second = pool.allocate(bytes, b);
+  auto* third = pool.allocate(bytes, c);
+  pool.release(second);
+  pool.release(other);
+  check(pool.allocate(bytes, b) == other, "split same-stream free list");
+  pool.acquire(third, b);
+  pool.release(third);
+  check(pool.allocate(bytes, b) == third, "lost migrated block");
+  pool.acquire(other, a);
+  pool.release(other);
+  pool.release(third);
+  pool.trim();
+}
 
 void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
   auto left = Storage::allocate(device, bytes);
@@ -399,6 +473,7 @@ int main() {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
 #if defined(__linux__) && defined(WITH_CPU) && !defined(INFINI_RT_HAS_GRAPH_API)
     invalid_context();
+    failed_growth();
 #endif
     ownership(Device{}, nullptr);
     owner_outlives_pool(Device{}, nullptr);
@@ -421,6 +496,7 @@ int main() {
     release_during_drain(device, a, b, true);
 #endif
 #endif
+  lane_lifetime(device, a, b, c);
   dependencies(device, a, b, c);
 #ifdef WITH_ASCEND
   pending_writes(device, a, b);

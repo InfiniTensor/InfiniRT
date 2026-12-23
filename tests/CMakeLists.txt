@@ -111,6 +111,15 @@ if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(WITH_NVIDIA)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET CUDA::cuda_driver)
+        add_infini_rt_test(test_nvidia_reclaim test_nvidia_reclaim.cc)
+        target_link_libraries(test_nvidia_reclaim PRIVATE CUDA::cuda_driver
+                              CUDA::cudart Threads::Threads)
+        set_target_properties(test_nvidia_reclaim PROPERTIES ENABLE_EXPORTS ON)
+        set_tests_properties(test_nvidia_reclaim PROPERTIES TIMEOUT 60
+            SKIP_RETURN_CODE 77
+            FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
+    endif()
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_infini_rt_test(test_pool_retry test_pool_retry.cc)
         set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
