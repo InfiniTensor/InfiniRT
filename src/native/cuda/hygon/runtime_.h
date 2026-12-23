@@ -63,7 +63,13 @@ struct Runtime<Device::Type::kHygon>
   static constexpr auto kDevAttrMaxSharedMemoryPerBlockOptin =
       cudaDevAttrMaxSharedMemoryPerBlockOptin;
 
-  static Error DeviceSynchronize();
+ private:
+  static Error DeviceSynchronizeImpl();
+
+ public:
+  static constexpr auto DeviceSynchronize = []() {
+    return DeviceSynchronizeImpl();
+  };
 
   static bool SupportsHostAllocation() { return true; }
   static bool SupportsAsyncAllocation(Error* status = nullptr) {
@@ -234,8 +240,12 @@ struct Runtime<Device::Type::kHygon>
     return cudaMemGetInfo(std::forward<decltype(args)>(args)...);
   };
 
-  static Error Memcpy(void* dst, const void* src, std::size_t bytes,
-                      cudaMemcpyKind kind);
+ private:
+  static Error MemcpyImpl(void* dst, const void* src, std::size_t bytes,
+                          cudaMemcpyKind kind);
+
+ public:
+  static constexpr auto Memcpy = &MemcpyImpl;
 
   static constexpr auto MemcpyAsync = [](auto&&... args) {
     return cudaMemcpyAsync(std::forward<decltype(args)>(args)...);
@@ -255,11 +265,29 @@ struct Runtime<Device::Type::kHygon>
     return cudaMemsetAsync(std::forward<decltype(args)>(args)...);
   };
 
-  static Error StreamCreate(Stream* out);
+ private:
+  static Error StreamCreateImpl(Stream* out);
 
-  static Error StreamDestroy(Stream stream);
+ public:
+  static constexpr auto StreamCreate = [](Stream* out) {
+    return StreamCreateImpl(out);
+  };
 
-  static Error StreamSynchronize(Stream stream);
+ private:
+  static Error StreamDestroyImpl(Stream stream);
+
+ public:
+  static constexpr auto StreamDestroy = [](Stream stream) {
+    return StreamDestroyImpl(stream);
+  };
+
+ private:
+  static Error StreamSynchronizeImpl(Stream stream);
+
+ public:
+  static constexpr auto StreamSynchronize = [](Stream stream) {
+    return StreamSynchronizeImpl(stream);
+  };
 
   static constexpr auto StreamWaitEvent = [](Stream stream, Event event,
                                              unsigned flags = 0) {
@@ -308,7 +336,14 @@ struct Runtime<Device::Type::kHygon>
   static constexpr auto kStreamCaptureModeRelaxed =
       cudaStreamCaptureModeRelaxed;
 
-  static Error StreamBeginCapture(Stream stream, StreamCaptureMode mode);
+ private:
+  static Error StreamBeginCaptureImpl(Stream stream, StreamCaptureMode mode);
+
+ public:
+  static constexpr auto StreamBeginCapture = [](Stream stream,
+                                                StreamCaptureMode mode) {
+    return StreamBeginCaptureImpl(stream, mode);
+  };
 
   static constexpr auto StreamEndCapture = [](auto&&... args) {
     return cudaStreamEndCapture(std::forward<decltype(args)>(args)...);
@@ -327,7 +362,13 @@ struct Runtime<Device::Type::kHygon>
     return cudaGraphExecDestroy(std::forward<decltype(args)>(args)...);
   };
 
-  static Error GraphLaunch(GraphExec exec, Stream stream);
+ private:
+  static Error GraphLaunchImpl(GraphExec exec, Stream stream);
+
+ public:
+  static constexpr auto GraphLaunch = [](GraphExec exec, Stream stream) {
+    return GraphLaunchImpl(exec, stream);
+  };
 };
 
 static_assert(Runtime<Device::Type::kHygon>::Validate());

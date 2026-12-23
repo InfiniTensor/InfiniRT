@@ -1,8 +1,10 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
+#include <infini/rt/extensions.h>
 #include <infini/rt/multistream_memory_pool.h>
 #include <infini/rt/reusable_memory_pool.h>
 
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -25,6 +27,86 @@ void rejected(F operation) {
     return;
   }
   throw std::runtime_error("expected operation to be rejected");
+}
+
+void shared_arena(Device device, r::Stream a, r::Stream b) {
+  MemoryPoolOptions o{MemoryPoolPolicy::Arena, 4096};
+  o.sharing = ArenaSharing::Shared;
+  o.device_budget_bytes = 5120;
+  MultiStreamMemoryPool first(device, o);
+  auto second = std::make_unique<MultiStreamMemoryPool>(device, o);
+  auto allocator = second->allocator(a);
+  second.reset();
+  ExecutionContext ctx{device, a, 1, allocator.get()};
+  {
+    auto active = ctx.workspace(4095);
+    auto view = active.region(32, 256);
+    first.record_use(view, b);
+    first.acquire(active, a);
+    auto imported = Storage::import(
+        device, const_cast<void*>(active.data()), 4095,
+        std::shared_ptr<void>(nullptr, [](void*) {}), active.kind());
+    rejected([&] { first.record_use(imported, b); });
+    check(first.stats().requested_bytes == 4095 && !first.stats().free_bytes);
+    try {
+      first.allocate(1, a);
+      check(false);
+    } catch (const std::bad_alloc&) {
+    }
+    check(first.stats().capacity_misses == 1 &&
+          first.stats().layout_misses == 0);
+    check(first.stats().active_bytes == 4096 &&
+          first.stats().device_reserved_bytes == 4096);
+    if (a != b) {
+      auto foreign = ctx;
+      foreign.stream = b;
+      rejected([&] { (void)foreign.workspace(256); });
+    }
+  }
+  auto stats = first.stats();
+  check(!stats.requested_bytes && stats.free_bytes == 4096 &&
+        stats.ready_bytes + stats.pending_bytes == stats.free_bytes);
+  auto* data = first.allocate(4096, b);
+  first.release(data);
+  auto conflict = o;
+  conflict.capacity_bytes = 1024;
+  rejected([&] { MultiStreamMemoryPool bad(device, conflict); });
+  conflict.sharing = ArenaSharing::Private;
+  conflict.device_budget_bytes = 0;
+  {
+    MultiStreamMemoryPool isolated(device, conflict);
+    check(first.stats().device_reserved_bytes == 5120 &&
+          isolated.stats().device_budget_bytes == 5120);
+    try {
+      MultiStreamMemoryPool overflow(device, conflict);
+      check(false);
+    } catch (const std::bad_alloc&) {
+    }
+  }
+  check(first.stats().device_reserved_bytes == 4096);
+  first.retire_stream(a);
+  if (a != b) first.retire_stream(b);
+}
+
+void parallel_arenas() {
+  constexpr int count = 8;
+  std::array<std::thread, count> threads;
+  std::array<std::shared_ptr<std::byte>, count> data;
+  MemoryPoolOptions o;
+  o.device_budget_bytes = count * 256;
+  for (int i = 0; i < count; ++i)
+    threads[i] = std::thread([&, i] {
+      MultiStreamMemoryPool p(Device{}, o);
+      data[i] = p.allocate_shared(256, nullptr);
+    });
+  for (auto& thread : threads) thread.join();
+  MultiStreamMemoryPool p(Device{});
+  check(p.stats().active_allocations == count &&
+        p.stats().device_reserved_bytes == count * 256);
+  for (int i = 0; i < count; ++i)
+    for (int j = 0; j < i; ++j) check(data[i] != data[j]);
+  data = {};
+  check(p.stats().largest_free == count * 256);
 }
 
 void cpu_deleter_reentry() {
@@ -58,7 +140,8 @@ void default_stream_rejection(Device device) {
   r::Stream stream{};
   check(r::StreamCreate(&stream) == r::kSuccess);
   {
-    MultiStreamMemoryPool pool(device);
+    MultiStreamMemoryPool pool(device,
+                               {infini::rt::MemoryPoolPolicy::OnDemand});
     auto* live = pool.allocate(256, stream);
     auto verify = [&](r::Stream special) {
       rejected([&] { CompletionQueue queue({device, special, 1}); });
@@ -157,7 +240,7 @@ void historical_stream(Device device) {
   graph_retirement({device, a, 1}, {device, b, 2}, false);
   graph_retirement({device, a, 1}, {device, b, 2}, true);
   {
-    MultiStreamMemoryPool pool(device);
+    MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, 256});
     auto* retired = pool.allocate(256, a);
     pool.release(retired);
     check(r::StreamSynchronize(a) == r::kSuccess);
@@ -241,9 +324,12 @@ void historical_stream(Device device) {
 
 int main(int argc, char** argv) {
   if (test::RunHostTests(argc, argv)) {
+    parallel_arenas();
+    shared_arena(Device{}, nullptr, nullptr);
     cpu_deleter_reentry();
     queue_handoff({Device{}, nullptr, 1});
-    MultiStreamMemoryPool pool(Device{});
+    MultiStreamMemoryPool pool(Device{},
+                               {infini::rt::MemoryPoolPolicy::OnDemand});
     auto* first = pool.allocate(1 << 20, nullptr);
     pool.release(first);
     for (int i = 0; i < 17; ++i) {
@@ -256,10 +342,28 @@ int main(int argc, char** argv) {
   }
   Device device(r::generated_detail::kDefaultDeviceType);
   if (int status = test::ProbeDevices(device.type())) return status;
+  {
+    DeviceGuard guard(device.type(), device.index(), true);
+    auto caps = r::GetExtensionCapabilities();
+    if (caps.current_context || caps.stream_context) {
+      r::Stream a{}, b{};
+      check(r::StreamCreate(&a) == r::kSuccess);
+      check(r::StreamCreate(&b) == r::kSuccess);
+      shared_arena(device, a, b);
+      check(r::StreamDestroy(b) == r::kSuccess);
+      check(r::StreamDestroy(a) == r::kSuccess);
+    }
+  }
 #if defined(cudaStreamPerThread) || defined(cudaStreamLegacy)
   default_stream_rejection(device);
 #endif
 #ifdef INFINI_RT_HAS_GRAPH_API
   historical_stream(device);
+#else
+  DeviceGuard guard(device.type(), device.index(), true);
+  r::Stream stream{};
+  check(r::StreamCreate(&stream) == r::kSuccess);
+  queue_handoff({device, stream, 1});
+  check(r::StreamDestroy(stream) == r::kSuccess);
 #endif
 }

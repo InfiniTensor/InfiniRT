@@ -18,7 +18,8 @@ void run(ExecutionContext ctx, bool pooled, Mode mode, Gate start, Gate tail) {
   Resources resources;
   void* data;
   if (pooled) {
-    MultiStreamMemoryPool pool(ctx.device);
+    MultiStreamMemoryPool pool(ctx.device,
+                               {infini::rt::MemoryPoolPolicy::OnDemand});
     auto block = pool.allocate_shared(4096, ctx.stream);
     data = block.get();
     resources.hold(std::move(block));
@@ -610,7 +611,8 @@ void pool_limit(ExecutionContext ctx, bool pinned) {
     CHECK(cudaStreamSynchronize(pool.stream()) == cudaSuccess);
     pool.deallocate(data);
   } else {
-    MultiStreamMemoryPool pool(ctx.device);
+    MultiStreamMemoryPool pool(ctx.device,
+                               {infini::rt::MemoryPoolPolicy::OnDemand});
     auto block = pool.allocate_shared(4096, ctx.stream);
     resources.hold(Storage::import(ctx.device, block.get(), 4096, block,
                                    MemoryKind::Device));
@@ -660,7 +662,8 @@ int peer(ExecutionContext ctx) {
       Resources resources;
       void* src;
       {
-        MultiStreamMemoryPool pool(Device(Device::Type::kNvidia, 1));
+        MultiStreamMemoryPool pool(Device(Device::Type::kNvidia, 1),
+                                   {infini::rt::MemoryPoolPolicy::OnDemand});
         auto block = pool.allocate_shared(4096, stream);
         src = block.get();
         allocation = src;

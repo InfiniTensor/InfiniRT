@@ -408,6 +408,10 @@ bool stress(int cards) {
 }  // namespace
 
 int main() {
+  using Legacy = infini::rt::runtime::Runtime<infini::rt::Device::Type::kHygon>;
+  [[maybe_unused]] decltype(Legacy::StreamSynchronize) sync =
+      Legacy::StreamSynchronize;
+  [[maybe_unused]] decltype(Legacy::GraphLaunch) launch = Legacy::GraphLaunch;
   auto type = Device::Type::kHygon;
   int count;
   if (int status = test::ProbeDevices(type, count)) return status;

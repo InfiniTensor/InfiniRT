@@ -13,11 +13,13 @@ check_rt() {
     printf '%s\n' "$deps" >&2
     exit 1
   fi
-  actual=$(awk '$1 == "libinfinirt.so" && $2 == "=>" {print $3}' <<<"$deps")
-  if [[ -z "$actual" || "$(realpath -e "$actual")" != "$(realpath -e "$expected/lib/libinfinirt.so")" ]]; then
-    echo "$executable loaded unexpected InfiniRT: $actual" >&2
-    exit 1
-  fi
+  actual=$("$PYTHON" -B -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from paired import mapped_runtime
+print(mapped_runtime(sys.stdin.read(), Path(sys.argv[2])))
+' "$(dirname "$0")" "$expected/lib/libinfinirt.so" <<<"$deps")
   echo "$executable uses $actual"
 }
 common=(-O3 -std=c++17 -DWITH_CPU=1 -DWITH_NVIDIA=1 -I"$CUDA_HOME/include" -L"$CUDA_HOME/lib64")

@@ -27,7 +27,7 @@ def mapped_runtime(deps, expected):
     mappings = [
         line.strip()
         for line in deps.splitlines()
-        if re.match(r"\s*libinfinirt\.so(?:\.\d+)*\s", line)
+        if re.match(r"\s*(?:/(?:.*/)?)?libinfinirt\.so(?:\.\d+)*\s", line)
     ]
     if len(mappings) != 1:
         raise RuntimeError(f"Expected one InfiniRT mapping, got {mappings}")
@@ -43,6 +43,12 @@ def mapped_runtime(deps, expected):
     if actual != expected.resolve(strict=True):
         raise RuntimeError(f"Wrong InfiniRT: {actual}, expected {expected}")
     return str(actual)
+
+
+def check_loaded(output, mapped):
+    paths = [line[8:] for line in output.splitlines() if line.startswith("RUNTIME ")]
+    if len(paths) != 1 or Path(paths[0]).resolve(strict=True) != Path(mapped):
+        raise RuntimeError(f"Expected only {mapped}, got {paths}")
 
 
 def sample(case, group, index, item):
@@ -103,9 +109,12 @@ def sample(case, group, index, item):
             deps = run(["ldd", command[0]])
             mapped = mapped_runtime(deps, rt / "libinfinirt.so")
             audit = run([command[0], "0"])
+            check_loaded(audit, mapped)
             if "16 changing-input replays passed" not in audit:
                 raise RuntimeError("replay audit missing")
         result = run(command)
+        if case in ("it", "lm"):
+            check_loaded(result, mapped)
     device = None
     for line in result.splitlines():
         if line.startswith("DEVICE "):

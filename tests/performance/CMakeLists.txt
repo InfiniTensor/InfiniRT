@@ -36,7 +36,8 @@ add_infini_rt_performance_test(perf_tensor_view_footprint
 add_infini_rt_performance_test(perf_stream_pool stream_pool_bench.cc)
 target_compile_definitions(perf_stream_pool PRIVATE INFINI_RT_BENCH_NO_COUNTERS)
 add_test(NAME perf_stream_pool_validate COMMAND perf_stream_pool 0)
-set_tests_properties(perf_stream_pool_validate PROPERTIES
+add_test(NAME perf_stream_pool_handoff_validate COMMAND perf_stream_pool 0 arena handoff)
+set_tests_properties(perf_stream_pool_validate perf_stream_pool_handoff_validate PROPERTIES
                      LABELS performance SKIP_RETURN_CODE 77)
 if(_gpu_backend_count GREATER 0)
     find_package(Threads REQUIRED)

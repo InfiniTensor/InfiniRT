@@ -46,4 +46,11 @@ class Allocator {
   virtual ~Allocator() = default;
   virtual Storage allocate(Device, std::size_t bytes) = 0;
 };
+
+// Optional capability. The ordinary Allocator ABI remains stream independent.
+// ExecutionContext checks this binding before requesting a workspace.
+class StreamBoundAllocator : public Allocator {
+ public:
+  virtual runtime::Stream allocation_stream() const noexcept = 0;
+};
 }  // namespace infini::rt

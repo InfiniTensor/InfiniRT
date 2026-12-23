@@ -1,12 +1,14 @@
 // Out-of-tree driver. Build against each framework's own SDK independently.
 #include <cuda_runtime_api.h>
 #include <infini/rt.h>
+#include <link.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef BENCH_LM
 #include "execution/graph/graph.hpp"
@@ -16,6 +18,18 @@
 #include "core/infini_runtime.h"
 #include "operators/rms_norm.h"
 #endif
+
+static void report_runtime() {
+  dl_iterate_phdr(
+      [](dl_phdr_info* item, size_t, void*) {
+        std::string_view path(item->dlpi_name);
+        auto name = path.substr(path.rfind('/') + 1);
+        if (name == "libinfinirt.so" || name.find("libinfinirt.so.") == 0)
+          std::printf("RUNTIME %s\n", item->dlpi_name);
+        return 0;
+      },
+      nullptr);
+}
 
 using Clock = std::chrono::steady_clock;
 int main(int argc, char** argv) {
@@ -89,6 +103,7 @@ int main(int argc, char** argv) {
           return 6;
 #endif
     }
+    report_runtime();
     std::puts("16 changing-input replays passed");
     return 0;
   }
@@ -123,6 +138,7 @@ int main(int argc, char** argv) {
       cudaDriverGetVersion(&driver) != cudaSuccess ||
       cudaRuntimeGetVersion(&runtime) != cudaSuccess)
     throw std::runtime_error("CUDA device metadata unavailable");
+  report_runtime();
   std::printf("DEVICE %s %d %d\n", pci, driver, runtime);
   auto us = [](auto t) {
     return std::chrono::duration<double, std::micro>(t).count();

@@ -34,10 +34,6 @@ std::size_t align_up(std::size_t size, std::size_t alignment) {
     throw std::length_error("allocator request exceeds addressable size");
   return (size + alignment - 1) / alignment * alignment;
 }
-constexpr std::size_t kMiB = 1024 * 1024;
-constexpr std::size_t kBuckets[] = {32 * 1024, 256 * 1024, kMiB,      2 * kMiB,
-                                    4 * kMiB,  8 * kMiB,   16 * kMiB, 32 * kMiB,
-                                    64 * kMiB, 128 * kMiB, 256 * kMiB};
 // Optional native policies stay in InfiniRT. Unqualified backends fail closed.
 template <class Native, class = void>
 struct AllocationPolicy {
@@ -121,18 +117,17 @@ struct Exhausted : std::runtime_error {
 
 struct ReusableMemoryPool::State : detail::ReclaimNode {
   struct Block {
-    enum class Kind { SizeClass, Large, Exact };
+    enum class Kind { Cached, Exact };
     void* ptr = nullptr;
     std::size_t size = 0;
-    Kind kind = Kind::Large;
-    std::size_t class_index = 0;
+    Kind kind = Kind::Cached;
     std::size_t pin_count = 0;
     bool in_use = false;
     std::size_t use_count = 0;
+    uint64_t generation = 0;
     uint64_t allocation_capture_generation = 0;
   };
   struct SizeClass {
-    std::size_t block_size;
     std::vector<std::shared_ptr<Block>> free_blocks;
     std::size_t block_count = 0;
 
@@ -156,7 +151,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   bool recovering_ = false;
   std::thread::id pin_owner_;
   uint64_t capture_generation_ = 0;
-  std::vector<SizeClass> size_classes_;
+  std::unordered_map<std::size_t, SizeClass> size_classes_;
   std::vector<std::shared_ptr<Block>> large_blocks_;
   std::unordered_map<void*, std::shared_ptr<Block>> all_blocks_;
   std::vector<std::shared_ptr<Block>> capture_frozen_blocks_;
@@ -164,7 +159,6 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   std::mutex mutex_;
 
   State(Device device, Growth growth) : device_(device) {
-    for (auto bytes : kBuckets) size_classes_.push_back({bytes, {}});
     if (device_.type() == Device::Type::kCount)
       throw std::invalid_argument("invalid pool device type");
     detail::DeviceScope guard{device_.type(), device_.index(), true};
@@ -193,7 +187,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     // bridge on a cold asynchronous allocation.
     if (growth == Growth::PoolStream) {
       order_consumers_ = device_.type() != Device::Type::kCpu;
-      if (device_.type() == Device::Type::kNvidia) allocation_stream_ = stream_;
+      if (device_.type() == Device::Type::kNvidia && caps.async_allocation)
+        allocation_stream_ = stream_;
     } else if (caps.async_allocation) {
       allocation_stream_ = stream_;
       order_consumers_ = true;
@@ -290,26 +285,23 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
             : 0;
     // Pinned free blocks remain reusable after their logical owners release
     // them: pinning preserves the address, not exclusive graph ownership.
-    SizeClass* cls = nullptr;
-    if (!exact) {
-      for (auto& candidate : size_classes_) {
-        if (size <= candidate.block_size) {
-          cls = &candidate;
-          break;
-        }
-      }
-    }
-    const auto kind = cls     ? Block::Kind::SizeClass
-                      : exact ? Block::Kind::Exact
-                              : Block::Kind::Large;
+    // Cache exact aligned lengths. A 33 KiB request never becomes a 256 KiB
+    // device allocation. Only explicit exact allocations use the pin list.
+    auto existing = size_classes_.find(size);
+    SizeClass* cls =
+        exact || existing == size_classes_.end() ? nullptr : &existing->second;
+    const auto kind = exact ? Block::Kind::Exact : Block::Kind::Cached;
     auto& blocks = cls ? cls->free_blocks : large_blocks_;
-    auto it = std::find_if(blocks.begin(), blocks.end(), [&](const auto& b) {
-      return !b->in_use && b->kind == kind &&
-             (exact ? b->size == size : b->size >= size);
-    });
+    auto it = cls      ? (blocks.empty() ? blocks.end() : blocks.end() - 1)
+              : !exact ? blocks.end()
+                       : std::find_if(blocks.begin(), blocks.end(),
+                                      [&](const auto& b) {
+                                        return !b->in_use && b->size == size;
+                                      });
     if (it != blocks.end()) {
       auto block = *it;
       freeze_for_capture_(block);
+      ++block->generation;
       block->allocation_capture_generation = generation;
       if (cls) blocks.erase(it);
       block->in_use = true;
@@ -318,14 +310,19 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     }
 
     auto block = std::make_shared<Block>();
-    block->size = cls ? cls->block_size : size;
+    block->size = size;
     block->kind = kind;
     block->in_use = true;
     block->use_count = 1;
     block->allocation_capture_generation = generation;
-    if (cls) {
-      block->class_index = cls - size_classes_.data();
-      cls->reserve_return_slot();
+    if (!exact) {
+      if (!cls) cls = &size_classes_[size];
+      try {
+        cls->reserve_return_slot();
+      } catch (...) {
+        if (!cls->block_count) size_classes_.erase(size);
+        throw;
+      }
       // Include in-flight allocations so concurrent misses reserve distinct
       // return slots. Size classes never move after construction.
       ++cls->block_count;
@@ -342,7 +339,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       freeze_for_capture_(block);
     } catch (...) {
       if (!lock.owns_lock()) lock.lock();
-      if (cls) --cls->block_count;
+      if (cls && !--cls->block_count) size_classes_.erase(size);
       if (block->ptr) {
         if (!cls && !large_blocks_.empty() && large_blocks_.back() == block)
           large_blocks_.pop_back();
@@ -367,8 +364,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       --block->use_count;
       return;
     }
-    if (block->kind == Block::Kind::SizeClass)
-      size_classes_[block->class_index].free_blocks.push_back(block);
+    if (block->kind == Block::Kind::Cached)
+      size_classes_.at(block->size).free_blocks.push_back(block);
     block->use_count = 0;
     block->in_use = false;
   }
@@ -378,13 +375,14 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     if (it == all_blocks_.end())
       throw std::runtime_error("Pointer not allocated by this allocator");
     auto block = it->second;
-    if (block->kind == Block::Kind::SizeClass) {
-      auto& free_blocks = size_classes_[block->class_index].free_blocks;
+    if (block->kind == Block::Kind::Cached) {
+      auto& free_blocks = size_classes_.at(block->size).free_blocks;
       free_blocks.erase(
           std::remove(free_blocks.begin(), free_blocks.end(), block),
           free_blocks.end());
     }
     block->in_use = true;
+    ++block->generation;
     ++block->use_count;
     return block->size;
   }
@@ -482,8 +480,6 @@ std::size_t ReusableMemoryPool::retained_bytes_() const noexcept {
   return state_->retained_bytes();
 }
 std::size_t ReusableMemoryPool::bucket_size_(std::size_t size) {
-  for (auto bytes : kBuckets)
-    if (size <= bytes) return bytes;
   return align_up(size, 256);
 }
 std::byte* ReusableMemoryPool::allocate(std::size_t size) {
@@ -669,36 +665,54 @@ void ReusableMemoryPool::trim() {
   // Snapshot identities, not addresses: another trim may release a block
   // and a cold allocation may already have recycled its address. Never
   // carry an iterator or a metadata lock through SDK admission or calls.
-  std::vector<std::shared_ptr<State::Block>> candidates;
+  struct Candidate {
+    std::shared_ptr<State::Block> block;
+    uint64_t generation;
+  };
+  std::vector<Candidate> candidates;
   {
     std::lock_guard<std::mutex> lock(state_->mutex_);
     auto collect = [&](const auto& blocks) {
       for (auto it = blocks.rbegin(); it != blocks.rend(); ++it)
-        if (!(*it)->pin_count && !(*it)->in_use) candidates.push_back(*it);
+        if (!(*it)->pin_count && !(*it)->in_use)
+          candidates.push_back({*it, (*it)->generation});
     };
-    for (const auto& cls : state_->size_classes_) collect(cls.free_blocks);
+    for (const auto& entry : state_->size_classes_)
+      collect(entry.second.free_blocks);
     collect(state_->large_blocks_);
   }
   std::optional<detail::PhysicalPhase> phase;
   if (!candidates.empty() && !state_->allocation_stream_ &&
       device().type() != Device::Type::kCpu)
     phase.emplace();
-  for (const auto& block : candidates) {
+  // A host Free need not fence device work. Snapshot first and reject
+  // blocks checked out again during the wait. A failed fence consumes
+  // nothing. Adaptive backing already has a multi-stream checkpoint.
+  if (!candidates.empty() && !state_->allocation_stream_ &&
+      state_->order_consumers_)
+    detail::Check(runtime::StreamSynchronize(stream()),
+                  "wait before pool free");
+  for (const auto& candidate : candidates) {
+    const auto& block = candidate.block;
     // Preflight can fail. Leave both indexes intact until we can submit.
     if (state_->query_error_)
       detail::Check(runtime::PeekAtLastError(),
                     "pending error before pool free");
     {
       std::lock_guard<std::mutex> lock(state_->mutex_);
-      if (block->pin_count || block->in_use) continue;
-      auto* cls = block->kind == State::Block::Kind::SizeClass
-                      ? &state_->size_classes_[block->class_index]
+      auto owned = state_->all_blocks_.find(block->ptr);
+      if (owned == state_->all_blocks_.end() || owned->second != block ||
+          block->generation != candidate.generation || block->pin_count ||
+          block->in_use)
+        continue;
+      auto* cls = block->kind == State::Block::Kind::Cached
+                      ? &state_->size_classes_.at(block->size)
                       : nullptr;
       auto& blocks = cls ? cls->free_blocks : state_->large_blocks_;
       auto it = std::find(blocks.rbegin(), blocks.rend(), block);
       if (it == blocks.rend()) continue;  // Claimed by a concurrent trim.
       blocks.erase(std::next(it).base());
-      if (cls) --cls->block_count;
+      if (cls && !--cls->block_count) state_->size_classes_.erase(block->size);
       state_->all_blocks_.erase(block->ptr);
     }
     state_->submit_free_(*block);

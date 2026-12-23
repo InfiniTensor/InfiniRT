@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #endif
 
+#include "../src/reclamation.h"
 #include "completion_faults.h"
 
 namespace {
@@ -307,7 +308,8 @@ void user_context(ExecutionContext ctx, int devices) {
   for (bool bind_primary : {false, true}) {
     std::shared_ptr<std::byte> data;
     {
-      MultiStreamMemoryPool pool(ctx.device);
+      MultiStreamMemoryPool pool(ctx.device,
+                                 {infini::rt::MemoryPoolPolicy::OnDemand});
       data = pool.allocate_shared(256, ctx.stream);
       check(r::MemsetAsync(data.get(), 7, 256, ctx.stream) == r::kSuccess &&
                 r::StreamSynchronize(ctx.stream) == r::kSuccess,
@@ -496,9 +498,52 @@ void drain_wait_failure(ExecutionContext ctx) {
         "drain wait retry leaked or repeated work");
 }
 
+// A physical free is waiting for a logical owner on this queue. An open
+// batch and a throwing submission have no recorded event to poll.
+void mixed_prefix(ExecutionContext ctx) {
+  auto scratch = ctx.workspace(256);
+  auto graph = CapturedGraph::capture(ctx, {}, [&] {
+    check(r::MemsetAsync(const_cast<void*>(scratch.data()), 77, 256,
+                         ctx.stream) == r::kSuccess,
+          "capture mixed batch");
+  });
+  std::promise<void> started, retired;
+  CompletionQueue queue(ctx);
+  Resources tail;
+  tail.hold(std::shared_ptr<int>(new int, [&](int* p) {
+    delete p;
+    retired.set_value();
+  }));
+  queue.submit({}, [] {});
+  int calls = 0;
+  try {
+    (void)queue.submit_async(std::move(tail), [&] {
+      ++calls;
+      graph.launch(ctx);
+      throw 42;
+    });
+  } catch (int) {
+  }
+  auto peer = std::async(std::launch::async, [&] {
+    detail::PhysicalPhase release;
+    started.set_value();
+    return retired.get_future().wait_for(2s);
+  });
+  started.get_future().wait();
+  queue.drain();
+  check(peer.get() == std::future_status::ready && calls == 1,
+        "mixed batch waited for physical reclamation");
+  unsigned char value = 0;
+  check(r::Memcpy(&value, scratch.data(), 1, r::kMemcpyDeviceToHost) ==
+                r::kSuccess &&
+            value == 77,
+        "mixed batch lost graph work");
+}
+
 void pool_cleanup(ExecutionContext ctx) {
   for (auto* fault : {&r::fail_create, &r::fail_record, &r::fail_wait}) {
-    MultiStreamMemoryPool pool(ctx.device);
+    MultiStreamMemoryPool pool(ctx.device,
+                               {infini::rt::MemoryPoolPolicy::OnDemand});
     auto* ptr = pool.allocate(256, ctx.stream);
     pool.release(ptr);
     *fault = true;
@@ -519,7 +564,8 @@ void pool_cleanup(ExecutionContext ctx) {
   for (auto fault :
        {Fault::None, Fault::Destroy, Fault::TrimDestroy, Fault::TrimWait}) {
     {
-      MultiStreamMemoryPool pool(ctx.device);
+      MultiStreamMemoryPool pool(ctx.device,
+                                 {infini::rt::MemoryPoolPolicy::OnDemand});
       auto* data = pool.allocate(256, ctx.stream);
       check(r::MemsetAsync(data, 3, 256, ctx.stream) == r::kSuccess,
             "pool work");
@@ -771,6 +817,7 @@ int main(int argc, char** argv) {
 #endif
 #endif
 #ifdef __linux__
+    mixed_prefix(ctx);
     graph_cleanup(ctx);
 #endif
   }

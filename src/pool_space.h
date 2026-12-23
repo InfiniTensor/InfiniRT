@@ -1,0 +1,339 @@
+#pragma once
+
+#include <infini/rt.h>
+#include <infini/rt/multistream_memory_pool.h>
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "direct_allocation.h"
+#include "free_extents.h"
+
+namespace infini::rt::detail {
+
+// Protected by the caller's cache mutex. No device operations here. A claim
+// removes every selected fragment from all indexes, keeping its dependencies
+// intact until the caller either confirms all waits or returns the claim.
+struct PoolSpace {
+  using Stream = runtime::Stream;
+  struct Region;
+  struct Lane;
+  struct Block {
+    Block(std::byte* data, std::size_t bytes, Region& r)
+        : ptr(data), size(bytes), region(r) {}
+    std::byte* ptr;
+    std::size_t size, requested = 0;
+    Region& region;
+    Stream primary{};
+    Lane* lane = nullptr;
+    bool shared = false, live = false, indexed = false;
+    Block *before = nullptr, *after = nullptr, *next = nullptr;
+    std::vector<Stream> readers;
+    std::mutex order;
+    std::size_t handoffs = 0;
+    std::unique_ptr<DirectAllocation> direct;
+    ExtentLink<Block> local, global;
+
+    // Only the head of a multi-fragment free run carries its aggregate
+    // length and exclusive end offset. OnDemand has no physical neighbors
+    // and uses the spare length link for its migration index instead.
+    Block* tail = nullptr;
+    std::size_t length = 0, end = 0;
+    ExtentLink<Block> by_length, by_end;
+  };
+
+  struct Lane {
+    explicit Lane(std::size_t limit) : idle(limit) {}
+    FreeExtents<Block, &Block::local> idle;
+    std::size_t owners = 0;
+  };
+
+  struct Region {
+    using Index = FreeExtents<Block, &Block::global>;
+    using Lengths = FreeExtents<Block, &Block::by_length, &Block::length>;
+    using Ends = FreeExtents<Block, &Block::by_end, &Block::end>;
+    Index ready, retired{SIZE_MAX};
+    Lengths runs;
+    Ends ends;
+    FreeExtents<Block, &Block::by_length> movable{SIZE_MAX};
+    std::unordered_map<Stream, Lane> lanes;
+    std::byte* base = nullptr;
+    std::size_t limit = SIZE_MAX;
+    // Count each idle fragment once, independent of its secondary indexes.
+    std::size_t ready_bytes = 0, pending_bytes = 0;
+    bool keep_local = false;
+
+    void init(std::byte* start, std::size_t bytes) {
+      base = start;
+      limit = bytes;
+      ready = Index(bytes);
+      retired = Index(bytes);
+      runs = Lengths(bytes);
+      ends = Ends(bytes);
+    }
+
+    std::size_t largest() const {
+      return std::max({ready.largest(), retired.largest(), runs.largest()});
+    }
+
+    Block* available(std::size_t bytes, Stream stream, bool prefer_handoff) {
+      auto suitable = [&](Block* b) { return b && (base || b->size == bytes); };
+      auto it = lanes.find(stream);
+      if (it != lanes.end()) {
+        auto* b = it->second.idle.fit(bytes);
+        if (suitable(b)) return b;
+      }
+      if (!prefer_handoff)
+        if (auto* b = ready.fit(bytes)) return b;
+      auto* b = keep_local ? movable.fit(bytes) : retired.fit(bytes);
+      if (suitable(b)) return b;
+      if (prefer_handoff)
+        if (auto* free = ready.fit(bytes)) return free;
+      return runs.fit(bytes);
+    }
+
+    // The tail of each equal-size list is the one reserved local block.
+    // Removing it during trim promotes its immediate predecessor.
+    void index(Block& b) noexcept {
+      assert(!b.indexed);
+      if (b.lane) {
+        b.lane->idle.insert(&b);
+        retired.insert(&b);
+        pending_bytes += b.size;
+        if (keep_local && b.local.next) movable.insert(&b);
+      } else {
+        ready.insert(&b);
+        ready_bytes += b.size;
+      }
+      b.indexed = true;
+    }
+
+    void unindex(Block& b) noexcept {
+      assert(b.indexed);
+      if (b.lane) {
+        if (keep_local) {
+          if (b.local.next)
+            movable.remove(&b);
+          else if (b.local.prev)
+            movable.remove(b.local.prev);
+        }
+        b.lane->idle.remove(&b);
+        retired.remove(&b);
+        pending_bytes -= b.size;
+      } else {
+        ready.remove(&b);
+        ready_bytes -= b.size;
+      }
+      b.indexed = false;
+    }
+
+    // Runs are maximal physically contiguous free intervals, independent
+    // of stream order. Singletons are already covered by ready/retired.
+    // The first end above an interior address gives the containing run.
+    // No relabeling of interior nodes is needed when a run splits.
+    static bool idle(Block* b) { return b && b->indexed; }
+    Block* head(Block* b) const {
+      if (!idle(b->before)) return b;
+      auto* first = ends.fit(static_cast<std::size_t>(b->ptr - base) + 1);
+      assert(first && first->ptr <= b->ptr);
+      return first;
+    }
+    void erase_run(Block* first) {
+      if (!first->tail) return;
+      runs.remove(first);
+      ends.remove(first);
+      first->tail = nullptr;
+    }
+    void add_run(Block* first, Block* last) {
+      if (first == last) return;
+      first->tail = last;
+      first->length =
+          static_cast<std::size_t>(last->ptr - first->ptr) + last->size;
+      first->end = static_cast<std::size_t>(first->ptr - base) + first->length;
+      runs.insert(first);
+      ends.insert(first);
+    }
+    void connect(Block& b) {
+      Block *first = &b, *last = &b;
+      if (idle(b.before)) {
+        first = head(b.before);
+        erase_run(first);
+      }
+      if (idle(b.after)) {
+        last = b.after->tail ? b.after->tail : b.after;
+        erase_run(b.after);
+      }
+      add_run(first, last);
+    }
+    void disconnect(Block* first, Block* last) {
+      auto* left = head(first);
+      auto* right = left->tail ? left->tail : left;
+      erase_run(left);
+      if (left != first) add_run(left, first->before);
+      if (right != last) add_run(last->after, right);
+    }
+  };
+
+  Region small, general;
+  std::unordered_map<std::byte*, Block> blocks;
+  bool dirty = false;
+
+  // The caller holds the cache mutex. Detached claims and trim batches
+  // have already been subtracted, even while waiting outside the lock.
+  void snapshot_space(MemoryPoolStats& out) const noexcept {
+    out.ready_bytes = small.ready_bytes + general.ready_bytes;
+    out.pending_bytes = small.pending_bytes + general.pending_bytes;
+    out.free_bytes = out.ready_bytes + out.pending_bytes;
+  }
+
+  static Lane* retain(Region& region, Stream stream) {
+    auto& lane = region.lanes.try_emplace(stream, region.limit).first->second;
+    ++lane.owners;
+    return &lane;
+  }
+  static void drop(Block& b) noexcept {
+    if (b.lane && !--b.lane->owners) b.region.lanes.erase(b.primary);
+    b.lane = nullptr;
+  }
+  static void unlink(Block& b) noexcept {
+    b.region.disconnect(&b, &b);
+    b.region.unindex(b);
+  }
+  static bool compatible(const Block& b, Block* other) noexcept {
+    return Region::idle(other) && b.lane == other->lane && b.readers.empty() &&
+           other->readers.empty();
+  }
+  void merge(Block& left, Block& right) noexcept {
+    left.size += right.size;
+    left.after = right.after;
+    if (left.after) left.after->before = &left;
+    drop(right);
+    blocks.erase(right.ptr);
+  }
+  void publish(Block& b, bool new_work = true) noexcept {
+    Block* span = &b;
+    if (compatible(b, b.after)) {
+      unlink(*b.after);
+      merge(b, *b.after);
+    }
+    if (compatible(b, b.before)) {
+      span = b.before;
+      unlink(*span);
+      merge(*span, b);
+    }
+    if (new_work && span->lane) dirty = true;
+    span->region.connect(*span);
+    span->region.index(*span);
+  }
+
+  struct Claim {
+    Block *first, *last;
+    bool wait;
+
+    static bool needs_wait(const Block& b, Stream target) {
+      return b.lane && (b.primary != target || !b.readers.empty());
+    }
+    // Only internal links are stable with the cache mutex released.
+    template <class Join>
+    void order(Stream target, Join join) const {
+      for (auto* b = first;; b = b->after) {
+        if (needs_wait(*b, target)) join(*b, target);
+        if (b == last) return;
+      }
+    }
+  };
+
+  // A one-piece hit takes a bounded number of word-width index operations.
+  // The fallback visits only the k selected fragments, never other runs.
+  static Claim claim(Block& candidate, std::size_t bytes, bool high,
+                     Stream stream) {
+    auto* first = &candidate;
+    auto* last = first;
+    if (candidate.size < bytes) {
+      assert(candidate.tail && candidate.length >= bytes);
+      if (high) {
+        first = last = candidate.tail;
+        for (auto n = last->size; n < bytes; n += first->size)
+          first = first->before;
+      } else {
+        for (auto n = first->size; n < bytes; n += last->size)
+          last = last->after;
+      }
+    }
+    auto& region = candidate.region;
+    region.disconnect(first, last);
+    bool wait = false;
+    for (auto* b = first;; b = b->after) {
+      region.unindex(*b);
+      wait |= Claim::needs_wait(*b, stream);
+      if (b == last) break;
+    }
+    return {first, last, wait};
+  }
+
+  void rollback(Claim claim) noexcept {
+    for (auto* b = claim.first;;) {
+      const bool done = b == claim.last;
+      auto* next = b->after;
+      publish(*b);
+      if (done) return;
+      b = next;
+    }
+  }
+
+  // Commit only after all joins. Allocate both metadata objects before
+  // changing links. The unconsumed edge keeps its complete old history,
+  // including a ready (unowned) remainder or any outstanding readers.
+  Block& commit(Claim claim, std::size_t bytes, bool high, Stream stream) {
+    auto *first = claim.first, *last = claim.last;
+    auto extra =
+        static_cast<std::size_t>(last->ptr - first->ptr) + last->size - bytes;
+    if (!extra && first == last && first->lane && first->primary == stream) {
+      first->readers.clear();
+      return *first;
+    }
+    auto& region = first->region;
+    auto* dest = retain(region, stream);
+    if (extra) {
+      auto* edge = high ? first : last;
+      auto offset = high ? extra : edge->size - extra;
+      auto* address = edge->ptr + offset;
+      Block* right;
+      try {
+        right =
+            &blocks.try_emplace(address, address, edge->size - offset, region)
+                 .first->second;
+      } catch (...) {
+        if (!--dest->owners) region.lanes.erase(stream);
+        throw;
+      }
+      right->after = edge->after;
+      if (right->after) right->after->before = right;
+      right->before = edge;
+      edge->after = right;
+      edge->size = offset;
+      if (high) {
+        first = right;
+        publish(*edge);
+      } else {
+        right->primary = edge->primary;
+        right->lane = std::exchange(edge->lane, nullptr);
+        right->readers = std::move(edge->readers);
+        publish(*right);
+      }
+    }
+    while (first->size < bytes) merge(*first, *first->after);
+    drop(*first);
+    first->lane = dest;
+    first->primary = stream;
+    first->readers.clear();
+    return *first;
+  }
+};
+}  // namespace infini::rt::detail

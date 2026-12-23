@@ -31,7 +31,8 @@ void exercise_pool(const ExecutionContext& context, aclrtContext other) {
   r::Stream reader{};
   OK(r::StreamCreate(&reader));
   {
-    MultiStreamMemoryPool pool(context.device);
+    MultiStreamMemoryPool pool(context.device,
+                               {infini::rt::MemoryPoolPolicy::Arena, 8u << 20});
     constexpr std::size_t bytes = 4096;
     auto* live = pool.allocate(bytes, stream);
     auto* idle = pool.allocate(bytes, stream);

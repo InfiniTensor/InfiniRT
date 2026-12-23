@@ -176,8 +176,10 @@ header. See [Backends](../backends.md) for current support.
 ## Multi-Stream Memory Pool
 
 `<infini/rt/multistream_memory_pool.h>` provides `MultiStreamMemoryPool` for
-eager execution. A released block can be reused immediately on its original
-stream. Register readers with `record_use` before their first use and call
+eager execution. The first default arena reserves 80% of free device memory.
+Other default handles share it within the same process, library and context. Use [allocation options](managed.md#choosing-an-allocation-policy)
+to set a budget or select direct SDK allocation. An arena slice can be reused
+immediately on its original stream after the last dependent use is ordered. Register readers with `record_use` before their first use and call
 `acquire` before writing again. Cross-stream handoffs wait on the device only
 for outstanding dependencies when the backend can reliably confirm memory visibility.
 Ascend uses events for all foreign handoffs.

@@ -123,7 +123,8 @@ void cleanup_failure(ExecutionContext ctx, Source source) {
     resources.hold(pool.commit_pin_mode());
     pool.deallocate(ptr);
   } else {
-    MultiStreamMemoryPool pool(ctx.device);
+    MultiStreamMemoryPool pool(ctx.device,
+                               {infini::rt::MemoryPoolPolicy::OnDemand});
     auto ptr = pool.allocate_shared(4096, ctx.stream);
     ambiguous = ptr.get();
     resources.hold(ptr);

@@ -67,20 +67,48 @@ GraphContext PoolContext(Stream stream) {
 }  // namespace infini::rt::runtime
 #endif
 
-#if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
+#ifdef __linux__
 // Make the dependency path deterministic even when the device finishes a
 // small copy before the host's next call. All events and waits remain real.
 namespace infini::rt::runtime {
 namespace {
 using Backend = generated_detail::DefaultErrorRuntime;
+#ifdef WITH_ASCEND
+enum class Fault { None, Create, Record, Wait, Destroy };
+#endif
 struct Trace {
   bool busy = false;
+#ifdef WITH_ASCEND
+  Fault fault = Fault::None;
+  int creates = 0, destroys = 0, queries = 0;
+  bool fail(Fault point) {
+    if (fault != point) return false;
+    fault = Fault::None;
+    return true;
+  }
+#endif
   std::map<Event, Stream> sources;
   std::vector<std::pair<Stream, Stream>> edges;
 };
 thread_local Trace trace;
 thread_local std::function<void()> on_wait;
 }  // namespace
+
+#ifdef WITH_ASCEND
+Error EventCreateWithFlags(Event* event, unsigned flags) {
+  if (flags == ACL_EVENT_SYNC) {
+    ++trace.creates;
+    if (trace.fail(Fault::Create)) return static_cast<Error>(1);
+  }
+  return Backend::EventCreateWithFlags(reinterpret_cast<Backend::Event*>(event),
+                                       flags);
+}
+Error EventDestroy(Event event) {
+  ++trace.destroys;
+  auto status = Backend::EventDestroy(static_cast<Backend::Event>(event));
+  return trace.fail(Fault::Destroy) ? static_cast<Error>(1) : status;
+}
+#endif
 
 Error EventSynchronize(Event event) {
   if (on_wait) std::exchange(on_wait, {})();
@@ -101,6 +129,9 @@ Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
 #if defined(WITH_NVIDIA) || defined(WITH_HYGON) || defined(WITH_METAX) || \
     defined(WITH_ASCEND) || defined(WITH_CAMBRICON)
 Error StreamQuery(Stream stream) {
+#ifdef WITH_ASCEND
+  ++trace.queries;
+#endif
   if (trace.busy) return Backend::kEventNotReady;
 #ifdef WITH_NVIDIA
   return cudaStreamQuery(stream);
@@ -111,10 +142,16 @@ Error StreamQuery(Stream stream) {
 #endif
 
 Error EventRecord(Event event, Stream stream) {
+#ifdef WITH_ASCEND
+  if (trace.fail(Fault::Record)) return static_cast<Error>(1);
+#endif
   trace.sources[event] = stream;
   return Backend::EventRecord(static_cast<Backend::Event>(event), stream);
 }
 Error StreamWaitEvent(Stream stream, Event event, unsigned flags) {
+#ifdef WITH_ASCEND
+  if (trace.fail(Fault::Wait)) return static_cast<Error>(1);
+#endif
   trace.edges.emplace_back(trace.sources.at(event), stream);
   return Backend::StreamWaitEvent(stream, static_cast<Backend::Event>(event),
                                   flags);
@@ -153,7 +190,7 @@ void verify(const void* data, int value) {
 }
 
 void ownership(Device device, r::Stream stream) {
-  MultiStreamMemoryPool pool(device);
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes * 2});
   auto first = pool.allocate_shared(bytes, stream);
   auto* ptr = first.get();
   rejected([&] { pool.release(ptr); });
@@ -165,7 +202,7 @@ void ownership(Device device, r::Stream stream) {
   if (stream) ok(r::MemsetAsync(ptr, 31, bytes, stream));
   std::async(std::launch::async, [&, owner = std::move(last)]() mutable {
     DeviceGuard guard(device.type(), device.index(), true);
-#if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
+#ifdef __linux__
     r::trace.busy = true;
 #endif
     owner.reset();
@@ -174,7 +211,7 @@ void ownership(Device device, r::Stream stream) {
     pool.record_use(next, stream);
     pool.acquire(next, stream);
     pool.release(next);
-#if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
+#ifdef __linux__
     check(r::trace.sources.empty(), "same-stream handoff recorded an event");
 #endif
     rejected([&] { pool.acquire(next, stream); });
@@ -188,7 +225,7 @@ void ownership(Device device, r::Stream stream) {
 void owner_outlives_pool(Device device, r::Stream stream) {
   std::shared_ptr<std::byte> owner;
   {
-    MultiStreamMemoryPool pool(device);
+    MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes * 2});
     owner = pool.allocate_shared(bytes, stream);
     if (stream)
       ok(r::MemsetAsync(owner.get(), 79, bytes, stream));
@@ -204,7 +241,7 @@ void owner_outlives_pool(Device device, r::Stream stream) {
 }
 
 void concurrent(Device device, r::Stream a, r::Stream b) {
-  MultiStreamMemoryPool pool(device);
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes * 2});
   auto work = [&](r::Stream stream, int base) {
     DeviceGuard guard(device.type(), device.index(), true);
     for (int i = 0; i < 32; ++i) {
@@ -226,7 +263,8 @@ void concurrent(Device device, r::Stream a, r::Stream b) {
 
 #ifdef INFINI_RT_TEST_CPU_FAULTS
 void failed_growth() {
-  MultiStreamMemoryPool pool(Device{});
+  MultiStreamMemoryPool pool(Device{},
+                             {infini::rt::MemoryPoolPolicy::OnDemand});
   auto* live = pool.allocate(1, nullptr);
   deny_growth = true;
   auto fail = [&](std::size_t i) {
@@ -253,7 +291,8 @@ void invalid_context() {
     r::probe_context = true;
     r::probe_status = status;
     try {
-      MultiStreamMemoryPool pool(Device{});
+      MultiStreamMemoryPool pool(Device{},
+                                 {infini::rt::MemoryPoolPolicy::OnDemand});
     } catch (const std::runtime_error& error) {
       check(!r::probe_context &&
                 std::string(error.what()).find(std::to_string(status)) !=
@@ -266,13 +305,12 @@ void invalid_context() {
 }
 #endif
 
-#ifdef INFINI_RT_HAS_GRAPH_API
 #ifdef __linux__
 // A real checkpoint wait may depend on another thread dropping an unrelated
 // alias. Trigger that release exactly at the wait, with a bounded watchdog.
 void release_during_drain(Device device, r::Stream a, r::Stream b,
                           bool pressure) {
-  MultiStreamMemoryPool pool(device);
+  MultiStreamMemoryPool pool(device, {infini::rt::MemoryPoolPolicy::OnDemand});
   auto owner = pool.allocate_shared(bytes, a);
   pool.release(pool.allocate(bytes, b));
   std::future<void> worker;
@@ -310,7 +348,7 @@ void expect_waits(
 #endif
 
 void lane_lifetime(Device device, r::Stream a, r::Stream b, r::Stream c) {
-  MultiStreamMemoryPool pool(device);
+  MultiStreamMemoryPool pool(device, {infini::rt::MemoryPoolPolicy::OnDemand});
   auto* first = pool.allocate(bytes, a);
   auto* other = pool.allocate(bytes, b);
   pool.release(first);
@@ -333,7 +371,18 @@ void lane_lifetime(Device device, r::Stream a, r::Stream b, r::Stream c) {
 void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
   auto left = Storage::allocate(device, bytes);
   auto right = Storage::allocate(device, bytes);
-  MultiStreamMemoryPool pool(device);
+  // Kunlun emulates MemsetAsync with a synchronous default-stream copy.
+  // Stage the patterns first so all writes being ordered use real streams.
+  auto patterns = Storage::allocate(device, 3 * bytes);
+  auto* source = static_cast<std::byte*>(const_cast<void*>(patterns.data()));
+  ok(r::Memset(source, 17, bytes));
+  ok(r::Memset(source + bytes, 23, bytes));
+  ok(r::Memset(source + 2 * bytes, 41, bytes));
+#ifdef WITH_ASCEND
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::OnDemand});
+#else
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes});
+#endif
   auto* ptr = pool.allocate(bytes, a);
 #ifdef WITH_ASCEND
   auto* local = pool.allocate(bytes, a);
@@ -343,7 +392,7 @@ void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
   r::trace = {};
   r::trace.busy = true;
 #endif
-  ok(r::MemsetAsync(ptr, 17, bytes, a));
+  ok(r::MemcpyAsync(ptr, source, bytes, r::kMemcpyDeviceToDevice, a));
   pool.record_use(ptr, b);
   pool.record_use(ptr, b);
   ok(r::MemcpyAsync(const_cast<void*>(left.data()), ptr, bytes,
@@ -358,11 +407,12 @@ void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
 #ifdef __linux__
   expect_waits({{b, a}, {c, a}});
 #endif
-  ok(r::MemsetAsync(ptr, 23, bytes, a));
+  ok(r::MemcpyAsync(ptr, source + bytes, bytes, r::kMemcpyDeviceToDevice, a));
   pool.release(ptr);
   auto* next = pool.allocate(bytes, b);
   check(next == ptr, "busy block not handed off");
-  ok(r::MemsetAsync(next, 41, bytes, b));
+  ok(r::MemcpyAsync(next, source + 2 * bytes, bytes, r::kMemcpyDeviceToDevice,
+                    b));
   pool.acquire(next, c);
   pool.record_use(next, b);
 #ifdef __linux__
@@ -413,33 +463,87 @@ void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
 // A short burst of writes can still be in flight after aclrtStreamQuery
 // reports COMPLETE. Check actual data as well as the dependency trace.
 void pending_writes(Device device, r::Stream producer, r::Stream consumer) {
-  MultiStreamMemoryPool pool(device);
-  auto dst = Storage::allocate(device, bytes);
+  MultiStreamMemoryPool pool(device, {infini::rt::MemoryPoolPolicy::OnDemand});
+  constexpr int rounds = 128;
+  auto dst = Storage::allocate(device, bytes * rounds);
+  auto* snapshots = static_cast<std::byte*>(const_cast<void*>(dst.data()));
   auto* local = pool.allocate(bytes, producer);
   auto* transfer = pool.allocate(bytes, producer);
   pool.release(local);
   pool.release(transfer);
-  for (int round = 0; round < 128; ++round) {
+#ifdef __linux__
+  r::trace = {};
+#endif
+  for (int round = 0; round < rounds; ++round) {
     auto* p = pool.allocate(bytes, producer);
     for (int i = 0; i < 32; ++i)
       ok(r::MemsetAsync(p, round + i, bytes, producer));
     pool.release(p);
     auto* next = pool.allocate(bytes, consumer);
     check(next == p, "cross-stream block not reused");
-    ok(r::MemcpyAsync(const_cast<void*>(dst.data()), next, bytes,
+    ok(r::MemcpyAsync(snapshots + round * bytes, next, bytes,
                       r::kMemcpyDeviceToDevice, consumer));
-    ok(r::StreamSynchronize(consumer));
-    verify(dst.data(), round + 31);
     pool.acquire(next, producer);
     pool.release(next);
   }
+  // All generations were submitted before any host synchronization.
+  ok(r::StreamSynchronize(producer));
+  for (int round = 0; round < rounds; ++round)
+    verify(snapshots + round * bytes, round + 31);
+#ifdef __linux__
+  check(r::trace.queries == 0 && r::trace.edges.size() == 2 * rounds &&
+            r::trace.creates == 8 && r::trace.destroys == 0,
+        "expected bounded event reuse and a fresh wait per transfer");
+#endif
   pool.trim();
 }
+
+#ifdef __linux__
+void dependency_retry(Device device, r::Stream a, r::Stream b) {
+  using r::Fault;
+  for (auto fault :
+       {Fault::Create, Fault::Record, Fault::Wait, Fault::Destroy}) {
+    MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes});
+    auto* ptr = pool.allocate(bytes, a);
+    r::trace = {};
+    if (fault != Fault::Create)
+      for (int i = 0; i < 8; ++i) pool.acquire(ptr, i % 2 ? a : b);
+    ok(r::MemsetAsync(ptr, 81, bytes, a));
+    pool.release(ptr);
+    r::trace.fault = fault;
+    bool failed = false;
+    try {
+      if (fault == Fault::Destroy)
+        pool.trim();
+      else
+        (void)pool.allocate(bytes, b);
+    } catch (const std::runtime_error&) {
+      failed = true;
+    }
+    int discarded = fault == Fault::Destroy ? 8 : fault != Fault::Create;
+    check(failed && r::trace.fault == Fault::None &&
+              r::trace.destroys == discarded,
+          "unexpected dependency cleanup after a failed operation");
+    r::trace = {};
+    auto* retry = pool.allocate(bytes, b);
+    check(retry == ptr, "retry lost the block");
+    expect_waits({{a, b}});
+    ok(r::StreamSynchronize(b));
+    verify(retry, 81);
+    for (int i = 0; i < 8; ++i) pool.acquire(retry, i % 2 ? b : a);
+    check(r::trace.creates == (fault == Fault::Create ? 8 : discarded),
+          "retry lost or reused an invalid dependency event");
+    pool.release(retry);
+    pool.trim();
+  }
+}
+#endif
 #endif
 
+#ifdef INFINI_RT_HAS_GRAPH_API
 void graph_owner(Device device, r::Stream stream, r::Stream other) {
   if (!capabilities(device).graph) return;
-  MultiStreamMemoryPool pool(device);
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes * 2});
   auto owner = pool.allocate_shared(bytes, stream);
   auto* ptr = owner.get();
   std::weak_ptr<std::byte> weak = owner;
@@ -483,7 +587,6 @@ int main(int argc, char** argv) {
     concurrent(Device{}, nullptr, nullptr);
     return 0;
   }
-#ifdef INFINI_RT_HAS_GRAPH_API
   Device device(r::generated_detail::kDefaultDeviceType);
   if (int status = test::ProbeDevices(device.type())) return status;
   DeviceGuard guard(device.type(), device.index(), true);
@@ -505,10 +608,14 @@ int main(int argc, char** argv) {
   dependencies(device, a, b, c);
 #ifdef WITH_ASCEND
   pending_writes(device, a, b);
+#ifdef __linux__
+  dependency_retry(device, a, b);
 #endif
+#endif
+#ifdef INFINI_RT_HAS_GRAPH_API
   graph_owner(device, a, b);
+#endif
   ok(r::StreamDestroy(c));
   ok(r::StreamDestroy(b));
   ok(r::StreamDestroy(a));
-#endif
 }

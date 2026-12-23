@@ -151,6 +151,105 @@ pool work, including cache hits. Join any outstanding consumer work back
 to the pool stream before returning that block. The optional third argument
 can reclaim completed allocations on a recognized out-of-memory error.
 
+## Choosing an allocation policy
+
+Independent frameworks linked to one InfiniRT shared library can construct
+`MultiStreamMemoryPool(device)` to join the same arena. They must use the
+same native context and compatible layout, reserve and reuse options.
+Ordinary SDK calls, `ReusableMemoryPool` and unmodified framework allocators
+do not implicitly join. To route tensors and scratch space through this
+pool, supply its allocator or use its owned slices.
+
+| Policy | Backing storage | Release and exhaustion |
+| --- | --- | --- |
+| `Arena` (default) | One reservation at construction, split into variable lengths rounded to 256 bytes | Return a slice to the pool. No implicit growth, host wait or fallback to the SDK on a miss. |
+| `Direct` | One native malloc for each nonempty request, with no reuse index | Join outstanding streams before native free. Queue observation can defer physical cleanup. |
+| `OnDemand` | Cache exact aligned sizes, use native async growth where available | Trim unused blocks under pressure or on explicit request. |
+
+```cpp
+MemoryPoolOptions options;
+options.free_percent = 80;
+options.reserve_bytes = 1ull << 30;      // Example operator/system headroom
+options.small_region_bytes = 4 << 20;    // Optional isolated small requests
+MultiStreamMemoryPool pool(device, options);
+auto weights = pool.allocator(stream, AllocationLifetime::Persistent);
+auto temporary = pool.allocator(stream);
+auto parameters = weights->allocate(device, weight_bytes);
+ExecutionContext ctx{device, stream, generation, temporary.get()};
+auto scratch = ctx.workspace(workspace_bytes);
+
+// Select a separate baseline for comparison.
+MultiStreamMemoryPool baseline(device, {MemoryPoolPolicy::Direct});
+```
+
+An automatic arena reserves the smaller of the requested percentage of
+free bytes (80% by default) and the free bytes above `reserve_bytes`, rounded
+down to 256 bytes. This uses a snapshot at construction. A nonzero
+`capacity_bytes` overrides the percentage. Specify a capacity and leave
+`reserve_bytes` at zero on devices without a memory query. CPU pools default
+to 64 MiB. The reservation stays until the last owner is reclaimed.
+
+`ArenaSharing::Automatic` shares automatic capacities. An explicit capacity
+defaults to a private pool. Choose `Shared` to share identical explicit
+configurations or `Private` to isolate them. Incompatible shared options
+fail at construction. On devices without a verifiable context, use an
+explicit private pool. Pointers never migrate between native contexts.
+
+Set `device_budget_bytes` on the first arena to bound all Arena reservations
+on this device in this process and library. Later handles can inherit it
+with zero. A conflicting limit fails. Without an explicit limit, the first
+percentage reservation freezes the device ceiling at the resulting total
+to avoid consuming the remaining headroom repeatedly. For multiple contexts,
+set explicit capacities within one ceiling. The budget includes private
+backings and remains charged through deferred cleanup. Check the ceiling
+and `device_reserved_bytes` in `stats()`. This is not a system quota.
+Provision separate headroom for other processes, Direct and OnDemand,
+unmanaged allocations and operator libraries.
+
+Allocate weights first. Persistent allocations split from the high end of
+a chosen span, temporaries from the low end. Live addresses never move.
+The optional small region serves temporaries up to `small_request_limit`
+(default 4096 bytes), with overflow to the general region. Larger requests
+cannot borrow its space. Use `stats()` to check active and peak bytes,
+fragment count and largest indexed free span. Active bytes include padding.
+Compare `active_bytes` with `requested_bytes` to measure alignment overhead.
+`free_bytes` counts indexed space only. It combines `ready_bytes` and
+`pending_bytes` (blocks with a stream history, not necessarily still busy).
+`capacity_misses` counts Arena misses without enough indexed bytes.
+`layout_misses` counts misses where bytes suffice but no eligible region
+has a long enough run. `capacity_bytes` is zero for non-arena policies.
+
+Each free index examines at most one machine word of bits. Equal lengths
+share an intrusive list. A split creates at most one neighbor. Adjacent
+free spans immediately form a maximal run, even when their producer and
+reader histories differ. Two boundary updates suffice because the adjacent
+runs were already maximal. Matching histories without readers can also
+collapse into a single descriptor. A single-span lookup or release uses
+a bounded number of index operations. Pointer and stream hash lookups are
+amortized. This excludes host allocation, contention and device work.
+
+A request spanning k distinct histories additionally visits those k slices
+and orders their outstanding uses before committing. If a wait fails, all
+selected fragments return to the index with their old histories. Unrelated
+runs are not scanned. Live allocations and the small-region boundary can
+still prevent a contiguous fit. `trim()` waits for retired uses and compacts
+their metadata. It never relocates or releases the arena.
+
+The bound allocator implements `StreamBoundAllocator` for tensors and
+workspaces. Ordinary `Allocator::allocate(device, bytes)` is unchanged.
+`ExecutionContext::workspace` rejects a bound allocator for another stream.
+Rebind it when switching streams, including before capture.
+Use `pool.record_use(storage, reader)` and `pool.acquire(storage, writer)`
+for storage from the adapter. A region orders its entire backing slice.
+An unrelated owner is rejected even if its data address is identical.
+Keep it alive while its `ExecutionContext` can request storage. A custom
+allocator can implement the same interface. To plan a static graph,
+compute last uses including consumers on other streams, assign disjoint
+regions of a preallocated workspace to overlapping lifetimes, and retain
+the workspace in the graph. Different graph executions need independent
+scratch or a dependency that serializes accesses. InfiniRT does not infer
+tensor liveness from raw stream operations.
+
 ## Stream-ordered reuse
 
 `MultiStreamMemoryPool` manages one device/context. Pass live explicit streams
@@ -160,8 +259,13 @@ cannot be established. Restore the context and construct a new pool.
 When only current-context queries are available, the pool checks the
 active context before allocation, stream handoff and trim. The caller
 remains responsible for the ownership of each borrowed stream.
-Keep the streams and their context alive through
-`trim()` after the last release or destruction of the pool and all owners.
+Keep streams and context alive until the last backing is reclaimed or
+call `retire_stream(stream)` before destroying a borrowed stream. First
+stop submissions, release its owners and drain associated queues. Retirement
+temporarily closes admission to that pool, waits for in-flight claims and
+rollbacks and checks live owners. Retry on failure before destroying the
+stream. Other pool operations can fail with a logic error during retirement.
+`trim()` alone is a snapshot and cannot authorize concurrent stream destruction.
 The application must finish submitting uses before handing off a pointer,
 including across host threads. The pool serializes handoffs of the same
 block. It checks streams and submits dependencies outside the pool index
@@ -188,15 +292,17 @@ while other readers may be active. Dependencies are inserted at handoff
 and can include later work already submitted to those streams. Avoid
 queuing work that itself needs the handoff to make progress.
 
-Logical release is host bookkeeping. Same-stream reuse without other users
-needs no event. A foreign stream uses a wait only if the source is busy
-or readiness cannot be established. On Ascend, a successful stream query
-does not guarantee cross-stream memory visibility. Both pools therefore
-use an event on every foreign handoff on that backend. To avoid repeatedly
-moving the same block back and forth, the Ascend multi-stream cache keeps
-one idle block per size class and stream. Other streams may borrow excess
-blocks. Trim and memory pressure reclaim the idle reserves. Growth uses
-the backend async allocator when available, otherwise synchronous allocation.
+Arena and OnDemand releases update host bookkeeping. Same-stream reuse
+without other users needs no event. A foreign stream uses a wait only if
+the source is busy or readiness cannot be established. On Ascend a successful
+stream query alone cannot prove visibility, so foreign handoffs use events.
+Ascend rotates synchronization events within the owning context. A slot
+is reusable only after the previous wait has been submitted successfully.
+After the local index, an arena normally tries untouched or completed space
+before migrating another stream's block. Choose `StreamReuse::AllowHandoff`
+to prefer migration. With OnDemand, `LocalFirst` protects one idle block
+per stream and aligned size when growth is possible. Automatic mode enables this protection
+on devices without reliable visibility queries.
 Explicit trim, recovery from out-of-memory and final destruction can wait.
 Trim detaches idle blocks and skips handoffs in progress. The last owner
 can release a block during a handoff without waiting for the SDK. The block
@@ -207,12 +313,14 @@ wait retains storage to prevent premature frees.
 
 Both pools report uncertain native releases via `free_diagnostics()`.
 An error detected before calling the native free leaves the block available
-for retry. If the native free itself returns an error, it may already have
-consumed the address. The pool excludes the block from reuse and further
-free attempts. Check the cumulative `ambiguous_blocks`, `ambiguous_bytes`
-and `last_error` fields. Subsequent trims process other idle blocks and
-continue to report the uncertainty. These counters do not measure actual
-leaked memory.
+for retry. Direct quarantines that allocation and retries its outstanding
+dependencies on trim, stream retirement or cleanup. Drain all outstanding
+Direct releases before retiring a stream. If the native free itself fails,
+the SDK may already have consumed the address. It is never retried. Check
+the cumulative `ambiguous_blocks`, `ambiguous_bytes` and `last_error`.
+OnDemand trims continue reporting that uncertainty. Direct trims report
+outstanding prerequisite failures and keep ambiguous frees in diagnostics.
+These counters do not measure actual leaked memory.
 
 Release raw blocks before pool destruction. For async work or graph capture,
 call `auto owner = pool.allocate_shared(bytes, stream);` before recording,

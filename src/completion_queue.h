@@ -31,6 +31,20 @@ class CompletionQueue {
   }
 
   bool empty() const { return !pending_; }
+  // The outer queue has one stream. An open prefix and an exceptional
+  // submission can share a single blocking proof of completion.
+  bool only_open(Stream stream) const {
+    return lanes_.size() == 1 && lanes_.begin()->first == stream &&
+           lanes_.begin()->second.sealed.empty() &&
+           !lanes_.begin()->second.open.empty();
+  }
+  void confirm_open() {
+    auto& lane = lanes_.begin()->second;
+    if (lane.marker) reusable_.push_back(*lane.marker);
+    lane.marker.reset();
+    lane.open.clear();
+    pending_ = deferred_ = false;
+  }
   bool deferred() const noexcept { return deferred_; }
   bool drained() const noexcept { return lanes_.empty() && reusable_.empty(); }
 

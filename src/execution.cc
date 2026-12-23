@@ -104,6 +104,10 @@ Capabilities capabilities(Device device) {
 Storage ExecutionContext::workspace(std::size_t bytes,
                                     std::size_t alignment) const {
   validate(*this);
+  if (auto* bound = dynamic_cast<StreamBoundAllocator*>(allocator);
+      bound && bound->allocation_stream() != stream)
+    throw std::invalid_argument(
+        "workspace allocator belongs to another stream");
   auto s = allocator ? allocator->allocate(device, bytes)
                      : Storage::allocate(device, bytes);
   if (!s.valid() || s.device() != device || s.capacity() < bytes ||
@@ -250,6 +254,7 @@ struct CompletionQueue::State {
     detail::Reclaimer::Scope retire(reclaimer.get());
     std::exception_ptr failure;
     bool batch_failed = false;
+    bool prefix_complete = false;
     auto scan = [&](bool block) {
       for (auto it = tracked.begin(); it != tracked.end();) {
         bool confirmed = false;
@@ -257,7 +262,9 @@ struct CompletionQueue::State {
           auto* checkpoint = it->completion.state_.get();
           using Evidence = Completion::State::Evidence;
           auto evidence = Evidence::Event;
-          if (checkpoint == unrecorded) {
+          if (checkpoint == unrecorded && prefix_complete) {
+            evidence = Evidence::CompletedStream;
+          } else if (checkpoint == unrecorded) {
             detail::SdkPhase permit;
             if (permit.active) {
               record_submission();
@@ -318,6 +325,14 @@ struct CompletionQueue::State {
           }
         }
         if (count <= 1) break;
+        // Neither prefix has an event to poll. Once all independently
+        // observable work is gone, prove both prefixes on their stream.
+        // A failed sync leaves both owners and the retry marker intact.
+        if (unrecorded && tracked.size() == 1 && queue.only_open(ctx.stream)) {
+          prefix_complete = BatchMarker::completed(ctx.stream, true);
+          queue.confirm_open();
+          break;
+        }
         std::this_thread::sleep_for(delay);
         delay = std::min(delay * 2, std::chrono::microseconds(1000));
         scan(false);

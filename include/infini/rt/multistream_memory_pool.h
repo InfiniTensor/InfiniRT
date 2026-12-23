@@ -3,21 +3,79 @@
 
 #include <infini/rt.h>
 #include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/storage.h>
 
 #include <cstddef>
 #include <memory>
 
 namespace infini::rt {
 
+// Arena owns a single fixed reservation. Direct bypasses reuse and calls
+// the SDK for every allocation. OnDemand is the legacy streaming cache.
+enum class MemoryPoolPolicy { Arena, Direct, OnDemand };
+// LocalFirst keeps the last cached native block local when growing is
+// possible. AllowHandoff prefers migration over consuming untouched space.
+enum class StreamReuse { Automatic, LocalFirst, AllowHandoff };
+// Automatic shares percentage-sized arenas and isolates explicit capacities.
+// Shared also allows a bounded arena to be shared by independent consumers.
+enum class ArenaSharing { Automatic, Shared, Private };
+enum class AllocationLifetime { Temporary, Persistent };
+
+struct MemoryPoolOptions {
+  MemoryPoolPolicy policy = MemoryPoolPolicy::Arena;
+  // An explicit capacity overrides the percentage. The reserve is a floor
+  // for unclaimed device memory at initialization, not a device quota.
+  std::size_t capacity_bytes = 0;
+  unsigned free_percent = 80;
+  std::size_t reserve_bytes = 0;
+  // Optional subregion inside the fixed reservation for small temporaries.
+  // Zero disables partitioning. Overflow may use the general region.
+  std::size_t small_region_bytes = 0;
+  std::size_t small_request_limit = 4096;
+  StreamReuse reuse = StreamReuse::Automatic;
+  ArenaSharing sharing = ArenaSharing::Automatic;
+  // Aggregate Arena ceiling for this device in this runtime. Zero inherits
+  // the current ceiling. An explicit ceiling lasts until the last backing
+  // retires. Direct, legacy and third-party SDK allocations remain external.
+  std::size_t device_budget_bytes = 0;
+};
+
+struct MemoryPoolStats {
+  std::size_t capacity_bytes = 0;
+  std::size_t active_bytes = 0;
+  std::size_t peak_bytes = 0;
+  std::size_t active_allocations = 0;
+  std::size_t requested_bytes = 0;  // Live, excluding padding.
+  std::size_t ready_bytes = 0;
+  std::size_t pending_bytes = 0;  // Indexed, with stream history.
+  std::size_t free_bytes =
+      0;  // Ready plus pending. Excludes claims in progress.
+  std::size_t capacity_misses = 0;
+  std::size_t layout_misses = 0;
+  std::size_t fragments = 0;
+  std::size_t largest_free = 0;
+  // Includes independent arenas on this device, counted once per backing.
+  std::size_t device_reserved_bytes = 0;
+  std::size_t device_budget_bytes = 0;  // Zero if no ceiling is in effect.
+};
+
 // Thread-safe eager pool for one device/context. Use explicit live streams
 // from this context (null on CPU). Keep streams and context alive through
-// trim or final pool/owner destruction. Serialize capture transitions with
+// successful retire_stream or final backing destruction. Serialize capture with
 // pool calls. Without native capture queries, exclude native captures.
 // Submit all uses before release or exclusive handoff. Dependencies are
 // inserted at handoff, so do not queue work waiting for that handoff first.
 class MultiStreamMemoryPool {
  public:
   explicit MultiStreamMemoryPool(Device device);
+  MultiStreamMemoryPool(Device device, MemoryPoolOptions options);
+  MemoryPoolStats stats() const;
+
+  // A stream-bound adapter for Tensor::empty and ExecutionContext::workspace.
+  // The returned allocator shares this pool and can outlive this handle.
+  std::unique_ptr<Allocator> allocator(
+      runtime::Stream stream,
+      AllocationLifetime lifetime = AllocationLifetime::Temporary);
 
   ~MultiStreamMemoryPool() noexcept;
 
@@ -33,6 +91,10 @@ class MultiStreamMemoryPool {
   std::shared_ptr<std::byte> allocate_shared(std::size_t bytes,
                                              runtime::Stream stream);
 
+  std::shared_ptr<std::byte> allocate_shared(std::size_t bytes,
+                                             runtime::Stream stream,
+                                             AllocationLifetime lifetime);
+
   // Register a reader before its first use, after submitting producer
   // writes. Readers may overlap. Re-registering a reader is a no-op.
   void record_use(std::byte* ptr, runtime::Stream stream);
@@ -41,13 +103,25 @@ class MultiStreamMemoryPool {
   // This starts a new epoch, including when re-acquiring the original stream.
   void acquire(std::byte* ptr, runtime::Stream stream);
 
+  // Adapter-produced storage and its views order the entire allocation.
+  void record_use(const Storage& storage, runtime::Stream stream);
+  void acquire(const Storage& storage, runtime::Stream stream);
+
   // Logical release of a raw allocation. No work may use it afterwards.
   // Null is a no-op. Never release a pointer from allocate_shared manually.
   void release(std::byte* ptr);
 
-  // Wait for retired allocations and return unused backing blocks. Live
+  // Wait for retired allocations. Arena keeps the reservation and merges
+  // completed fragments. OnDemand returns idle blocks to the SDK. Live
   // allocations stay valid. Release all raw allocations before destruction.
   void trim();
+
+  // Stop submitting on this stream, release its owners and drain associated
+  // queues first. Unlike a trim snapshot, this waits for in-flight handoffs,
+  // including rollback. New pool operations except release and inspection
+  // can be rejected during retirement. Keep the stream alive on failure and
+  // retry. Success permits destroying it, without blacklisting its handle.
+  void retire_stream(runtime::Stream stream);
 
   // Failures whose release status could not be established by the SDK.
   PoolFreeDiagnostics free_diagnostics() const;

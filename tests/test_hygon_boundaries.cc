@@ -242,7 +242,8 @@ void retry_context() {
     std::shared_ptr<std::byte> allocation;
     {
       infini::rt::MultiStreamMemoryPool pool(
-          infini::rt::Device(infini::rt::Device::Type::kHygon, 0));
+          infini::rt::Device(infini::rt::Device::Type::kHygon, 0),
+          {infini::rt::MemoryPoolPolicy::OnDemand});
       allocation = pool.allocate_shared(4096, copy.stream);
       OK(r::MemsetAsync(allocation.get(), 23, 4096, copy.stream));
     }

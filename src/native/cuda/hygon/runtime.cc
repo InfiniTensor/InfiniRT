@@ -596,7 +596,7 @@ struct GraphReplay : Hygon {
 
 }  // namespace
 
-Hygon::Error Hygon::DeviceSynchronize() {
+Hygon::Error Hygon::DeviceSynchronizeImpl() {
   const auto status = GraphReplay::SealDevice(GraphReplay::Scope::kDevice);
   return status == kSuccess ? cudaDeviceSynchronize() : status;
 }
@@ -632,8 +632,8 @@ Hygon::Error Hygon::StreamQuery(Stream stream) {
   return status == kSuccess ? cudaStreamQuery(stream) : status;
 }
 
-Hygon::Error Hygon::Memcpy(void* dst, const void* src, std::size_t bytes,
-                           cudaMemcpyKind kind) {
+Hygon::Error Hygon::MemcpyImpl(void* dst, const void* src, std::size_t bytes,
+                               cudaMemcpyKind kind) {
   if (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDefault) {
     const auto status = GraphReplay::SealGraphs(nullptr);
     if (status != kSuccess) return status;
@@ -641,7 +641,7 @@ Hygon::Error Hygon::Memcpy(void* dst, const void* src, std::size_t bytes,
   return cudaMemcpy(dst, src, bytes, kind);
 }
 
-Hygon::Error Hygon::StreamCreate(Stream* out) {
+Hygon::Error Hygon::StreamCreateImpl(Stream* out) {
   const auto status = cudaStreamCreate(out);
   if (status == kSuccess) GraphReplay::TrackStream(*out);
   return status;
@@ -654,13 +654,13 @@ Hygon::Error Hygon::StreamCreateWithPriority(Stream* out, int priority) {
   return status;
 }
 
-Hygon::Error Hygon::StreamDestroy(Stream stream) {
+Hygon::Error Hygon::StreamDestroyImpl(Stream stream) {
   auto status = GraphReplay::SealGraphs(stream);
   if (status == kSuccess) status = GraphReplay::ReleaseStream(stream);
   return status == kSuccess ? cudaStreamDestroy(stream) : status;
 }
 
-Hygon::Error Hygon::StreamSynchronize(Stream stream) {
+Hygon::Error Hygon::StreamSynchronizeImpl(Stream stream) {
   GraphReplay::Tail tail;
   auto status = GraphReplay::SealGraphs(stream, &tail);
   if (status != kSuccess) return status;
@@ -691,12 +691,13 @@ Hygon::Error Hygon::EventRecordWithFlags(Event event, Stream stream,
       stream, [&] { return cudaEventRecordWithFlags(event, stream, flags); });
 }
 
-Hygon::Error Hygon::StreamBeginCapture(Stream stream, StreamCaptureMode mode) {
+Hygon::Error Hygon::StreamBeginCaptureImpl(Stream stream,
+                                           StreamCaptureMode mode) {
   const auto status = GraphReplay::SealGraphs(stream);
   return status == kSuccess ? cudaStreamBeginCapture(stream, mode) : status;
 }
 
-Hygon::Error Hygon::GraphLaunch(GraphExec exec, Stream stream) {
+Hygon::Error Hygon::GraphLaunchImpl(GraphExec exec, Stream stream) {
   return GraphReplay::Launch(exec, stream);
 }
 

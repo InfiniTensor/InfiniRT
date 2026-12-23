@@ -458,7 +458,8 @@ void TestPool(infini::rt::test::TestContext* context,
     ExpectSuccess(context, status, Message(backend_name, operation));
   };
   try {
-    infini::rt::MultiStreamMemoryPool pool({type, 0});
+    infini::rt::MultiStreamMemoryPool pool(
+        {type, 0}, {infini::rt::MemoryPoolPolicy::OnDemand});
     constexpr std::size_t bytes = 256;
     auto* input = pool.allocate(bytes, producer);
     if (type == infini::rt::Device::Type::kCpu) {

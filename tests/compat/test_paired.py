@@ -52,14 +52,17 @@ class PerformanceGate(unittest.TestCase):
         good = f"\tlibinfinirt.so => {rt} (0x1234)\n"
         wrong = f"\tlibinfinirt.so => {old} (0x1234)\n"
         missing = "libinfinirt.so => not found\n"
-        for deps in ("", wrong, good * 2, missing, good + missing, good + wrong):
+        for deps in ("", wrong, good * 2, missing, good + missing, good + wrong,
+                     good + f"/other/libinfinirt.so (0x55)\n"):
             with self.subTest(deps=deps), self.assertRaises(RuntimeError):
                 paired.mapped_runtime(deps, rt)
+        with self.assertRaises(RuntimeError):
+            paired.check_loaded(f"RUNTIME {rt}\nRUNTIME {old}", str(rt))
         env = {"HOME": "/", "CUDA_HOME": "/", "NCCL_HOME": "/"}
         outputs = [
             good,
-            "16 changing-input replays passed",
-            "DEVICE 00:01.0 12080 12040\nRESULT 1 2 3 4",
+            f"RUNTIME {rt}\n16 changing-input replays passed",
+            f"RUNTIME {rt}\nDEVICE 00:01.0 12080 12040\nRESULT 1 2 3 4",
         ]
         replies = [subprocess.CompletedProcess([], 0, s) for s in outputs]
         root = patch.object(paired, "ROOT", self.out)

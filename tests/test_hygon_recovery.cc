@@ -321,7 +321,8 @@ void partial_primary() {
       CHECK(hide_retain);
       bool rejected = false;
       try {
-        infini::rt::MultiStreamMemoryPool pool(gpu);
+        infini::rt::MultiStreamMemoryPool pool(
+            gpu, {infini::rt::MemoryPoolPolicy::OnDemand});
       } catch (const std::runtime_error&) {
         rejected = true;
       }
@@ -333,7 +334,8 @@ void partial_primary() {
     OK(r::DeviceSynchronize());
     OK(cuCtxPushCurrent(primary));
     {
-      infini::rt::MultiStreamMemoryPool pool(gpu);
+      infini::rt::MultiStreamMemoryPool pool(
+          gpu, {infini::rt::MemoryPoolPolicy::OnDemand});
       pool.release(pool.allocate(4096, replay.stream));
       pool.trim();
     }
