@@ -89,6 +89,8 @@ class ReusableMemoryPool {
   enum class Growth { PoolStream, Adaptive };
   ReusableMemoryPool(Device device, Growth growth);
   static std::size_t bucket_size_(std::size_t size);
+  // Only for the final cache owner, after all concurrent accesses end.
+  std::size_t retained_bytes_() const noexcept;
   std::shared_ptr<State> state_;
 };
 

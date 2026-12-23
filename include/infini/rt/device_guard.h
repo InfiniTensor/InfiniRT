@@ -7,7 +7,7 @@
 #include <stdexcept>
 
 namespace infini::rt {
-#ifdef WITH_NVIDIA
+#if defined(WITH_NVIDIA) || defined(WITH_ASCEND)
 namespace detail {
 class DeviceScope;
 }
@@ -55,7 +55,7 @@ class DeviceGuard {
   bool active() const noexcept { return active_; }
 
  private:
-#ifdef WITH_NVIDIA
+#if defined(WITH_NVIDIA) || defined(WITH_ASCEND)
   friend class detail::DeviceScope;
 #endif
   template <Device::Type... types>

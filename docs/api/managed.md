@@ -69,9 +69,13 @@ even if the callback throws. Hold **every** buffer, workspace and
 external owner touched by a submission before enqueuing it. The callback runs
 inline. GPU ownership is registered before the callback to cover partial
 submission failures. Do not retry a failed operation on a second path.
-`poll()` seals pending events and collects completed work. `drain()` waits
+`poll()` attempts to seal pending work and collects completed work. `drain()` waits
 even for submissions with empty resource lists or callbacks that threw after
 enqueuing work. Keep ordinary queue operations outside graph capture.
+
+On Ascend select the stream's native ACL context before each call. Internal
+managed operations preserve the caller's current ACL context across nested
+device changes. The public `DeviceGuard` alone restores the device ordinal.
 
 Ordinary `submit` calls can share a checkpoint. If later work needs a
 signal from an earlier owner's deleter, call `poll()` **before** enqueuing
@@ -79,6 +83,15 @@ that work to seal the earlier batch, or use `submit_async` for the earlier
 submission. Otherwise the checkpoint may follow the work waiting for the
 signal. Sealing alone does not release owners. Keep polling for completion
 or drain the queue while the dependent work is pending.
+
+Some SDKs serialize even event recording with a synchronous free on
+another stream. During such a release, polling continues to observe existing
+checkpoints. A pending ordinary batch can retire without an event only if
+the backend reliably confirms stream completion. Otherwise the queue keeps
+the batch open. A new submission retries sealing before running its callback
+and can report `checkpoint temporarily unavailable` if the batch is still
+open. Continue polling and retry that unstarted submission. Use an exact
+checkpoint when enqueuing dependent work directly outside the queue.
 
 Batch and retained byte thresholds apply to pending submissions and
 can trigger a blocking collection. The same thresholds serve as high
@@ -89,7 +102,9 @@ callback or consuming the graph. A successful `drain()` at a safe boundary
 clears the backlog. Observation and polling remain available. Regions
 of the same allocation count once per submission at the full retained size.
 Separate imports count independently. One large submission can exceed the
-byte threshold. Raw shared owners have no byte charge.
+byte threshold. Raw shared owners have no byte charge at submission. When
+a closed InfiniRT pool transfers its last reference to the queue, its
+remaining physical allocations count toward the retirement byte threshold.
 Copy assignment preserves the previous batch if copying fails. Moving a
 batch leaves its source empty with a zero byte count, ready for reuse.
 CPU work completes inline. Destruction can quarantine resources if completion
@@ -276,7 +291,7 @@ retirement the queue retains physical finalizers for device storage,
 closed multi-stream pools and the last pin lease of a closed single-stream
 pool. This includes shared owners of peer buffers. Keep every source
 stream and context alive through reclamation. Each finalizer selects the
-resource's device and, on NVIDIA and Hygon when available, its saved
+resource's device and, on NVIDIA, Hygon and Ascend when available, its saved
 native context. The caller supplies usable contexts on other backends.
 
 An expired storage owner makes its backing allocation eligible for reuse.
@@ -286,7 +301,10 @@ The new allocation has a fresh identity and ownership control block. Unknown
 contexts never match. Closed pools cannot be reused this way. Logical owners
 and physical releases therefore need not have a one-to-one count.
 
-Only an explicit successful drain or destruction runs physical finalizers.
+Explicit drain and destruction run the queue's physical finalizers.
+If physical release fails, drain reports the first error, number of failures
+and affected bytes after processing the detached batch. Completion remains
+ready. Later drains never retry an address that the SDK may have freed.
 No background thread starts a synchronous free, which could block even
 the destruction of an unrelated completed event inside the SDK. If
 queue destruction must quarantine unconfirmed submissions, already
@@ -318,6 +336,12 @@ before the first launch. Ordinary `launch` incurs no event cost for this
 feature. Requesting its completion records a marker on demand and may also
 cover later work on that stream. A recording failure after a successful
 launch can be recovered with `last_completion()` without launching again.
+
+Before transfer, a graph collects deferred replay events when it needs
+another checkpoint. If the backlog reaches `CompletionQueue::default_max_batches`,
+creating another checkpoint can fail before replay. Retry after physical
+reclamation makes progress. Transfer moves pending cleanup to the queue
+and directs subsequent observations of older replays there too.
 
 Waiting for replay alone leaves fixed inputs alive for future replays.
 `release_async` consumes the graph and returns a completion for its final

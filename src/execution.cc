@@ -24,6 +24,25 @@ template <Type... T>
 bool enabled(Type type, List<T...>) {
   return ((type == T && DeviceEnabled<T>::value) || ...);
 }
+struct BatchMarker : detail::SdkPhase {
+  static bool completed(r::Stream stream, bool wait) {
+    if (wait) {
+      Check(r::StreamSynchronize(stream), "wait for unsealed batch");
+      return true;
+    }
+#ifdef WITH_ASCEND
+    // A CANN status query is not a completion fence.
+    return false;
+#else
+    if (!r::GetExtensionCapabilities().stream_query) return false;
+    const auto status = r::StreamQuery(stream);
+    if (r::IsEventNotReady(status)) return false;
+    Check(status, "query unsealed batch");
+    return true;
+#endif
+  }
+};
+
 void require_eager(bool query, const ExecutionContext& c) {
   if (detail::managed_capture_active())
     throw std::logic_error("queue operation during graph capture");
@@ -179,7 +198,7 @@ struct CompletionQueue::State {
     }
   };
   detail::CompletionQueue<r::Stream, r::Event, std::shared_ptr<Entry>,
-                          detail::EventOps>
+                          detail::EventOps, BatchMarker>
       queue;
   struct Checkpoint {
     Completion completion;
@@ -210,7 +229,7 @@ struct CompletionQueue::State {
   void collect(Collection mode) {
     const bool final = mode == Collection::Drain;
     const bool wait = final || mode == Collection::Capacity;
-    const bool force = mode != Collection::Opportunistic;
+    const bool force = mode != Collection::Opportunistic || queue.deferred();
     detail::Reclaimer::Scope retire(reclaimer.get());
     std::exception_ptr failure;
     auto scan = [&](bool block) {
@@ -218,7 +237,14 @@ struct CompletionQueue::State {
         bool confirmed = false;
         try {
           auto* checkpoint = it->completion.state_.get();
-          if (checkpoint == unrecorded) record_submission();
+          if (checkpoint == unrecorded) {
+            detail::SdkPhase permit;
+            if (!permit.active && !block) {
+              ++it;
+              continue;
+            }
+            record_submission();
+          }
           // A later item may need the caller to retry the failed wait.
           // Still poll independent checkpoints after the first error.
           auto result = checkpoint->finish(block && !failure, true);
@@ -351,7 +377,7 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
   state_.reset(new State{ctx, batches, bytes});
   if (ctx.device.type() != Type::kCpu)
-    state_->reclaimer = std::make_shared<detail::Reclaimer>();
+    state_->reclaimer = std::make_shared<detail::Reclaimer>(ctx.device);
   state_->query_capture = r::GetExtensionCapabilities().capture_query;
 }
 void CompletionQueue::submit(Resources incoming,
@@ -386,6 +412,9 @@ Completion CompletionQueue::submit_impl(Resources incoming,
                           : State::Collection::Opportunistic);
   if (s.count && s.full(bytes)) s.collect(State::Collection::Capacity);
   s.maintain(false);
+  if (s.unrecorded || s.queue.deferred())
+    throw std::runtime_error(
+        "checkpoint temporarily unavailable, retry submission");
   if (!track) {
     s.queue.retire(s.ctx.stream,
                    std::make_shared<State::Entry>(s, std::move(resources)));
@@ -426,7 +455,15 @@ void CompletionQueue::drain() {
   require_eager(s.query_capture, s.ctx);
   s.collect(State::Collection::Drain);
   s.maintain(true);
-  if (s.reclaimer) s.reclaimer->drain();
+  if (s.reclaimer) {
+    const auto result = s.reclaimer->drain();
+    if (result.failures)
+      throw std::runtime_error(
+          "physical cleanup failed: error=" +
+          std::to_string(static_cast<long long>(result.status)) +
+          ", failures=" + std::to_string(result.failures) +
+          ", bytes=" + std::to_string(result.bytes));
+  }
 }
 CompletionQueue::State& CompletionQueue::state() const {
   if (!state_) throw std::logic_error("queue destruction in progress");
@@ -477,9 +514,11 @@ struct detail::GraphState : detail::HandleNode {
   std::shared_ptr<Reclaimer> replay_cleanup;
   std::shared_ptr<Reclaimer> replay_destination() {
     if (!replay_cleanup)
-      replay_cleanup = std::make_shared<Reclaimer>();
+      replay_cleanup = std::make_shared<Reclaimer>(ctx.device);
     else
       Check(replay_cleanup->collect_handles(false), "retire replay events");
+    replay_cleanup->check_pressure(
+        ::infini::rt::CompletionQueue::default_max_batches - 1, SIZE_MAX);
     return replay_cleanup;
   }
   // While recording, own graphs retired by the callback without allocating
@@ -634,9 +673,16 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   q.maintain(false);
   detail::Reclaimer::Scope retire(q.reclaimer.get());
   Completion result = s.submitted ? last_completion() : Completion(s.ctx);
+  auto handoff = [&] {
+    if (s.replay_cleanup) {
+      s.replay_cleanup->handoff(q.reclaimer);
+      s.replay_cleanup.reset();
+    }
+  };
   // Once the event has completed the graph is safe to retire. Preserve
   // any destruction error on the returned handle and all replay copies.
   if (result.state_->finish(false).has_value()) {
+    handoff();
     State::retire(state_.release());
     return result;
   }
@@ -650,6 +696,7 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   std::unique_lock<std::mutex> lock(checkpoint.ownership);
   if (!checkpoint.event) {
     lock.unlock();
+    handoff();
     State::retire(state_.release());
     return result;
   }
@@ -658,6 +705,7 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   using Retirement = std::unique_ptr<State, decltype(&State::retire)>;
   auto retired = std::make_shared<Retirement>(nullptr, State::retire);
   q.track(result, bytes, true);
+  handoff();
   s.last.release();
   retired->reset(state_.release());
   checkpoint.owner = std::move(retired);

@@ -124,6 +124,10 @@ if(WITH_NVIDIA)
             FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
     endif()
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_infini_rt_test(test_cleanup_backend test_cleanup_backend.cc)
+        target_link_libraries(test_cleanup_backend PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(test_cleanup_backend PROPERTIES ENABLE_EXPORTS ON)
+        set_tests_properties(test_cleanup_backend PROPERTIES TIMEOUT 60)
         add_infini_rt_test(test_pool_retry test_pool_retry.cc)
         set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
     endif()
@@ -218,6 +222,7 @@ if(WITH_CAMBRICON)
 endif()
 
 if(WITH_ASCEND)
+    add_infini_rt_test(test_ascend_context test_ascend_context.cc)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
     add_infini_rt_backend_runtime_test(
         ASCEND infini::rt::Device::Type::kAscend

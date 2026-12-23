@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -177,8 +178,12 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       caps = runtime::GetExtensionCapabilities();
       // Adaptive pools are reclaimed inside Cache's own context binding.
       // Legacy pools keep device-only cleanup if context lookup fails.
-      if (growth == Growth::PoolStream && caps.stream_context)
-        context_ = runtime::PoolContext(stream_);
+      if (growth == Growth::PoolStream) {
+        if (caps.stream_context)
+          context_ = runtime::PoolContext(stream_);
+        else if (caps.current_context)
+          context_ = runtime::AllocationContext(device_);
+      }
     } catch (...) {
       if (stream_)
         warn(runtime::StreamDestroy(stream_), "partial stream destroy");
@@ -230,6 +235,10 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     return retry;
   }
   void free_block_(const Block& block) {
+    // Covers synchronous trim and rollback as well as final disposal.
+    std::optional<detail::PhysicalPhase> phase;
+    if (!allocation_stream_ && device_.type() != Device::Type::kCpu)
+      phase.emplace();
     const auto status = allocation_stream_ != nullptr
                             ? runtime::FreeAsync(block.ptr, allocation_stream_)
                             : runtime::Free(block.ptr);
@@ -237,6 +246,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     // attributes after cudaFreeAsync is undefined. Never infer ownership
     // from the error code, or retry an address the SDK may have recycled.
     if (status != runtime::kSuccess) {
+      detail::PhysicalPhase::report(status, block.size);
       ++free_diagnostics_.ambiguous_blocks;
       free_diagnostics_.ambiguous_bytes += block.size;
       free_diagnostics_.last_error = status;
@@ -393,22 +403,34 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     ++block->use_count;
     return block->size;
   }
+  // Only the last owner calls this. Count physical allocations once,
+  // including unused bins, oversized blocks and pinned allocations.
+  std::size_t retained_bytes() const noexcept {
+    std::size_t bytes = 0;
+    for (const auto& entry : all_blocks_) bytes += entry.second->size;
+    return bytes;
+  }
   // Pin leases and the pool share this deleter. Only the last reference
   // transfers ownership, without allocating on the observation path.
   static void dispose(State* state) noexcept {
     state->destroy = [](detail::ReclaimNode* node) noexcept {
       delete static_cast<State*>(node);
     };
-    if (!detail::Reclaimer::Scope::defer(state, state->device_)) delete state;
+    if (!detail::Reclaimer::Scope::defer(state, state->device_,
+                                          state->retained_bytes()))
+      delete state;
   }
   ~State() noexcept {
     // The final shared owner, not the user-facing pool object, closes the
     // queue. Never free backing storage if completion cannot be established.
+    std::optional<detail::PhysicalPhase> phase;
+    if (device_.type() != Device::Type::kCpu) phase.emplace();
     try {
       detail::PoolCleanupScope guard(device_, context_);
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
+          detail::PhysicalPhase::report(status, retained_bytes());
           warn(status, "drain before release; resources retained");
           return;
         }
@@ -426,17 +448,24 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
+          detail::PhysicalPhase::report(status, 0);
           warn(status, "complete frees; stream retained");
           return;
         }
-        warn(runtime::StreamDestroy(stream_), "destroy stream");
+        const auto close = runtime::StreamDestroy(stream_);
+        if (close != runtime::kSuccess) detail::PhysicalPhase::report(close, 0);
+        warn(close, "destroy stream");
         stream_ = nullptr;
       }
     } catch (const std::exception& error) {
+      detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
+                                    retained_bytes());
       std::fprintf(stderr,
                    "ReusableMemoryPool cleanup resources retained: %s\n",
                    error.what());
     } catch (...) {
+      detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
+                                    retained_bytes());
       std::fprintf(
           stderr,
           "ReusableMemoryPool cleanup resources retained: unknown error\n");
@@ -465,6 +494,9 @@ ReusableMemoryPool::ReusableMemoryPool(Device device, Growth growth)
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
+std::size_t ReusableMemoryPool::retained_bytes_() const noexcept {
+  return state_->retained_bytes();
+}
 std::size_t ReusableMemoryPool::bucket_size_(std::size_t size) {
   for (auto bytes : kBuckets)
     if (size <= bytes) return bytes;

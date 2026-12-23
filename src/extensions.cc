@@ -491,7 +491,31 @@ PoolCleanupScope::Binding::~Binding() noexcept {
 }  // namespace infini::rt::detail
 #endif
 
-#ifdef WITH_NVIDIA
+#ifdef WITH_ASCEND
+namespace infini::rt::detail {
+DeviceScope::Context::Context(Device::Type target) noexcept {
+  constexpr auto npu = Device::Type::kAscend;
+  if (previous != npu && target != npu) return;
+  // A fresh thread can have no context yet. Let DeviceGuard initialize
+  // the device normally in that case. Otherwise preserve an active ACL
+  // context even if CPU dispatch temporarily hides its device ordinal.
+  if (aclrtGetCurrentContext(&saved) != ACL_SUCCESS) saved = nullptr;
+  if (saved && target == npu && previous != npu) set_runtime_device_type(npu);
+}
+
+DeviceScope::Context::~Context() noexcept {
+  if (runtime_device_type() != previous) set_runtime_device_type(previous);
+  if (!saved) return;
+  aclrtContext current = nullptr;
+  if (aclrtGetCurrentContext(&current) == ACL_SUCCESS && current == saved)
+    return;
+  const auto status = aclrtSetCurrentContext(saved);
+  if (status != ACL_SUCCESS)
+    std::fprintf(stderr, "InfiniRT restore ACL context error=%d\n",
+                 static_cast<int>(status));
+}
+}  // namespace infini::rt::detail
+#elif defined(WITH_NVIDIA)
 namespace infini::rt::detail {
 DeviceScope::Context::Context(Device::Type target) noexcept {
   constexpr auto gpu = Device::Type::kNvidia;

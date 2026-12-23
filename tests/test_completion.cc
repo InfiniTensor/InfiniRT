@@ -214,6 +214,37 @@ void batched_cleanup() {
   check(destroyed == 3, "destroyed event retried");
 }
 
+void deferred_checkpoint() {
+  struct Permit {
+    bool active = false;
+    static bool completed(int stream, bool wait) {
+      if (stream == 1 && !wait) throw std::runtime_error("query failed");
+      return wait || stream == 2;
+    }
+  };
+  struct Ops {
+    int create() { throw std::logic_error("created during release"); }
+    void record(int, int) { throw std::logic_error("recorded during release"); }
+    bool ready(int) { return false; }
+    void wait(int) {}
+    void destroy(int) {}
+  };
+  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops, Permit> queue;
+  auto owner = std::make_shared<int>(0);
+  queue.retire(2, owner);
+  queue.collect(false, true);
+  check(!queue.deferred() && owner.use_count() == 1, "idle batch retained");
+  queue.retire(3, owner);
+  queue.collect(false, true);
+  check(queue.deferred() && owner.use_count() == 2, "busy batch retired");
+  queue.retire(1, owner);
+  failed([&] { queue.collect(false, true); });
+  check(queue.deferred() && owner.use_count() == 3, "query lost ownership");
+  queue.collect(true);
+  check(queue.drained() && !queue.deferred() && owner.use_count() == 1,
+        "stream wait did not retire deferred batches");
+}
+
 void sealed_before_marker_failure() {
   struct Marker {};
   struct Counts {
@@ -945,6 +976,7 @@ void graphs(ExecutionContext ctx) {
 
 int main() {
   batched_cleanup();
+  deferred_checkpoint();
   sealed_before_marker_failure();
   empty_handle();
   if (DeviceEnabled<Device::Type::kCpu>::value) {

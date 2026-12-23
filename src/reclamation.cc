@@ -2,8 +2,12 @@
 
 #include <condition_variable>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <utility>
+
+#include "device_scope.h"
+#include "extension_capabilities.h"
 
 namespace infini::rt::detail {
 namespace {
@@ -16,35 +20,50 @@ std::atomic<unsigned> freeing{0}, closing{0};
 std::mutex admission;
 std::condition_variable idle;
 
-struct PhysicalPhase {
-  PhysicalPhase() {
-    ++freeing;
-    std::unique_lock<std::mutex> lock(admission);
-    idle.wait(lock, [] { return !closing.load(); });
-  }
-  ~PhysicalPhase() { --freeing; }
-};
-
-struct HandlePhase {
-  HandlePhase() {
-    if (freeing.load()) return;
-    ++closing;
-    registered = true;
-    active = !freeing.load();
-  }
-  ~HandlePhase() {
-    if (registered && --closing == 0 && freeing.load()) {
-      std::lock_guard<std::mutex> lock(admission);
-      idle.notify_all();
-    }
-  }
-  bool active = false;
-  bool registered = false;
-};
-
 std::mutex index_mutex;
 Reclaimer* available = nullptr;
 }  // namespace
+
+thread_local PhysicalPhase* PhysicalPhase::current_ = nullptr;
+
+PhysicalPhase::PhysicalPhase() : previous_(current_) {
+  if (!previous_) {
+    ++freeing;
+    std::unique_lock<std::mutex> lock(admission);
+    idle.wait(lock, [] { return !closing.load(); });
+    current_ = this;
+  }
+}
+
+PhysicalPhase::~PhysicalPhase() {
+  if (!previous_) {
+    current_ = nullptr;
+    --freeing;
+  }
+}
+
+void PhysicalPhase::report(runtime::Error status, std::size_t bytes) noexcept {
+  if (!current_ || status == runtime::kSuccess) return;
+  auto& result = current_->result_;
+  if (!result.failures++) result.status = status;
+  result.bytes += bytes;
+}
+
+SdkPhase::SdkPhase() noexcept {
+  if (freeing.load()) return;
+  ++closing;
+  registered = true;
+  active = !freeing.load();
+}
+SdkPhase::~SdkPhase() {
+  if (registered && --closing == 0 && freeing.load()) {
+    std::lock_guard<std::mutex> lock(admission);
+    idle.notify_all();
+  }
+}
+
+Reclaimer::Reclaimer(Device d)
+    : device_(d), context_(runtime::AllocationContext(d)) {}
 
 thread_local Reclaimer* Reclaimer::Scope::active_ = nullptr;
 
@@ -53,10 +72,13 @@ Reclaimer::Scope::Scope(Reclaimer* target) noexcept
 
 Reclaimer::Scope::~Scope() { active_ = previous_; }
 
-bool Reclaimer::Scope::defer(ReclaimNode* node, Device device) noexcept {
+bool Reclaimer::Scope::defer(ReclaimNode* node, Device device,
+                             std::size_t bytes) noexcept {
   if (!active_ || device.type() == Device::Type::kCpu) return false;
   std::lock_guard<std::mutex> lock(active_->mutex_);
   node->next = std::exchange(active_->pending_, node);
+  active_->deferred_bytes_ += bytes;
+  active_->pending_bytes_ += bytes;
   ++active_->pending_count_;
   return true;
 }
@@ -119,19 +141,49 @@ runtime::Error Reclaimer::Scope::retire(HandleNode* node) noexcept {
 }
 
 runtime::Error Reclaimer::submit_handle(HandleNode* node) noexcept {
-  HandlePhase phase;
-  if (phase.active) return node->close(node);
-  std::lock_guard<std::mutex> lock(mutex_);
-  node->next = std::exchange(handles_, node);
-  ++pending_count_;
-  has_handles_ = true;
-  return runtime::kSuccess;
+  std::shared_ptr<Reclaimer> destination;
+  {
+    SdkPhase phase;
+    if (phase.active) return node->close(node);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!successor_) {
+      node->next = std::exchange(handles_, node);
+      ++pending_count_;
+      has_handles_ = true;
+      return runtime::kSuccess;
+    }
+    destination = successor_;
+  }
+  return destination->submit_handle(node);
+}
+
+// A replay handle may be observed long after the graph has been transferred.
+// Move the backlog and redirect racing publications under the same lock.
+void Reclaimer::handoff(
+    const std::shared_ptr<Reclaimer>& destination) noexcept {
+  std::scoped_lock lock(mutex_, destination->mutex_);
+  successor_ = destination;
+  while (handles_) {
+    auto* node = handles_;
+    handles_ = node->next;
+    --pending_count_;
+    node->next = std::exchange(destination->handles_, node);
+    ++destination->pending_count_;
+    destination->has_handles_ = true;
+  }
+  has_handles_ = false;
 }
 
 runtime::Error Reclaimer::collect_handles(bool wait) noexcept {
   if (!has_handles()) return runtime::kSuccess;
-  HandlePhase phase;
+  SdkPhase phase;
   if (!phase.active && !wait) return runtime::kSuccess;
+  std::optional<PoolCleanupScope> guard;
+  try {
+    guard.emplace(device_, context_);
+  } catch (...) {
+    return static_cast<runtime::Error>(1);
+  }
   HandleNode* list;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -149,33 +201,40 @@ runtime::Error Reclaimer::collect_handles(bool wait) noexcept {
   return first;
 }
 
-Reclaimer::~Reclaimer() { drain(); }
+Reclaimer::~Reclaimer() {
+  if (drain().failures)
+    std::fputs("InfiniRT cleanup failed during destruction\n", stderr);
+}
 
-void Reclaimer::drain() noexcept {
+CleanupResult Reclaimer::drain() noexcept {
   Scope boundary(nullptr);
-  if (collect_handles(true) != runtime::kSuccess)
-    std::fputs("InfiniRT handle cleanup failed\n", stderr);
+  const auto close = collect_handles(true);
   ReclaimNode* batch;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     batch = std::exchange(pending_, nullptr);
+    pending_bytes_ -= std::exchange(deferred_bytes_, 0);
   }
   ReclaimNode* blocks;
   {
     std::lock_guard<std::mutex> lock(index_mutex);
     blocks = std::exchange(ready_, nullptr);
     if (blocks) unlink();
-    pending_bytes_ = 0;
   }
-  if (!batch && !blocks) return;
+  if (!batch && !blocks)
+    return {close, static_cast<std::size_t>(close != runtime::kSuccess), 0};
   PhysicalPhase phase;
+  PhysicalPhase::report(close, 0);
   for (auto* list : {batch, blocks}) {
+    const bool cached = list == blocks;
     while (list) {
       auto* node = list;
       list = node->next;
+      if (cached) pending_bytes_ -= static_cast<ReadyStorage*>(node)->capacity;
       --pending_count_;
       node->destroy(node);
     }
   }
+  return phase.result();
 }
 }  // namespace infini::rt::detail

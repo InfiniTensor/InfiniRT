@@ -99,6 +99,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
         throw std::runtime_error(
             "cannot identify pool stream context, status=" +
             std::to_string(context.native_status));
+    } else if (caps.current_context) {
+      context = runtime::AllocationContext(device);
     }
   }
 
@@ -259,36 +261,46 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
     dirty = true;
   }
 
+  // Preserve native failures for the enclosing queue's physical cleanup.
+  struct FailedCheckpoint {
+    runtime::Error status;
+    runtime::Error cleanup = runtime::kSuccess;
+  };
+
   // A failed record leaves the stream unsealed. A failed wait keeps
   // the recorded event. Never retry destruction of a consumed event.
   void finish_checkpoints(bool disposing) {
     for (auto& entry : checkpoints) validate(entry.first);
-    detail::EventOps ops;
+    auto check = [disposing](runtime::Error status, const char* operation) {
+      if (status == runtime::kSuccess) return;
+      if (disposing) throw FailedCheckpoint{status};
+      detail::Check(status, operation);
+    };
     for (auto& [stream, event] : checkpoints) {
       if (event) continue;
-      auto next = ops.create();
-      try {
-        ops.record(next, stream);
-      } catch (...) {
-        (void)runtime::EventDestroy(next);
-        throw;
+      runtime::Event next{};
+      check(runtime::EventCreate(&next), "create completion event");
+      const auto status = runtime::EventRecord(next, stream);
+      if (status != runtime::kSuccess) {
+        const auto close = runtime::EventDestroy(next);
+        if (disposing) throw FailedCheckpoint{status, close};
+        detail::Check(status, "record completion event");
       }
       event = next;
     }
-    std::exception_ptr cleanup;
+    auto cleanup = runtime::kSuccess;
     while (!checkpoints.empty()) {
       auto it = checkpoints.begin();
       auto event = it->second;
-      ops.wait(event);
+      check(runtime::EventSynchronize(event), "wait for completion event");
       checkpoints.erase(it);
-      try {
-        ops.destroy(event);
-      } catch (...) {
-        if (!cleanup) cleanup = std::current_exception();
-      }
+      const auto status = runtime::EventDestroy(event);
+      if (cleanup == runtime::kSuccess) cleanup = status;
+      if (disposing && status != runtime::kSuccess)
+        detail::PhysicalPhase::report(status, 0);
     }
-    if (cleanup) {
-      if (!disposing) std::rethrow_exception(cleanup);
+    if (cleanup != runtime::kSuccess) {
+      if (!disposing) detail::Check(cleanup, "destroy completion event");
       std::fputs("MultiStreamMemoryPool event destruction failed\n", stderr);
     }
   }
@@ -354,12 +366,15 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
 
   static void dispose(Cache* state) noexcept {
     state->destroy = reclaim;
-    if (!detail::Reclaimer::Scope::defer(state, state->pool.device()))
+    if (!detail::Reclaimer::Scope::defer(state, state->pool.device(),
+                                          state->pool.retained_bytes_()))
       reclaim(state);
   }
 
   static void reclaim(detail::ReclaimNode* node) noexcept {
     auto* state = static_cast<Cache*>(node);
+    std::optional<detail::PhysicalPhase> phase;
+    if (state->pool.device().type() != Device::Type::kCpu) phase.emplace();
     try {
       auto device = state->pool.device();
       detail::PoolCleanupScope guard(device, state->context);
@@ -367,10 +382,23 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode {
       if (!state->blocks.empty())
         throw std::logic_error("pool still has live allocations");
       delete state;
+    } catch (FailedCheckpoint error) {
+      detail::PhysicalPhase::report(error.status,
+                                    state->pool.retained_bytes_());
+      if (error.cleanup != runtime::kSuccess)
+        detail::PhysicalPhase::report(error.cleanup, 0);
+      std::fprintf(stderr,
+                   "MultiStreamMemoryPool retains resources: checkpoint "
+                   "error=%lld\n",
+                   static_cast<long long>(error.status));
     } catch (const std::exception& error) {
+      detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
+                                    state->pool.retained_bytes_());
       std::fprintf(stderr, "MultiStreamMemoryPool retains resources: %s\n",
                    error.what());
     } catch (...) {
+      detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
+                                    state->pool.retained_bytes_());
       std::fputs(
           "MultiStreamMemoryPool retains resources after cleanup failure\n",
           stderr);

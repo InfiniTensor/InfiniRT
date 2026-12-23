@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -103,11 +104,18 @@ struct DeviceAllocation : detail::ReadyStorage {
         static_cast<DeviceAllocation*>(node));
     if (!allocation->address) return;
     auto d = allocation->device;
+    std::optional<detail::PhysicalPhase> phase;
+    if (d.type() != Device::Type::kCpu) phase.emplace();
     try {
       detail::PoolCleanupScope guard(d, allocation->context);
-      if (runtime::Free(allocation->address) != runtime::kSuccess)
+      const auto status = runtime::Free(allocation->address);
+      if (status != runtime::kSuccess) {
+        detail::PhysicalPhase::report(status, allocation->capacity);
         std::fputs("InfiniRT storage cleanup failed\n", stderr);
+      }
     } catch (...) {
+      detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
+                                    allocation->capacity);
       std::fputs("InfiniRT storage cleanup context unavailable\n", stderr);
     }
   }

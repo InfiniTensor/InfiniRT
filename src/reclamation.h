@@ -3,6 +3,7 @@
 #include <infini/rt.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 namespace infini::rt::detail {
@@ -23,10 +24,47 @@ struct ReadyStorage : ReclaimNode {
   std::size_t capacity = 0;
 };
 
+// No SDK operation that can serialize behind a free belongs on the
+// observation path unless admission succeeds. Never retain this permit
+// while invoking logical owners.
+class SdkPhase {
+ public:
+  SdkPhase() noexcept;
+  ~SdkPhase();
+  SdkPhase(const SdkPhase&) = delete;
+  SdkPhase& operator=(const SdkPhase&) = delete;
+  bool active = false;
+
+ private:
+  bool registered = false;
+};
+
+struct CleanupResult {
+  runtime::Error status = runtime::kSuccess;
+  std::size_t failures = 0, bytes = 0;
+};
+
+class PhysicalPhase {
+ public:
+  PhysicalPhase();
+  ~PhysicalPhase();
+  PhysicalPhase(const PhysicalPhase&) = delete;
+  PhysicalPhase& operator=(const PhysicalPhase&) = delete;
+  static void report(runtime::Error, std::size_t bytes) noexcept;
+  CleanupResult result() const noexcept { return result_; }
+
+ private:
+  static thread_local PhysicalPhase* current_;
+  PhysicalPhase* previous_;
+  CleanupResult result_;
+};
+
 class Reclaimer {
  public:
+  explicit Reclaimer(Device);
   ~Reclaimer();
-  void drain() noexcept;
+  void handoff(const std::shared_ptr<Reclaimer>& destination) noexcept;
+  CleanupResult drain() noexcept;
   bool has_handles() const noexcept { return has_handles_.load(); }
   runtime::Error collect_handles(bool wait) noexcept;
   void check_pressure(std::size_t batches, std::size_t bytes) const;
@@ -40,7 +78,7 @@ class Reclaimer {
     ~Scope();
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
-    static bool defer(ReclaimNode*, Device) noexcept;
+    static bool defer(ReclaimNode*, Device, std::size_t bytes) noexcept;
     static bool cache(ReadyStorage*) noexcept;
     static runtime::Error retire(HandleNode*) noexcept;
 
@@ -51,7 +89,11 @@ class Reclaimer {
 
  private:
   runtime::Error submit_handle(HandleNode*) noexcept;
+  const Device device_;
+  const runtime::GraphContext context_;
   std::mutex mutex_;
+  std::shared_ptr<Reclaimer> successor_;
+  std::size_t deferred_bytes_ = 0;
   std::atomic<bool> has_handles_{false};
   ReclaimNode* pending_ = nullptr;
   HandleNode* handles_ = nullptr;

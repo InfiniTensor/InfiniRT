@@ -35,7 +35,7 @@ std::atomic<int> records{0};
 std::atomic<bool> fail_create{false}, freeing{false};
 std::atomic<bool> hold_free{false};
 std::atomic<bool> hold_wait{false}, waiting{false};
-std::atomic<int> events{0}, execs{0}, graphs{0}, allocations{0};
+std::atomic<int> created{0}, events{0}, execs{0}, graphs{0}, allocations{0};
 constexpr std::size_t block_size = 4u << 20;
 // Check the observer's path even on drivers that do not serialize SDK
 // destruction behind a synchronous free on another thread.
@@ -49,7 +49,9 @@ Error Malloc(void** ptr, std::size_t bytes) {
 }
 
 Error EventCreate(Event* event) {
+  CHECK(!observing);
   if (fail_create.exchange(false)) return cudaErrorMemoryAllocation;
+  ++created;
   return cudaEventCreate(reinterpret_cast<cudaEvent_t*>(event));
 }
 
@@ -87,6 +89,7 @@ Error GraphDestroy(Graph graph) {
 }
 
 Error EventRecord(Event event, Stream stream) {
+  CHECK(!observing);
   ++records;
   if (fail_record.exchange(false)) return cudaErrorInvalidValue;
   return cudaEventRecord(reinterpret_cast<cudaEvent_t>(event), stream);
@@ -237,7 +240,9 @@ enum class Second {
   Transfer,
   Retired,
   Concurrent,
-  Replay
+  Replay,
+  OlderReplay,
+  External
 };
 
 void consecutive(ExecutionContext ctx, Second mode, Gate start, Gate tail,
@@ -322,11 +327,13 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
   {
     auto a = std::make_unique<CompletionQueue>(ctx);
     CompletionQueue b(other);
+    std::shared_ptr<void> external;
     Resources first, second;
     {
       auto storage = ctx.workspace(4096);
       allocation = const_cast<void*>(storage.data());
       first.hold(storage);
+      if (mode == Second::External) external = storage.retain();
     }
     freeing = false;
     frees = events = execs = graphs = 0;
@@ -336,20 +343,22 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
     int signals = 0;
     second.hold(std::shared_ptr<void>(nullptr, [&](void*) {
       ++signals;
-      tail.open();
+      if (mode != Second::OlderReplay && mode != Second::External) tail.open();
     }));
     auto work = [&] {
       CHECK(cudaMemsetAsync(dst, 7, 4096, other.stream) == cudaSuccess);
     };
     auto observe = [&](Completion done, CapturedGraph* graph) {
       CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
-      CHECK(signals == 0);
+      CHECK(signals == (mode == Second::OlderReplay ? 1 : 0));
       tail.close_on(other.stream);
       with_watchdog(tail, [&] {
         hold_free = mode != Second::Drain;
         std::thread cleanup([&] {
           CHECK(cudaSetDevice(0) == cudaSuccess);
-          if (mode == Second::Timed || mode == Second::Transfer)
+          if (mode == Second::External)
+            external.reset();
+          else if (mode == Second::Timed || mode == Second::Transfer)
             a.reset();
           else
             a->drain();
@@ -360,11 +369,12 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
           std::this_thread::yield();
         }
         observing = mode != Second::Drain;
-        if (mode == Second::Replay) {
-          // The graph still owns the resources. Only the first observer
-          // of its launch can open the tail, before any queue handoff.
+        if (mode == Second::Replay || mode == Second::OlderReplay ||
+            mode == Second::External) {
+          // The tail requires the first observer to return. Releasing
+          // logical owners alone cannot wake it.
           CHECK(done.query());
-          CHECK(signals == 0);
+          CHECK(signals == (mode == Second::Replay ? 0 : 1));
           tail.open();
         } else if (mode == Second::Concurrent) {
           waiting = false;
@@ -418,18 +428,24 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
         CHECK(!fail_destroy);
       }
       b.drain();
-      CHECK(frees == 1 && events == 2 && signals == 1);
+      CHECK(frees == 1 && signals == 1);
+      CHECK(events == (mode == Second::OlderReplay ? 3 : 2));
       check_data(dst, 7);
     };
     if (mode == Second::Graph || mode == Second::Transfer ||
         mode == Second::Retired || mode == Second::Concurrent ||
-        mode == Second::Replay) {
+        mode == Second::Replay || mode == Second::OlderReplay) {
       auto graph = CapturedGraph::capture(other, std::move(second), work);
       start.close_on(other.stream);
       auto done = graph.launch_async(other);
       if (mode == Second::Retired) done = graph.release_async(b);
       start.open();
       if (mode == Second::Graph) done.wait();
+      if (mode == Second::OlderReplay) {
+        // Keep only the first replay's handle after retiring the graph.
+        graph.launch_async(other).wait();
+        graph.release_async(b).wait();
+      }
       observe(done, mode == Second::Retired ? nullptr : &graph);
       CHECK(execs == 1 && graphs == 1);
     } else {
@@ -479,10 +495,13 @@ void bounded(ExecutionContext ctx, Loop mode) {
   queue.drain();
 }
 
-// A previous ordinary submission leaves a spare event. B cannot release
-// its owner until the start gate opens. Closing the spare before observing
-// B would block behind A's free, which is waiting for B's signal.
-void mixed(ExecutionContext ctx, Gate start, Gate tail) {
+enum class Mixed { DrainSpare, Exact, Sealed, Reuse };
+
+// B cannot release its owner until the start gate opens. Closing a spare
+// event or creating/recording a marker for the tail before observing B can
+// block behind A's free, which is waiting for B's signal.
+void mixed(ExecutionContext ctx, Gate start, Gate tail, Mixed mode) {
+  std::fprintf(stderr, "mixed=%d\n", int(mode));
   auto other = ctx;
   CHECK(runtime::StreamCreate(&other.stream) == runtime::kSuccess);
   {
@@ -495,20 +514,38 @@ void mixed(ExecutionContext ctx, Gate start, Gate tail) {
     }
     freeing = false;
     a.submit_async(std::move(first), [] {}).wait();
-    b.submit({}, [] {});
-    b.poll();
-    CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
-    b.poll();
+    if (mode == Mixed::DrainSpare || mode == Mixed::Reuse) {
+      b.submit({}, [] {});
+      b.poll();
+      CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
+      b.poll();
+    }
     int signals = 0;
     second.hold(std::shared_ptr<void>(nullptr, [&](void*) {
       ++signals;
       tail.open();
     }));
-    b.submit_async(std::move(second), [&] {
-       start.close_on(other.stream);
-     }).release();
-    tail.close_on(other.stream);
+    auto first_work = [&] { start.close_on(other.stream); };
+    if (mode == Mixed::Sealed) {
+      b.submit(std::move(second), first_work);
+      b.poll();
+    } else {
+      b.submit_async(std::move(second), first_work).release();
+    }
+    if (mode == Mixed::DrainSpare) {
+      tail.close_on(other.stream);
+    } else {
+      cudaEvent_t ready;
+      CHECK(cudaEventCreate(&ready) == cudaSuccess);
+      CHECK(cudaEventRecord(ready, other.stream) == cudaSuccess);
+      b.submit({}, [&] { tail.close_on(other.stream); });
+      start.open();
+      CHECK(cudaEventSynchronize(ready) == cudaSuccess);
+      CHECK(cudaEventDestroy(ready) == cudaSuccess);
+      CHECK(signals == 0);
+    }
     with_watchdog(tail, [&] {
+      hold_free = mode != Mixed::DrainSpare;
       std::thread cleanup([&] {
         CHECK(cudaSetDevice(0) == cudaSuccess);
         a.drain();
@@ -518,15 +555,23 @@ void mixed(ExecutionContext ctx, Gate start, Gate tail) {
         CHECK(std::chrono::steady_clock::now() < deadline);
         std::this_thread::yield();
       }
-      std::thread release([&] {
-        std::this_thread::sleep_for(25ms);
-        start.open();
-      });
-      b.drain();
+      if (mode == Mixed::DrainSpare) {
+        std::thread release([&] {
+          std::this_thread::sleep_for(25ms);
+          start.open();
+        });
+        b.drain();
+        release.join();
+      } else {
+        observing = true;
+        b.poll();
+        observing = false;
+        hold_free = false;
+      }
       CHECK(signals == 1);
-      release.join();
       cleanup.join();
     });
+    b.drain();
     CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
   }
   CHECK(runtime::StreamDestroy(other.stream) == runtime::kSuccess);
@@ -563,6 +608,95 @@ void retention_limit(ExecutionContext ctx) {
     rejected = true;
   }
   CHECK(rejected && !runs);
+  queue.drain();
+  queue.submit({}, [&] { ++runs; });
+  queue.drain();
+  CHECK(runs == 1);
+}
+
+// Keep another queue inside its physical release phase without blocking
+// the replay stream. A graph can outlive thousands of observed replays.
+void replay_limit(ExecutionContext ctx) {
+  auto other = ctx;
+  CHECK(runtime::StreamCreate(&other.stream) == runtime::kSuccess);
+  {
+    CompletionQueue queue(ctx);
+    Resources first;
+    {
+      auto storage = ctx.workspace(4096);
+      allocation = const_cast<void*>(storage.data());
+      first.hold(storage);
+    }
+    queue.submit_async(std::move(first), [] {}).wait();
+    auto output = other.workspace(8192);
+    Resources inputs;
+    inputs.hold(output);
+    auto* dst = const_cast<void*>(output.data());
+    auto graph = CapturedGraph::capture(other, std::move(inputs), [&] {
+      CHECK(cudaMemsetAsync(dst, 9, 8192, other.stream) == cudaSuccess);
+    });
+    graph.launch_async(other).wait();
+    freeing = false;
+    hold_free = true;
+    created = events = 0;
+    std::thread cleanup([&] {
+      CHECK(cudaSetDevice(0) == cudaSuccess);
+      queue.drain();
+    });
+    auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!freeing) {
+      CHECK(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    constexpr int limit = 256;
+    int runs = 0;
+    for (; runs < 2 * limit; ++runs) {
+      Completion done;
+      try {
+        done = graph.launch_async(other);
+      } catch (const std::runtime_error&) {
+        CHECK(created - events >= limit);
+        break;
+      }
+      done.wait();
+      CHECK(created - events <= limit + 1);
+    }
+    std::fprintf(stderr, "replays=%d pending=%d\n", runs, created - events);
+    hold_free = false;
+    cleanup.join();
+    graph.launch_async(other).wait();
+    CHECK(created == events);
+    check_data(dst, 9);
+  }
+  CHECK(runtime::StreamDestroy(other.stream) == runtime::kSuccess);
+}
+
+void pool_limit(ExecutionContext ctx, bool pinned) {
+  CompletionQueue queue(ctx, 256, 1024);
+  Resources resources;
+  if (pinned) {
+    ReusableMemoryPool pool(ctx.device);
+    auto* data = pool.allocate(4096);
+    pool.begin_pin_mode();
+    pool.retain_for_capture(data);
+    resources.hold(pool.commit_pin_mode());
+    CHECK(cudaStreamSynchronize(pool.stream()) == cudaSuccess);
+    pool.deallocate(data);
+  } else {
+    MultiStreamMemoryPool pool(ctx.device);
+    auto block = pool.allocate_shared(4096, ctx.stream);
+    resources.hold(Storage::import(ctx.device, block.get(), 4096, block,
+                                   MemoryKind::Device));
+  }
+  queue.submit_async(std::move(resources), [] {}).wait();
+  queue.poll();
+  int runs = 0;
+  try {
+    queue.submit({}, [&] { ++runs; });
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+    CHECK(runs == 0);
+  }
   queue.drain();
   queue.submit({}, [&] { ++runs; });
   queue.drain();
@@ -795,8 +929,14 @@ int main(int argc, char** argv) {
     consecutive(ctx, Second::Query, start, tail, true);
     independent(ctx, Second::Concurrent, start, tail);
     independent(ctx, Second::Replay, start, tail);
-    mixed(ctx, start, tail);
+    independent(ctx, Second::OlderReplay, start, tail);
+    independent(ctx, Second::External, start, tail);
+    for (auto mode :
+         {Mixed::DrainSpare, Mixed::Exact, Mixed::Sealed, Mixed::Reuse})
+      mixed(ctx, start, tail, mode);
     retention_limit(ctx);
+    replay_limit(ctx);
+    for (bool pinned : {false, true}) pool_limit(ctx, pinned);
     peer(ctx);
   }
   CHECK(cudaFreeHost(host) == cudaSuccess);

@@ -12,7 +12,15 @@ namespace infini::rt::detail {
 
 // A checkpoint covers all retirements preceding its record on the same stream.
 // The caller serializes access and selects the owning device.
-template <class Stream, class Event, class Resource, class Ops>
+struct UnrestrictedMarker {
+  bool active = true;
+  template <class Stream>
+  static bool completed(Stream, bool) {
+    return false;
+  }
+};
+template <class Stream, class Event, class Resource, class Ops,
+          class Marker = UnrestrictedMarker>
 class CompletionQueue {
  public:
   explicit CompletionQueue(Ops ops = Ops{}) : ops_(std::move(ops)) {}
@@ -34,6 +42,7 @@ class CompletionQueue {
       if (!item.second.sealed.empty()) return true;
     return false;
   }
+  bool deferred() const noexcept { return deferred_; }
   bool drained() const noexcept {
     return lanes_.empty() && reusable_.empty() && !failure_;
   }
@@ -68,27 +77,31 @@ class CompletionQueue {
     for (const auto& [stream, lane] : lanes_)
       if (!lane.open.empty() || !lane.sealed.empty()) validate(stream);
     bool pending = false;
+    bool deferred = false;
     for (auto& [stream, lane] : lanes_) {
       if (!failure_ && !lane.open.empty()) {
-        const auto previous = lane.sealed.size();
-        bool acquired = false;
-        try {
-          auto& batch = lane.sealed.emplace_back();
-          if (reusable_.empty()) {
-            batch.event = ops_.create();
-          } else {
-            batch.event = reusable_.back();
-            reusable_.pop_back();
+        Marker permit;
+        if (permit.active) {
+          const auto previous = lane.sealed.size();
+          bool acquired = false;
+          try {
+            auto& batch = lane.sealed.emplace_back();
+            if (reusable_.empty()) {
+              batch.event = ops_.create();
+            } else {
+              batch.event = reusable_.back();
+              reusable_.pop_back();
+            }
+            acquired = true;
+            ops_.record(batch.event, stream);
+            batch.resources.swap(lane.open);
+          } catch (...) {
+            // Keep the open owners quarantined. Only successful records
+            // belong to the FIFO, even when creation or allocation failed.
+            failure_ = std::current_exception();
+            if (acquired) unrecorded_ = lane.sealed.back().event;
+            if (lane.sealed.size() != previous) lane.sealed.pop_back();
           }
-          acquired = true;
-          ops_.record(batch.event, stream);
-          batch.resources.swap(lane.open);
-        } catch (...) {
-          // Keep the open owners quarantined. Only successful records
-          // belong to the FIFO, even when creation or allocation failed.
-          failure_ = std::current_exception();
-          if (acquired) unrecorded_ = lane.sealed.back().event;
-          if (lane.sealed.size() != previous) lane.sealed.pop_back();
         }
       }
       // An observation error leaves the recorded fence and its owners in
@@ -103,10 +116,20 @@ class CompletionQueue {
         reusable_.push_back(event);
         lane.sealed.pop_front();
       }
-      if (!lane.sealed.empty()) pending = true;
+      // If a physical release prevented recording, first retire all prior
+      // owners. Only a confirmed stream boundary can replace the marker.
+      if (!failure_ && !lane.open.empty()) {
+        deferred_ = true;
+        if (lane.sealed.empty() && Marker::completed(stream, wait))
+          lane.open.clear();
+        else
+          deferred = true;
+      }
+      if (!lane.sealed.empty() || deferred) pending = true;
     }
+    deferred_ = deferred;
     pending_ = pending;
-    if (wait && !failure_) lanes_.clear();
+    if (wait && !failure_ && !pending) lanes_.clear();
   }
 
   // Do not close a spare event while a later logical owner might still
@@ -154,6 +177,7 @@ class CompletionQueue {
 
   unsigned ticks_ = 0;
   bool pending_ = false;
+  bool deferred_ = false;
 
   Ops ops_;
 

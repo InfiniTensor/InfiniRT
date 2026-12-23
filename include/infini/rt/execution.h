@@ -100,7 +100,9 @@ class Completion {
 // Reserve retention before attempting submission, including partial failures.
 class CompletionQueue {
  public:
-  explicit CompletionQueue(ExecutionContext, std::size_t max_batches = 256,
+  static constexpr std::size_t default_max_batches = 256;
+  explicit CompletionQueue(ExecutionContext,
+                           std::size_t max_batches = default_max_batches,
                            std::size_t max_bytes = 1ull << 30);
   ~CompletionQueue() noexcept;
   void submit(Resources, const std::function<void()>& work);

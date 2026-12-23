@@ -3,8 +3,8 @@
 #include <infini/rt/device_guard.h>
 
 namespace infini::rt::detail {
-#ifdef WITH_NVIDIA
-// cudaSetDevice selects the primary context even on the current device.
+#if defined(WITH_NVIDIA) || defined(WITH_ASCEND)
+// Selecting the same device can still replace a user context.
 // Keep the extra native state private to the library so a guard built with
 // older installed headers retains its original layout.
 class DeviceScope {
@@ -22,7 +22,11 @@ class DeviceScope {
     explicit Context(Device::Type target) noexcept;
     ~Context() noexcept;
     Device::Type previous = runtime_device_type();
+#ifdef WITH_ASCEND
+    aclrtContext saved = nullptr;
+#else
     CUcontext saved = nullptr;
+#endif
   } context_;
   DeviceGuard guard_;
 };
@@ -41,6 +45,18 @@ class PoolCleanupScope {
         binding_(owner),
 #endif
         device_(device.type(), device.index(), true) {
+#ifdef WITH_ASCEND
+    // DeviceScope already saved the caller's context, including across
+    // devices. ACL has no context stack, so bind after device selection.
+    if (device.type() == Device::Type::kAscend && owner.valid()) {
+      aclrtContext current = nullptr;
+      if (owner.device != device || !owner.context ||
+          aclrtGetCurrentContext(&current) != ACL_SUCCESS ||
+          (current != owner.context &&
+           aclrtSetCurrentContext(owner.context) != ACL_SUCCESS))
+        throw std::runtime_error("cannot enter Ascend cleanup context");
+    }
+#endif
   }
 
  private:
