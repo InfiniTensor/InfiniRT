@@ -17,10 +17,16 @@ struct Completion::State : detail::HandleNode,
                            std::enable_shared_from_this<State> {
   explicit State(const ExecutionContext& c) : ctx(c) {}
   ~State() noexcept;
+  // A superseded replay can lose its last public reference before anyone
+  // observes it. Its state must remain available as a native cleanup node.
+  static Completion replay(const ExecutionContext&);
+  static void dispose_replay(State*) noexcept;
   void prepare();
   void record();
   // Empty while pending. A value confirms completion even if cleanup failed.
-  std::optional<runtime::Error> finish(bool block, bool collecting = false);
+  enum class Evidence { Event, CompletedStream };
+  std::optional<runtime::Error> finish(bool block, bool collecting = false,
+                                       Evidence = Evidence::Event);
 
   ExecutionContext ctx;
   runtime::Event event{}, consumed{};

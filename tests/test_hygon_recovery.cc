@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "../src/extension_capabilities.h"
+
 namespace {
 namespace r = infini::rt::runtime;
 #define CHECK(expr)                                           \
@@ -153,6 +155,16 @@ void retry_initialization(Replay& a, Replay& b) {
   other.join();
 }
 
+void check_unmarked_query() {
+  // Native completion alone cannot retire either a pending graph or a
+  // failed tail. A managed poll must leave the next marker to its owner.
+  OK(cudaStreamSynchronize(watched));
+  OK(cudaStreamQuery(watched));
+  const int before = attempts;
+  CHECK(r::QueryWithoutGraphMarker(watched) == cudaErrorNotReady);
+  CHECK(attempts == before);
+}
+
 void retry_marker(Replay& replay, bool blocking, bool device_sync) {
   void* unrelated{};
   OK(r::Malloc(&unrelated, 64));
@@ -165,6 +177,7 @@ void retry_marker(Replay& replay, bool blocking, bool device_sync) {
   failures = 2;
   CHECK(r::GraphLaunch(replay.exec, watched) == cudaErrorMemoryAllocation);
   CHECK(attempts == 1 && launches == 1);
+  check_unmarked_query();
   unsigned char value = 0;
   if (blocking) {
     CHECK(r::StreamSynchronize(nullptr) == cudaErrorMemoryAllocation);
@@ -184,6 +197,7 @@ void retry_marker(Replay& replay, bool blocking, bool device_sync) {
   CHECK(attempts == 3 && !failures);
   OK(r::DeviceSynchronize());
   OK(r::StreamSynchronize(watched));
+  OK(r::QueryWithoutGraphMarker(watched));
   CHECK(attempts == 3 && launches == 1);
   OK(r::Memcpy(&value, replay.data, 1, r::kMemcpyDeviceToHost));
   CHECK(value == 77);
@@ -288,6 +302,7 @@ void partial_primary() {
     attempts = launches = 0;
     OK(r::GraphLaunch(replay.exec, watched));
     CHECK(launches == 1 && attempts == (hide_retain ? 1 : 0));
+    if (!hide_retain) check_unmarked_query();
     OK(cuCtxPopCurrent(&popped));
     CHECK(popped == primary);
     unsigned char value = 0;

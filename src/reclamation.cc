@@ -141,20 +141,39 @@ runtime::Error Reclaimer::Scope::retire(HandleNode* node) noexcept {
 }
 
 runtime::Error Reclaimer::submit_handle(HandleNode* node) noexcept {
+  SdkPhase phase;
+  if (phase.active) return node->close(node);
+  enqueue_handle(node);
+  return runtime::kSuccess;
+}
+
+runtime::Error Reclaimer::retire_unobserved(HandleNode* node) noexcept {
+  SdkPhase phase;
+  if (phase.active) {
+    try {
+      PoolCleanupScope guard(device_, context_);
+      return node->close(node);
+    } catch (...) {
+      // Preserve the handle for collection on its original device.
+    }
+  }
+  enqueue_handle(node);
+  return runtime::kSuccess;
+}
+
+void Reclaimer::enqueue_handle(HandleNode* node) noexcept {
   std::shared_ptr<Reclaimer> destination;
   {
-    SdkPhase phase;
-    if (phase.active) return node->close(node);
     std::lock_guard<std::mutex> lock(mutex_);
     if (!successor_) {
       node->next = std::exchange(handles_, node);
       ++pending_count_;
       has_handles_ = true;
-      return runtime::kSuccess;
+      return;
     }
     destination = successor_;
   }
-  return destination->submit_handle(node);
+  destination->enqueue_handle(node);
 }
 
 // A replay handle may be observed long after the graph has been transferred.

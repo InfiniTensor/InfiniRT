@@ -35,7 +35,13 @@ struct BatchMarker : detail::SdkPhase {
     return false;
 #else
     if (!r::GetExtensionCapabilities().stream_query) return false;
+#ifdef WITH_HYGON
+    // A normal DTK stream query can first record a graph tail. Defer
+    // observation rather than entering that marker path during a free.
+    const auto status = r::QueryWithoutGraphMarker(stream);
+#else
     const auto status = r::StreamQuery(stream);
+#endif
     if (r::IsEventNotReady(status)) return false;
     Check(status, "query unsealed batch");
     return true;
@@ -237,17 +243,24 @@ struct CompletionQueue::State {
         bool confirmed = false;
         try {
           auto* checkpoint = it->completion.state_.get();
+          using Evidence = Completion::State::Evidence;
+          auto evidence = Evidence::Event;
           if (checkpoint == unrecorded) {
             detail::SdkPhase permit;
-            if (!permit.active && !block) {
+            if (permit.active) {
+              record_submission();
+            } else if (BatchMarker::completed(ctx.stream, block && !failure)) {
+              // A throwing callback never exported this checkpoint. The
+              // stream boundary covers its prefix, not the unrecorded event.
+              evidence = Evidence::CompletedStream;
+            } else {
               ++it;
               continue;
             }
-            record_submission();
           }
           // A later item may need the caller to retry the failed wait.
           // Still poll independent checkpoints after the first error.
-          auto result = checkpoint->finish(block && !failure, true);
+          auto result = checkpoint->finish(block && !failure, true, evidence);
           if (!result) {
             // A failed submission must be sealed before any new work,
             // even behind a pending event. Otherwise FIFO waits can
@@ -257,6 +270,7 @@ struct CompletionQueue::State {
             continue;
           }
           // A destroy error still consumes the confirmed event.
+          if (checkpoint == unrecorded) unrecorded = nullptr;
           confirmed = true;
           Check(*result, "destroy completion event");
         } catch (...) {
@@ -627,7 +641,7 @@ Completion CapturedGraph::launch_impl(const ExecutionContext& c, bool track) {
     throw std::logic_error("foreign or capturing graph context");
   Completion result;
   if (track) {
-    result = Completion(s.ctx);
+    result = Completion::State::replay(s.ctx);
     result.state_->reclaimer = s.replay_destination();
     result.state_->prepare();
   }
@@ -650,8 +664,17 @@ Completion CapturedGraph::last_completion() {
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   if (!s.replay_stream_ready())
     throw std::logic_error("foreign or capturing graph context");
-  Completion result(s.ctx);
-  result.state_->reclaimer = s.replay_destination();
+  auto destination = s.replay_destination();
+  detail::SdkPhase permit;
+  if (!permit.active) {
+    if (!BatchMarker::completed(s.ctx.stream, false))
+      throw std::runtime_error(
+          "graph checkpoint temporarily unavailable, retry observation");
+    s.last = Completion(s.ctx);
+    return s.last;
+  }
+  auto result = Completion::State::replay(s.ctx);
+  result.state_->reclaimer = std::move(destination);
   result.state_->prepare();
   result.state_->record();
   s.last = result;

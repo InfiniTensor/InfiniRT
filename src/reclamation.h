@@ -64,6 +64,7 @@ class Reclaimer {
   explicit Reclaimer(Device);
   ~Reclaimer();
   void handoff(const std::shared_ptr<Reclaimer>& destination) noexcept;
+  runtime::Error retire_unobserved(HandleNode*) noexcept;
   CleanupResult drain() noexcept;
   bool has_handles() const noexcept { return has_handles_.load(); }
   runtime::Error collect_handles(bool wait) noexcept;
@@ -89,6 +90,7 @@ class Reclaimer {
 
  private:
   runtime::Error submit_handle(HandleNode*) noexcept;
+  void enqueue_handle(HandleNode*) noexcept;
   const Device device_;
   const runtime::GraphContext context_;
   std::mutex mutex_;

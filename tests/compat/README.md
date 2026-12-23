@@ -98,6 +98,27 @@ InfiniRT (nonblocking=0) or supplied by the SDK with cudaStreamNonBlocking
 after 5,000 launches. submit_us excludes that synchronization. Use the Hygon
 CTest for concurrent correctness and polling coverage.
 
+For repeatable Linux measurements, check the CPU and device NUMA topology
+with `lscpu -e=CPU,NODE,CORE` and `rocm-smi --showtoponuma`. DTK helper
+threads can expand their CPU masks even when the process starts under
+`taskset`. Pick idle, distinct physical cores near the card. Set `MAIN` to
+one core and `AUX` to a comma-separated list of one core per helper, in
+increasing thread-ID order. Replace the launch line above with
+
+~~~bash
+REPLAY_AUX_CPUS="$AUX" LD_LIBRARY_PATH="$sdk/lib:$LD_LIBRARY_PATH" \
+    taskset -c "$MAIN" ./replay "$i"
+~~~
+
+With this option the benchmark binds its own helpers before warmup and
+checks thread identities and affinity before and after timing. A count
+mismatch reports the observed number of helpers. A failed check exits
+with status 5. Leave `REPLAY_AUX_CPUS` unset for the default behavior.
+Run audit separately under the same placement. For a noisy comparison
+alternate BASE/NEXT/NEXT/BASE and NEXT/BASE/BASE/NEXT blocks, using the
+same offset within each block. Compare the two BASE runs and the two
+NEXT runs in each block to measure same-library variation.
+
 ## Hygon synchronization and readback
 
 Build `hygon_completion.cc` with the same command as `hygon_replay.cc` above,

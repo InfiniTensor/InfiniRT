@@ -242,6 +242,12 @@ enum class Second {
   Concurrent,
   Replay,
   OlderReplay,
+  DropReplay,
+  DropReplayAtPoll,
+  PlainTransfer,
+  PendingTransfer,
+  Throwing,
+  PendingThrow,
   External
 };
 
@@ -336,22 +342,33 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
       if (mode == Second::External) external = storage.retain();
     }
     freeing = false;
-    frees = events = execs = graphs = 0;
+    frees = created = events = execs = graphs = 0;
     a->submit_async(std::move(first), [] {}).wait();
     auto output = other.workspace(8192);
     auto* dst = const_cast<void*>(output.data());
+    const bool older = mode == Second::OlderReplay ||
+                       mode == Second::DropReplay ||
+                       mode == Second::DropReplayAtPoll;
+    const bool plain =
+        mode == Second::PlainTransfer || mode == Second::PendingTransfer;
+    const bool throwing =
+        mode == Second::Throwing || mode == Second::PendingThrow;
+    const bool pending =
+        mode == Second::PendingTransfer || mode == Second::PendingThrow;
     int signals = 0;
     second.hold(std::shared_ptr<void>(nullptr, [&](void*) {
       ++signals;
-      if (mode != Second::OlderReplay && mode != Second::External) tail.open();
+      if (!older && mode != Second::External) tail.open();
     }));
     auto work = [&] {
       CHECK(cudaMemsetAsync(dst, 7, 4096, other.stream) == cudaSuccess);
     };
     auto observe = [&](Completion done, CapturedGraph* graph) {
-      CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
-      CHECK(signals == (mode == Second::OlderReplay ? 1 : 0));
-      tail.close_on(other.stream);
+      if (!pending) CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
+      CHECK(signals == (older ? 1 : 0));
+      // Without an exact marker, completion must be provable independently
+      // of the stream awaiting the owner's signal.
+      tail.close_on(plain || throwing ? ctx.stream : other.stream);
       with_watchdog(tail, [&] {
         hold_free = mode != Second::Drain;
         std::thread cleanup([&] {
@@ -369,8 +386,37 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
           std::this_thread::yield();
         }
         observing = mode != Second::Drain;
-        if (mode == Second::Replay || mode == Second::OlderReplay ||
-            mode == Second::External) {
+        if (mode == Second::DropReplay) {
+          done.release();
+          CHECK(!done.valid());
+          tail.open();
+        } else if (mode == Second::DropReplayAtPoll) {
+          b.poll();
+          CHECK(done.query());
+          tail.open();
+        } else if (plain || throwing) {
+          if (pending) {
+            if (plain) {
+              try {
+                graph->release_async(b);
+                CHECK(false);
+              } catch (const std::runtime_error& error) {
+                CHECK(std::strstr(error.what(), "temporarily unavailable"));
+              }
+            } else {
+              b.poll();
+            }
+            CHECK(signals == 0);
+            start.open();
+            CHECK(cudaStreamSynchronize(other.stream) == cudaSuccess);
+          }
+          if (plain)
+            done = graph->release_async(b);
+          else
+            b.poll();
+          CHECK(signals == 1);
+        } else if (mode == Second::Replay || mode == Second::OlderReplay ||
+                   mode == Second::External) {
           // The tail requires the first observer to return. Releasing
           // logical owners alone cannot wake it.
           CHECK(done.query());
@@ -405,7 +451,7 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
           CHECK(graph->release_async(b).query());
         else
           CHECK(done.query());
-        CHECK(done.query());
+        if (mode != Second::DropReplay && !throwing) CHECK(done.query());
         observing = false;
         hold_free = false;
         cleanup.join();
@@ -429,25 +475,51 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
       }
       b.drain();
       CHECK(frees == 1 && signals == 1);
-      CHECK(events == (mode == Second::OlderReplay ? 3 : 2));
+      const int expected = plain ? 1 : (older ? 3 : 2);
+      CHECK(events == expected + (mode == Second::DropReplayAtPoll));
+      CHECK(events == created);
       check_data(dst, 7);
     };
     if (mode == Second::Graph || mode == Second::Transfer ||
         mode == Second::Retired || mode == Second::Concurrent ||
-        mode == Second::Replay || mode == Second::OlderReplay) {
+        mode == Second::Replay || older || plain) {
       auto graph = CapturedGraph::capture(other, std::move(second), work);
       start.close_on(other.stream);
-      auto done = graph.launch_async(other);
+      Completion done;
+      if (plain)
+        graph.launch(other);
+      else
+        done = graph.launch_async(other);
       if (mode == Second::Retired) done = graph.release_async(b);
-      start.open();
+      if (!pending) start.open();
       if (mode == Second::Graph) done.wait();
-      if (mode == Second::OlderReplay) {
+      if (older) {
         // Keep only the first replay's handle after retiring the graph.
         graph.launch_async(other).wait();
         graph.release_async(b).wait();
+        if (mode == Second::DropReplayAtPoll) {
+          Resources retained;
+          retained.hold(std::make_shared<Completion>(std::move(done)));
+          done = b.submit_async(std::move(retained), [] {});
+        }
       }
-      observe(done, mode == Second::Retired ? nullptr : &graph);
+      observe(std::move(done), mode == Second::Retired ? nullptr : &graph);
       CHECK(execs == 1 && graphs == 1);
+    } else if (throwing) {
+      if (pending) start.close_on(other.stream);
+      struct CallbackFailure {};
+      int calls = 0;
+      try {
+        b.submit_async(std::move(second), [&] {
+           ++calls;
+           work();
+           throw CallbackFailure{};
+         }).release();
+        CHECK(false);
+      } catch (const CallbackFailure&) {
+      }
+      observe({}, nullptr);
+      CHECK(calls == 1);
     } else {
       observe(b.submit_async(std::move(second), work), nullptr);
     }
@@ -930,6 +1002,12 @@ int main(int argc, char** argv) {
     independent(ctx, Second::Concurrent, start, tail);
     independent(ctx, Second::Replay, start, tail);
     independent(ctx, Second::OlderReplay, start, tail);
+    independent(ctx, Second::DropReplay, start, tail);
+    independent(ctx, Second::DropReplayAtPoll, start, tail);
+    independent(ctx, Second::PlainTransfer, start, tail);
+    independent(ctx, Second::PendingTransfer, start, tail);
+    independent(ctx, Second::Throwing, start, tail);
+    independent(ctx, Second::PendingThrow, start, tail);
     independent(ctx, Second::External, start, tail);
     for (auto mode :
          {Mixed::DrainSpare, Mixed::Exact, Mixed::Sealed, Mixed::Reuse})

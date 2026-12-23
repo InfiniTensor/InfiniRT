@@ -14,6 +14,29 @@ namespace r = runtime;
 Completion::Completion(const ExecutionContext& c)
     : state_(std::make_shared<State>(c)) {}
 
+Completion Completion::State::replay(const ExecutionContext& c) {
+  Completion result;
+  result.state_.reset(new State(c), dispose_replay);
+  return result;
+}
+
+void Completion::State::dispose_replay(State* state) noexcept {
+  if (!state->event || !state->reclaimer) {
+    delete state;
+    return;
+  }
+  // A tracked replay always has a queue reference until publication. Only
+  // an unobserved, unowned marker can reach this path. Reuse the state as
+  // its own intrusive node without allocating inside the deleter.
+  auto destination = std::move(state->reclaimer);
+  state->close = [](detail::HandleNode* node) noexcept {
+    std::unique_ptr<State> item(static_cast<State*>(node));
+    return r::EventDestroy(std::exchange(item->event, nullptr));
+  };
+  if (destination->retire_unobserved(state) != r::kSuccess)
+    std::fputs("InfiniRT replay event destruction failed\n", stderr);
+}
+
 void Completion::State::prepare() { event = detail::EventOps{}.create(); }
 
 // Record on the original device even when the submission callback changed it.
@@ -29,7 +52,8 @@ Completion::State::~State() noexcept {
     std::fputs("InfiniRT completion event destruction failed\n", stderr);
 }
 
-std::optional<r::Error> Completion::State::finish(bool block, bool collecting) {
+std::optional<r::Error> Completion::State::finish(bool block, bool collecting,
+                                                  Evidence evidence) {
   std::unique_lock<std::mutex> lock(observer, std::defer_lock);
   if (block) {
     lock.lock();
@@ -51,11 +75,13 @@ std::optional<r::Error> Completion::State::finish(bool block, bool collecting) {
   // instead be observed from an arbitrary thread.
   std::optional<detail::DeviceScope> guard;
   if (!collecting) guard.emplace(ctx.device.type(), ctx.device.index(), true);
-  detail::EventOps ops;
-  if (block) {
-    ops.wait(event);
-  } else if (!ops.ready(event)) {
-    return std::nullopt;
+  if (evidence == Evidence::Event) {
+    detail::EventOps ops;
+    if (block) {
+      ops.wait(event);
+    } else if (!ops.ready(event)) {
+      return std::nullopt;
+    }
   }
   // Commit once. Release both locks before entering any SDK destructor.
   std::unique_lock<std::mutex> transfer(ownership);

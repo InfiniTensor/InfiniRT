@@ -9,4 +9,7 @@ ExtensionCapabilities QueryExtensionCapabilities(Error* status);
 GraphContext PoolContext(Stream stream);
 // A storage owner can be retired by a queue on another device.
 GraphContext AllocationContext(Device device) noexcept;
+#ifdef WITH_HYGON
+Error QueryWithoutGraphMarker(Stream stream);
+#endif
 }  // namespace infini::rt::runtime

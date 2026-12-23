@@ -337,11 +337,21 @@ feature. Requesting its completion records a marker on demand and may also
 cover later work on that stream. A recording failure after a successful
 launch can be recovered with `last_completion()` without launching again.
 
+If physical reclamation currently prevents recording the missing marker,
+`last_completion()` and `release_async()` can use an already confirmed idle
+stream. If completion cannot be proved this way, they report
+`graph checkpoint temporarily unavailable` and leave the graph intact.
+Retry the observation or transfer after reclamation progresses. Do not
+repeat the launch. Use `launch_async()` to place the marker at submission
+when subsequent work on the stream depends on that checkpoint.
+
 Before transfer, a graph collects deferred replay events when it needs
 another checkpoint. If the backlog reaches `CompletionQueue::default_max_batches`,
 creating another checkpoint can fail before replay. Retry after physical
 reclamation makes progress. Transfer moves pending cleanup to the queue
 and directs subsequent observations of older replays there too.
+Dropping the last copy of an unobserved older replay follows the same
+cleanup path. Keep the destination queue alive through these releases.
 
 Waiting for replay alone leaves fixed inputs alive for future replays.
 `release_async` consumes the graph and returns a completion for its final

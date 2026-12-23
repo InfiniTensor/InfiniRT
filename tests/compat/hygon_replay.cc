@@ -7,6 +7,8 @@
 #include <cstring>
 #include <vector>
 
+#include "hygon_replay_affinity.h"
+
 namespace {
 namespace r = infini::rt::runtime;
 using Clock = std::chrono::steady_clock;
@@ -56,6 +58,7 @@ void run(Wait mode, bool audit, int bytes, int copies, bool nonblocking) {
     CHECK_RT(r::GraphLaunch(exec, replay));
   };
 
+  ReplayAffinity affinity;
   if (audit) {
     std::vector<unsigned char> output(bytes);
     for (int i = 0; i < 64; ++i) {
@@ -70,18 +73,21 @@ void run(Wait mode, bool audit, int bytes, int copies, bool nonblocking) {
           exit(4);
         }
     }
+    affinity.Verify();
     printf("AUDIT bytes=%d copies=%d wait=%d nonblocking=%d pass\n", bytes,
            copies, int(mode), nonblocking);
   } else {
     for (int i = 0; i < 1000; i++) step();
     CHECK_RT(r::StreamSynchronize(replay));
     CHECK_RT(r::StreamSynchronize(producer));
+    affinity.Verify();
     const auto start = Clock::now();
     constexpr int steps = 5000;
     for (int i = 0; i < steps; i++) step();
     const auto submitted = Clock::now();
     CHECK_RT(r::StreamSynchronize(replay));
     const auto end = Clock::now();
+    affinity.Verify();
     using Us = std::chrono::duration<double, std::micro>;
     printf(
         "RESULT bytes=%d copies=%d wait=%d nonblocking=%d submit_us=%.6f "

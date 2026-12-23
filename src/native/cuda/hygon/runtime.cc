@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "extension_capabilities.h"
 #include "native/cuda/hygon/runtime_.h"
 
 namespace infini::rt::runtime {
@@ -596,6 +597,22 @@ struct GraphReplay : Hygon {
 Hygon::Error Hygon::DeviceSynchronize() {
   const auto status = GraphReplay::SealDevice(GraphReplay::Scope::kDevice);
   return status == kSuccess ? cudaDeviceSynchronize() : status;
+}
+
+// Managed callers serialize submissions on this explicit stream. Never
+// bypass a required tail or retry when a physical release prevents marking.
+Error QueryWithoutGraphMarker(Stream stream) {
+  if (GraphReplay::retry_pending.load(std::memory_order_acquire))
+    return cudaErrorNotReady;
+  if (GraphReplay::PendingGraphs::active_slots.load(std::memory_order_acquire)) {
+    auto* table = GraphReplay::GraphBatches();
+    if (!table) return cudaErrorNotReady;
+    auto& shard = table->For(stream);
+    std::unique_lock<std::mutex> lock(shard.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || shard.streams.count(stream))
+      return cudaErrorNotReady;
+  }
+  return cudaStreamQuery(stream);
 }
 
 Hygon::Error Hygon::StreamQuery(Stream stream) {
