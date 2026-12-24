@@ -292,7 +292,9 @@ if(WITH_CAMBRICON)
 endif()
 
 if(WITH_ASCEND)
+    find_package(Threads REQUIRED)
     add_infini_rt_device_test(test_ascend_context test_ascend_context.cc)
+    target_link_libraries(test_ascend_context PRIVATE Threads::Threads)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
     add_infini_rt_backend_runtime_test(
         ASCEND infini::rt::Device::Type::kAscend

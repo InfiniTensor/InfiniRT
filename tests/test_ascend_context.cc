@@ -1,3 +1,4 @@
+#include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
 #include <infini/rt/stream_memory_pool.h>
@@ -5,6 +6,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 #include "../src/extension_capabilities.h"
 
@@ -192,6 +194,26 @@ int main() {
   }
   OK(r::SetDevice(0));
   const auto primary = current();
+  // A new host thread may not have an ACL context. A guard must bind
+  // device zero, and a nested CPU guard must restore that exact context.
+  std::thread worker([&] {
+    set_runtime_device_type(type);
+    int index = -1;
+    auto before = r::GetDevice(&index);
+    std::printf("ACL initial worker device status %d\n", int(before));
+    DeviceGuard first(type, 0, true);
+    OK(r::GetDevice(&index));
+    CHECK(index == 0);
+    auto bound = current();
+#ifdef WITH_CPU
+    {
+      DeviceGuard cpu(Device::Type::kCpu, 0, true);
+    }
+#endif
+    CHECK(runtime_device_type() == type && current() == bound);
+  });
+  worker.join();
+  CHECK(current() == primary);
   check_placement(Device(type, 0));
   aclrtContext custom = nullptr;
   OK(aclrtCreateContext(&custom, 0));

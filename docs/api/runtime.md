@@ -83,6 +83,12 @@ runtime::Error DeviceSynchronize();
 
 ## Memory Functions
 
+Start with [the memory quickstart](../memory-quickstart.md).
+`Malloc` and `MallocAsync` also accept writable typed output pointers such
+as `float**` through `<infini/rt.h>`. Sizes are always in bytes. These C++17
+overloads forward to the original `void**` functions. The pointer type alone
+does not change alignment, perform construction or initialize memory.
+
 ```cpp
 runtime::Error Malloc(void** ptr, std::size_t size);
 runtime::Error MallocHost(void** ptr, std::size_t size);

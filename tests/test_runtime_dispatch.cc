@@ -105,6 +105,15 @@ void TestCoreDispatch(infini::rt::test::TestContext* context,
   context->ExpectEqual(current_device, 0,
                        Message(backend_name, "keep the current device"));
 
+  float* typed = nullptr;
+  ExpectSuccess(context, runtime::Malloc(&typed, 4 * sizeof(float)),
+                Message(backend_name, "allocate through a typed pointer"));
+  context->Expect(typed != nullptr, "typed allocation must return a pointer");
+  ExpectSuccess(context, runtime::Free(typed),
+                Message(backend_name, "free typed memory"));
+  float** missing = nullptr;
+  context->Expect(runtime::Malloc(missing, 1) != runtime::kSuccess,
+                  "null typed output must be rejected");
   ExpectSuccess(context, runtime::Malloc(&ptr, input.size()),
                 Message(backend_name, "allocate memory"));
   if (ptr == nullptr) {
@@ -177,7 +186,7 @@ void TestAsyncMemory(infini::rt::test::TestContext* context,
     return;
   }
 
-  void* ptr = nullptr;
+  std::uint32_t* ptr = nullptr;
   const auto malloc_status = runtime::MallocAsync(&ptr, 16, stream);
   ExpectStatus(
       context, malloc_status, supported,

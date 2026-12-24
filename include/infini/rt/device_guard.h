@@ -27,7 +27,12 @@ class DeviceGuard {
     }
     const auto previous_status = runtime::GetDevice(&previous_index_);
     restore_index_ = previous_status == runtime::kSuccess;
+#ifdef WITH_ASCEND
+    if (!unbound(previous_type_, previous_status))
+      warn(previous_status, "read previous device");
+#else
     warn(previous_status, "read previous device");
+#endif
     if (restore_index_ && previous_type_ == target_type &&
         previous_index_ == target_index) {
       active_ = true;
@@ -62,6 +67,21 @@ class DeviceGuard {
   static bool enabled(Device::Type type, List<types...>) noexcept {
     return ((type == types && DeviceEnabled<types>::value) || ...);
   }
+
+#ifdef WITH_ASCEND
+  // An ACL worker can enter its first guard before a current context exists.
+  // There is no prior ordinal to restore. Still select the requested device
+  // and report every selection or restoration failure, including this code.
+  static bool unbound(Device::Type type,
+                      runtime::Error status) noexcept {
+#ifdef ACL_ERROR_RT_CONTEXT_NULL
+    constexpr auto no_context = ACL_ERROR_RT_CONTEXT_NULL;
+#else
+    constexpr auto no_context = 107002;  // Older ACL headers omit the macro.
+#endif
+    return type == Device::Type::kAscend && status == no_context;
+  }
+#endif
 
   static void warn(runtime::Error status, const char* operation) noexcept {
     if (status != runtime::kSuccess)

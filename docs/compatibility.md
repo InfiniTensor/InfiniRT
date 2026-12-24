@@ -39,7 +39,11 @@ owner. Temporary TensorLike objects and const-only storage pointers are no
 longer accepted by the converting constructor. Matrix-only `T()` rejects
 other ranks. `ToString()` prints metadata without reading device data.
 Taking a pointer to an overloaded member such as `Tensor::data` now
-requires an explicit function type.
+requires an explicit function type. This also applies to `runtime::Malloc`
+and `runtime::MallocAsync` after the addition of typed C++ overloads.
+Existing `void**` call sites and binary entry points remain valid.
+Rebuild consumers to pick up the inline Ascend DeviceGuard handling for
+a thread that has no previous ACL device context.
 
 `header_abi` and `library_abi()` check only selected sizes, alignments and the
 default backend. They do not verify compiler flags, the standard library

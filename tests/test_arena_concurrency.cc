@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/pool_activity.h"
 #include "device_probe.h"
 
 namespace {
@@ -25,6 +26,55 @@ void invalid(F f) {
   }
   throw std::runtime_error("foreign allocation accepted");
 }
+
+#ifdef WITH_ASCEND
+// Two overlapping workers can hash to the same stripe. Retirement must
+// wait for both, reject new checkouts and reopen admission after the stop.
+void retirement() {
+  using Activity = detail::PoolActivity;
+  Activity pool;
+  Activity::Stripe stripe;
+  std::atomic<unsigned> entered{0}, release{0}, exited{0};
+  std::atomic<bool> stopped{false};
+  auto worker = [&](unsigned id) {
+    {
+      Activity::Call call(pool, &stripe);
+      ++entered;
+      while (release.load() < id) std::this_thread::yield();
+    }
+    ++exited;
+  };
+  std::thread a(worker, 1), b(worker, 2);
+  while (entered.load() < 2) std::this_thread::yield();
+  std::thread retiring([&] {
+    Activity::Stop stop(pool, [&] { return stripe.calls.load() == 0; });
+    stopped = true;
+  });
+  for (;;) {
+    try {
+      Activity::Call probe(pool);
+    } catch (const std::logic_error&) {
+      break;
+    }
+    std::this_thread::yield();
+  }
+  release = 1;
+  while (!exited.load()) std::this_thread::yield();
+  check(!stopped && stripe.calls.load() == 1);
+  try {
+    Activity::Call rejected(pool, &stripe);
+    check(false);
+  } catch (const std::logic_error&) {
+  }
+  release = 2;
+  a.join();
+  b.join();
+  retiring.join();
+  check(stopped && !stripe.calls.load());
+  Activity::Call reopened(pool, &stripe);
+}
+#endif
+
 void run(Device d, const std::array<r::Stream, workers>& streams) {
   MemoryPoolOptions options{MemoryPoolPolicy::Arena, capacity};
   options.alignment_bytes = unit;
@@ -106,6 +156,9 @@ void run(Device d, const std::array<r::Stream, workers>& streams) {
 }
 }  // namespace
 int main() {
+#ifdef WITH_ASCEND
+  retirement();
+#endif
   Device d(r::generated_detail::kDefaultDeviceType);
   if (int rc = test::ProbeDevices(d.type())) return rc;
   DeviceGuard guard(d.type(), d.index(), true);

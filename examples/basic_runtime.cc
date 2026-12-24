@@ -13,7 +13,7 @@ int main() {
 
   std::vector<std::uint8_t> input{1, 2, 3, 4};
   std::vector<std::uint8_t> output(input.size());
-  void* device_ptr = nullptr;
+  std::uint8_t* device_ptr = nullptr;
 
   if (rt::Malloc(&device_ptr, input.size()) != rt::kSuccess) {
     return 1;

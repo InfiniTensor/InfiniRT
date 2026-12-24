@@ -20,6 +20,8 @@ Start with these pages:
 - [Runtime API](api/runtime.md): the runtime namespace and backend dispatch
   model.
 - [Core Types](api/core-types.md): `Device`, `DataType`, and `TensorView`.
+- [内存分配入门](memory-quickstart.md) covers raw pointers, async release,
+  stream-bound workspaces and shared tensors.
 - [Managed runtime](api/managed.md) covers storage, memory clients, tensor
   views, stream dependencies, completion and graphs.
 - [InfiniOps 接入指南](infiniops-handoff.md) describes the RT/Ops boundary
