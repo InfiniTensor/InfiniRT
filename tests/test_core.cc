@@ -173,6 +173,27 @@ void TestDataType(infini::rt::test::TestContext* context) {
       std::is_same_v<
           infini::rt::TypeMapType<Device::Type::kCpu, DataType::kBool>, bool>,
       "CPU bool should map to C++ bool.");
+
+  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kComplex32),
+                       std::size_t{4}, "complex32 should have four bytes.");
+  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kComplex32),
+                       "complex32", "complex32 should have a stable name.");
+  context->ExpectEqual(infini::rt::kStringToDataType.at("complex32"),
+                       DataType::kComplex32, "complex32 should parse by name.");
+
+  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kComplex64),
+                       std::size_t{8}, "complex64 should have eight bytes.");
+  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kComplex64),
+                       "complex64", "complex64 should have a stable name.");
+  context->ExpectEqual(infini::rt::kStringToDataType.at("complex64"),
+                       DataType::kComplex64, "complex64 should parse by name.");
+
+  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kComplex128),
+                       std::size_t{16}, "complex128 should have 16 bytes.");
+  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kComplex128),
+                       "complex128", "complex128 should have a stable name.");
+  context->ExpectEqual(infini::rt::kStringToDataType.at("complex128"),
+                       DataType::kComplex128, "complex128 should parse.");
 }
 
 void TestTensorViewRanks(infini::rt::test::TestContext* context) {
