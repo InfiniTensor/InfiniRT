@@ -4,6 +4,7 @@
 #include <infini/rt/memory_manager.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <memory>
@@ -19,7 +20,9 @@
 
 namespace infini::rt::detail {
 
-// Protected by the caller's cache mutex. No device operations here. A claim
+// The cache mutex protects the address and spatial indexes. Detached
+// slot occupants serialize changes to live/requested/owner with the slot
+// lock. Only the index owner can change adjacency or lane. A claim
 // removes every selected fragment from all indexes, keeping its dependencies
 // intact until the caller either confirms all waits or returns the claim.
 struct PoolSpace {
@@ -35,8 +38,10 @@ struct PoolSpace {
     Stream primary{};
     Lane* lane = nullptr;
     bool shared = false, live = false, indexed = false;
+    bool parked = false;  // Protected by the index mutex.
     // Only for paired framework callbacks. Linked while live, never while
-    // a block belongs to an idle index. Protected by the cache mutex.
+    // a block belongs to an idle index. In parallel mode the account
+    // mutex protects the owner list and counters across slots.
     RawPoolClient* client = nullptr;
     Block *client_prev = nullptr, *client_next = nullptr;
     Block *before = nullptr, *after = nullptr, *next = nullptr;
@@ -256,7 +261,7 @@ struct PoolSpace {
     edge.next = nullptr;
     return &blocks.insert(std::move(spare)).position->second;
   }
-  Block& publish(Block& b, bool new_work = true) noexcept {
+  Block& coalesce(Block& b) noexcept {
     Block* span = &b;
     if (compatible(b, b.after)) {
       unlink(*b.after);
@@ -267,6 +272,10 @@ struct PoolSpace {
       unlink(*span);
       merge(*span, b);
     }
+    return *span;
+  }
+  Block& publish(Block& b, bool new_work = true) noexcept {
+    auto* span = &coalesce(b);
     if (new_work && span->lane) dirty = true;
     span->region.connect(*span);
     span->region.index(*span);
@@ -344,7 +353,7 @@ struct PoolSpace {
   void align_front(Claim& selected, std::size_t bytes, std::size_t page) {
     auto* b = selected.first;
     if (bytes < page / 2 || b != selected.last || b->lane || !b->before ||
-        !b->before->live)
+        b->before->parked || !b->before->live)
       return;
     const auto skip = (-reinterpret_cast<std::uintptr_t>(b->ptr)) & (page - 1);
     if (!skip || skip > bytes || skip > b->size - bytes) return;
@@ -422,7 +431,9 @@ struct RawPoolClient {
   // When there is no private quota, update counters in the same critical
   // section as the block instead of taking a second client lock.
   MemoryClientStats* inline_stats = nullptr;
+  std::mutex* account_mutex = nullptr;
   std::mutex& mutex() const;
+  const std::atomic<bool>* parallel_mode() const;
   RawPoolClient() = default;
   RawPoolClient(const RawPoolClient&) = delete;
   ~RawPoolClient();

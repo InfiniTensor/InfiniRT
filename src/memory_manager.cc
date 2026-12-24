@@ -1,6 +1,7 @@
 #include <infini/rt/memory_manager.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -109,10 +110,23 @@ struct MemoryClient::State {
     // last client handle disappears.
     std::mutex local;
     std::mutex* mutex = &local;
+    const std::atomic<bool>* parallel = nullptr;
+    std::unique_lock<std::mutex> lock() {
+      // The switch is serialized by the index mutex. Recheck after
+      // acquiring it so a waiter cannot miss the transition.
+      if (parallel && parallel->load(std::memory_order_acquire))
+        return std::unique_lock<std::mutex>(local);
+      std::unique_lock<std::mutex> guard(*mutex);
+      if (parallel && parallel->load(std::memory_order_relaxed)) {
+        guard.unlock();
+        return std::unique_lock<std::mutex>(local);
+      }
+      return guard;
+    }
     std::size_t pending = 0;
     MemoryClientStats counters;
     void reserve(std::size_t n) {
-      std::lock_guard<std::mutex> lock(*mutex);
+      auto guard = lock();
       if (n > limit - counters.live_bytes - pending) {
         ++counters.failures;
         throw std::bad_alloc();
@@ -120,7 +134,7 @@ struct MemoryClient::State {
       pending += n;
     }
     void finish(std::size_t n, bool success) noexcept {
-      std::lock_guard<std::mutex> lock(*mutex);
+      auto guard = lock();
       pending -= n;
       if (!success) {
         ++counters.failures;
@@ -131,7 +145,7 @@ struct MemoryClient::State {
       counters.peak_bytes = std::max(counters.peak_bytes, counters.live_bytes);
     }
     void retire(std::size_t n) noexcept {
-      std::lock_guard<std::mutex> lock(*mutex);
+      auto guard = lock();
       counters.live_bytes -= n;
       --counters.live_allocations;
     }
@@ -193,8 +207,10 @@ MemoryClient MemoryManager::bind(std::string name, Stream s,
   a.manager = state_;
   if (state_->builtin) {
     client->builtin.pool = &state_->builtin->pool_;
+    client->builtin.account_mutex = &a.local;
     if (!limit) {
       a.mutex = &client->builtin.mutex();
+      a.parallel = client->builtin.parallel_mode();
       client->builtin.inline_stats = &a.counters;
     }
   }
@@ -217,7 +233,7 @@ const std::string& MemoryClient::name() const noexcept {
 }
 MemoryClientStats MemoryClient::stats() const {
   auto& a = *state_->account;
-  std::lock_guard<std::mutex> lock(*a.mutex);
+  auto guard = a.lock();
   return a.counters;
 }
 

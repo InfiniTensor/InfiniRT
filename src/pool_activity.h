@@ -17,12 +17,15 @@ class PoolActivity {
       for (auto* p = previous_; p; p = p->previous_)
         if (&p->pool_ == &pool)
           throw std::logic_error("recursive pool operation");
-      if (pool_.state_.fetch_add(2) & 1) {
+      auto previous = pool_.state_.fetch_add(2);
+      concurrent_ = previous != 0;
+      if (previous & 1) {
         pool_.leave();
         throw std::logic_error("pool retiring a stream");
       }
       current_ = this;
     }
+    bool concurrent() const noexcept { return concurrent_; }
     ~Call() {
       current_ = previous_;
       pool_.leave();
@@ -35,6 +38,7 @@ class PoolActivity {
     inline static thread_local Call* current_ = nullptr;
     PoolActivity& pool_;
     Call* previous_;
+    bool concurrent_;
   };
 
   class Stop {

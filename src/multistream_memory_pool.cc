@@ -1,6 +1,7 @@
 #include <infini/rt/multistream_memory_pool.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <exception>
 #include <list>
@@ -170,6 +171,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         region.init(start, bytes);
         publish(blocks.try_emplace(start, start, bytes, region).first->second);
       };
+      if (device.type() != Device::Type::kCpu && !plan->small_bytes)
+        slots = std::make_unique<Slots>();
       if (plan->small_bytes) add(small, base, plan->small_bytes);
       add(general, base + plan->small_bytes,
           plan->capacity - plan->small_bytes);
@@ -202,8 +205,78 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       throw std::logic_error("eager pool stream is being captured");
   }
 
+  // A bounded set of exact-size reuse slots. Never cache pointers in TLS:
+  // the thread only chooses a stripe. A collision falls back to the index.
+  struct alignas(64) Slot {
+    std::mutex mutex;
+    Block* block = nullptr;
+  };
+  struct Slots {
+    static constexpr unsigned capacity = 16;
+    Slot entries[capacity];
+    unsigned mask = 0;  // index mutex only
+    alignas(64) std::atomic<std::size_t> active{0}, peak{0};
+    Slot& local() {
+      static std::atomic<unsigned> next{0};
+      static thread_local unsigned index =
+          next.fetch_add(1, std::memory_order_relaxed) % capacity;
+      return entries[index];
+    }
+    void charge(std::size_t size) {
+      auto n = active.fetch_add(size, std::memory_order_relaxed) + size;
+      auto high = peak.load(std::memory_order_relaxed);
+      while (n > high &&
+             !peak.compare_exchange_weak(high, n, std::memory_order_relaxed)) {
+      }
+    }
+  };
+  std::unique_ptr<Slots> slots;
+  std::atomic<bool> parallel{false};
+  // Serial workloads can alternate streams without taking any slot locks.
+  Block* recent[2]{};
+  unsigned recent_count = 0;
+  // Serial traffic uses the index mutex alone. Once calls overlap, transfer
+  // the high-water mark and publish the transition under that mutex.
+  void enable_parallel() {
+    collect();
+    slots->active.store(usage.active_bytes, std::memory_order_relaxed);
+    slots->peak.store(usage.peak_bytes, std::memory_order_relaxed);
+    parallel.store(true, std::memory_order_release);
+  }
+
+  // Index -> slot -> client on the slow path. A hit only takes slot ->
+  // client, and never calls the SDK. Detach all stripes before selection
+  // or observation, so large requests can still join every free neighbour.
+  void collect() noexcept {
+    for (unsigned i = 0; i < recent_count; ++i) {
+      auto* b = recent[i];
+      b->parked = false;
+      publish(*b);
+    }
+    recent_count = 0;
+    if (!slots || !slots->mask) return;
+    for (unsigned i = 0; slots->mask; ++i) {
+      if (!(slots->mask & (1u << i))) continue;
+      auto& slot = slots->entries[i];
+      std::lock_guard<std::mutex> lock(slot.mutex);
+      Block* b = std::exchange(slot.block, nullptr);
+      slots->mask &= ~(1u << i);
+      b->parked = false;
+      if (b->live) {
+        usage.requested_bytes += b->requested;
+        ++usage.active_allocations;
+      } else {
+        publish(*b);
+      }
+    }
+  }
+
   Block& find(std::byte* ptr) {
     auto it = blocks.find(ptr);
+    if (it != blocks.end() && it->second.parked) {
+      collect();
+      it = blocks.find(ptr);  // A freed neighbour may have absorbed it.
+    }
     if (it == blocks.end() || !it->second.live)
       throw std::invalid_argument("allocation is not live in this pool");
     return it->second;
@@ -215,6 +288,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         drop(block);
         block.readers.clear();
       }
+      // Preserve last-release-first selection for equal-sized fragments,
+      // including a later release carrying cross-stream reader history.
+      if (slots || recent_count) collect();
       publish(block);
       return;
     }
@@ -270,8 +346,11 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   }
 
   void activate(Block& b, bool shared, std::size_t requested,
-                detail::RawPoolClient* client) {
+                detail::RawPoolClient* client, bool local = false) {
     if (client) {
+      std::unique_lock<std::mutex> account;
+      if (parallel.load(std::memory_order_relaxed))
+        account = std::unique_lock<std::mutex>(*client->account_mutex);
       if (auto* stats = client->inline_stats) {
         stats->live_bytes += requested;
         ++stats->live_allocations;
@@ -282,10 +361,14 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       if (b.client_next) b.client_next->client_prev = &b;
     }
     b.requested = requested;
-    usage.requested_bytes += requested;
     b.live = true;
     b.shared = shared;
+    if (local || parallel.load(std::memory_order_relaxed))
+      slots->charge(b.size);
+    if (local) return;
+    usage.requested_bytes += requested;
     ++usage.active_allocations;
+    if (parallel.load(std::memory_order_relaxed)) return;
     usage.active_bytes += b.size;
     usage.peak_bytes = std::max(usage.peak_bytes, usage.active_bytes);
   }
@@ -324,7 +407,62 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     }
     const bool direct = plan->policy == MemoryPoolPolicy::Direct;
     const auto size = direct ? bytes : layout.rounded(bytes);
+    // A stream-owning client has already checked capture above its borrow.
+    // Only active capture and service-stream readiness need the full index.
+    const bool ordinary = !capture && !ready;
+    if (ordinary && parallel.load(std::memory_order_acquire) &&
+        lifetime == AllocationLifetime::Temporary) {
+      Slot& slot = slots->local();
+      std::lock_guard<std::mutex> guard(slot.mutex);
+      auto* b = slot.block;
+      if (b && !b->live && b->primary == stream && b->size == size) {
+        activate(*b, shared, bytes, client, true);
+        return b->ptr;
+      }
+    }
     std::unique_lock<std::mutex> lock(mutex);
+    if (!slots && recent_count && ordinary && recent[0]->size == size &&
+        recent[0]->primary == stream) {
+      auto* b = recent[--recent_count];
+      b->parked = false;
+      activate(*b, shared, bytes, client);
+      return b->ptr;
+    }
+    if (slots && !parallel.load(std::memory_order_relaxed)) {
+      if (call.concurrent() && ordinary) {
+        enable_parallel();
+      } else if (recent_count && ordinary &&
+                 lifetime == AllocationLifetime::Temporary) {
+        for (unsigned i = 0; i < recent_count; ++i) {
+          auto* b = recent[i];
+          if (b->primary != stream || b->size < size) continue;
+          if (b->size > size && b->lane->idle.largest()) break;
+          recent[i] = recent[--recent_count];
+          b->parked = false;
+          if (b->size > size) {
+            try {
+              commit({b, b, false}, size, false, stream);
+            } catch (...) {
+              publish(*b);
+              throw;
+            }
+          }
+          activate(*b, shared, bytes, client);
+          return b->ptr;
+        }
+        // Match a second stream's indexed block without evicting the first.
+        auto it = general.lanes.find(stream);
+        if (it != general.lanes.end()) {
+          auto* b = it->second.idle.fit(size);
+          if (b && b->size == size && b->readers.empty()) {
+            unlink(*b);
+            activate(*b, shared, bytes, client);
+            return b->ptr;
+          }
+        }
+      }
+    }
+    collect();
     if (!direct) {
       auto available = [&](Region& region) {
         if (!capture)
@@ -440,6 +578,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                              &dependencies.events);
       }
       lock.lock();
+      if (recent_count) collect();  // A release could overlap SDK growth.
       auto& b = blocks.try_emplace(data, data, segment, general).first->second;
       adopt(b, stream);
       b.direct = std::move(native);
@@ -516,14 +655,15 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     adopt(block, stream);
   }
 
-  std::size_t release(std::byte* ptr, bool shared, bool ready = false,
-                      detail::RawPoolClient* client = nullptr) {
-    std::unique_lock<std::mutex> lock(mutex);
-    auto& block = find(ptr);
+  std::size_t deactivate(Block& block, bool shared,
+                         detail::RawPoolClient* client) {
     if (block.shared != shared || block.client != client)
       throw std::invalid_argument("allocation belongs to a different owner");
     const auto requested = block.requested;
     if (client) {
+      std::unique_lock<std::mutex> account;
+      if (parallel.load(std::memory_order_relaxed))
+        account = std::unique_lock<std::mutex>(*client->account_mutex);
       if (auto* stats = client->inline_stats) {
         stats->live_bytes -= requested;
         --stats->live_allocations;
@@ -536,15 +676,71 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       block.client = nullptr;
       block.client_next = block.client_prev = nullptr;
     }
+    block.live = false;
+    if (parallel.load(std::memory_order_relaxed))
+      slots->active.fetch_sub(block.size, std::memory_order_relaxed);
+    return requested;
+  }
+
+  std::size_t release(std::byte* ptr, bool shared, bool ready = false,
+                      detail::RawPoolClient* client = nullptr) {
+    if (!ready && parallel.load(std::memory_order_acquire)) {
+      Slot& slot = slots->local();
+      std::lock_guard<std::mutex> guard(slot.mutex);
+      auto* b = slot.block;
+      if (b && b->ptr == ptr && b->live) return deactivate(*b, shared, client);
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    auto& block = !slots && client && client->head && client->head->ptr == ptr
+                      ? *client->head
+                      : find(ptr);
+    auto requested = deactivate(block, shared, client);
     if (ready && !block.handoffs && block.readers.empty() &&
         block.primary == backing->stream()) {
       drop(block);
       block.primary = {};
     }
-    block.live = false;
     usage.requested_bytes -= block.requested;
-    usage.active_bytes -= block.size;
+    if (!parallel.load(std::memory_order_relaxed))
+      usage.active_bytes -= block.size;
     --usage.active_allocations;
+    // With a single whole OnDemand segment there is no alternative fit
+    // or neighbour. Defer indexing until a miss, trim or inspection.
+    if (plan->policy == MemoryPoolPolicy::OnDemand && blocks.size() == 1 &&
+        block.segment.address && block.lane && !block.handoffs &&
+        block.readers.empty()) {
+      block.parked = true;
+      recent[recent_count++] = &block;
+      return requested;
+    }
+    if (slots && !block.handoffs && block.lane && block.readers.empty()) {
+      if (!parallel.load(std::memory_order_relaxed)) {
+        // In serial mode join newly adjacent spans before caching.
+        auto adjacent = [&](Block* b) {
+          return b && b->parked && b->lane == block.lane;
+        };
+        if (adjacent(block.before) || adjacent(block.after)) collect();
+        if (recent_count == 1 && recent[0]->lane == block.lane) collect();
+        if (recent_count < 2) {
+          auto& span = coalesce(block);
+          span.parked = true;
+          recent[recent_count++] = &span;
+          return requested;
+        }
+      } else {
+        // Adjacent slots can belong to concurrent users of the same stream.
+        // Keep their exact sizes until collect() joins all idle neighbours
+        // before any indexed search, accounting snapshot or reclamation.
+        Slot& slot = slots->local();
+        std::lock_guard<std::mutex> guard(slot.mutex);
+        if (!slot.block) {
+          slot.block = &block;
+          block.parked = true;
+          slots->mask |= 1u << (&slot - slots->entries);
+          return requested;
+        }
+      }
+    }
     if (!block.handoffs) retire(block, lock);
     return requested;
   }
@@ -560,6 +756,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     // have all exited. Concurrent releases may only remove live owners.
     {
       std::lock_guard<std::mutex> lock(mutex);
+      collect();
       for (const auto& entry : blocks) {
         const auto& b = entry.second;
         if (b.live && (b.primary == stream ||
@@ -628,6 +825,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     std::unique_lock<std::mutex> drain(drain_mutex, std::try_to_lock);
     if (!drain || checkpoints.count(s)) return false;
     std::lock_guard<std::mutex> lock(mutex);
+    collect();
     for (auto& entry : blocks) {
       auto& b = entry.second;
       if (b.handoffs || (!b.live && !b.indexed)) return false;
@@ -738,6 +936,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     }
     if (!checkpoints.empty()) finish_checkpoints(disposing);
     std::unique_lock<std::mutex> lock(mutex);
+    collect();
     Block* pending = nullptr;
     const bool has_retired =
         general.retired.largest() || small.retired.largest();
@@ -905,6 +1104,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   std::map<Stream, runtime::Event> checkpoints;
 };
 
+const std::atomic<bool>* detail::RawPoolClient::parallel_mode() const {
+  auto& cache = *pool->state_->cache;
+  return cache.slots ? &cache.parallel : nullptr;
+}
 std::mutex& detail::RawPoolClient::mutex() const {
   return pool->state_->cache->mutex;
 }
@@ -1053,7 +1256,12 @@ std::size_t MultiStreamMemoryPool::alignment_bytes() const noexcept {
 MemoryPoolStats MultiStreamMemoryPool::stats() const {
   auto& c = *state_->cache;
   std::lock_guard<std::mutex> lock(c.mutex);
+  c.collect();
   auto snapshot = c.usage;
+  if (c.parallel.load(std::memory_order_relaxed)) {
+    snapshot.active_bytes = c.slots->active.load(std::memory_order_relaxed);
+    snapshot.peak_bytes = c.slots->peak.load(std::memory_order_relaxed);
+  }
   snapshot.capacity_bytes = c.plan->capacity;
   c.reservation.snapshot(snapshot);
   c.snapshot_space(snapshot);

@@ -87,8 +87,18 @@ int main() {
         bare.release(p);
       });
       measure(d, "client", workers, [&](int i) { pair(shared[i]); });
+      measure(d, "lease", workers, [&](int i) {
+        auto owner = shared[i].allocate_shared(bytes);
+      });
       measure(d, "private_cache", workers, [&](int i) { pair(local[i]); });
     }
+    // Also measure returning to serial execution after several threads
+    // contend for one client, stream and accounting list.
+    measure(d, "shared_client", 4, [&](int) { pair(shared[0]); });
+    measure(d, "return_raw", 1, [&](int) { pair(shared[0]); });
+    measure(d, "return_lease", 1, [&](int) {
+      auto owner = shared[0].allocate_shared(bytes);
+    });
     MemoryManager direct(d, {MemoryPoolPolicy::Direct});
     auto raw = direct.bind("direct", streams.front());
     measure(d, "direct", 1, [&](int) { pair(raw); }, 200);

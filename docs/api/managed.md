@@ -271,7 +271,7 @@ for that client. Raw allocation lifetimes and the context shutdown procedure
 are described in [Memory functions](runtime.md#memory-functions).
 
 A single-stream client borrows slices on its own stream. The final
-logical release returns the slice to the shared index immediately, with its
+logical release returns the slice to the shared pool immediately, with its
 stream dependency. A graph lease keeps its exact range until the last pin
 and logical owner are gone. When a client retires, the arena retains its
 stream across a failed fence or an outstanding transfer. Arena trim and
@@ -409,7 +409,7 @@ has a long enough run. `capacity_bytes` is zero for non-arena policies.
 
 Each free index examines at most one machine word of bits. Equal lengths
 share an intrusive list. A split creates at most one neighbor. Adjacent
-free spans immediately form a maximal run, even when their producer and
+indexed free spans form a maximal run, even when their producer and
 reader histories differ. Two boundary updates suffice because the adjacent
 runs were already maximal. Matching histories without readers can also
 collapse into a single descriptor. A single-span lookup or release uses
@@ -480,6 +480,19 @@ nothing until an exclusive `acquire` starts a new set of uses. Do not write
 while other readers may be active. Dependencies are inserted at handoff
 and can include later work already submitted to those streams. Avoid
 queuing work that itself needs the handoff to make progress.
+
+An unpartitioned device Arena keeps up to two recently released spans for
+serial reuse. Once checkouts overlap, it switches to a bounded set of 16
+independently locked slots. An exact temporary allocation on the same stream
+can reuse a slot without the spatial index lock. Raw and shared leases keep
+the same ownership checks. Active capture and service-stream readiness
+checks still use the full index. Slot collisions, larger requests, and
+foreign-stream handoffs can reclaim the cached space through the index.
+Adjacent slots can serve independent threads on the same stream. Any
+indexed search, statistics snapshot, trim or stream retirement first
+reconciles them under the index lock and coalesces free neighbours.
+Sampling statistics on every operation can therefore reduce the benefit.
+The slots never reserve additional device memory.
 
 Arena and OnDemand releases update host bookkeeping. Same-stream reuse
 without other users needs no event. A foreign stream uses a wait only if
