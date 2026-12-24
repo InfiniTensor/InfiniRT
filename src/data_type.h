@@ -24,10 +24,13 @@ enum class DataType : std::int8_t {
   kBFloat16,
   kFloat32,
   kFloat64,
-  kBool
+  kBool,
+  kComplex32,
+  kComplex64,
+  kComplex128
 };
 
-constexpr ConstexprMap<DataType, std::size_t, 13> kDataTypeToSize{{{
+constexpr ConstexprMap<DataType, std::size_t, 16> kDataTypeToSize{{{
     {DataType::kInt8, 1},
     {DataType::kInt16, 2},
     {DataType::kInt32, 4},
@@ -41,9 +44,12 @@ constexpr ConstexprMap<DataType, std::size_t, 13> kDataTypeToSize{{{
     {DataType::kFloat32, 4},
     {DataType::kFloat64, 8},
     {DataType::kBool, 1},
+    {DataType::kComplex32, 4},
+    {DataType::kComplex64, 8},
+    {DataType::kComplex128, 16},
 }}};
 
-constexpr ConstexprMap<DataType, std::string_view, 13> kDataTypeToDesc{{{
+constexpr ConstexprMap<DataType, std::string_view, 16> kDataTypeToDesc{{{
     {DataType::kInt8, "int8"},
     {DataType::kInt16, "int16"},
     {DataType::kInt32, "int32"},
@@ -57,9 +63,12 @@ constexpr ConstexprMap<DataType, std::string_view, 13> kDataTypeToDesc{{{
     {DataType::kFloat32, "float32"},
     {DataType::kFloat64, "float64"},
     {DataType::kBool, "bool"},
+    {DataType::kComplex32, "complex32"},
+    {DataType::kComplex64, "complex64"},
+    {DataType::kComplex128, "complex128"},
 }}};
 
-constexpr ConstexprMap<std::string_view, DataType, 13> kStringToDataType{{{
+constexpr ConstexprMap<std::string_view, DataType, 16> kStringToDataType{{{
     {"int8", DataType::kInt8},
     {"int16", DataType::kInt16},
     {"int32", DataType::kInt32},
@@ -73,6 +82,9 @@ constexpr ConstexprMap<std::string_view, DataType, 13> kStringToDataType{{{
     {"float32", DataType::kFloat32},
     {"float64", DataType::kFloat64},
     {"bool", DataType::kBool},
+    {"complex32", DataType::kComplex32},
+    {"complex64", DataType::kComplex64},
+    {"complex128", DataType::kComplex128},
 }}};
 
 struct Float16 {
