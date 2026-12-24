@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.22)
+project(memory_bridge LANGUAGES CXX)
+find_package(InfiniRT CONFIG REQUIRED)
+# Build only the memory-facing objects from the pinned framework sources.
+# No model files, operator libraries, or changes to the installed SDK.
+file(GLOB train_objects "${TRAIN_OBJECT_DIR}/*.o")
+find_library(GLOG_LIBRARY glog REQUIRED PATHS "${GLOG_PREFIX}/lib" "${GLOG_PREFIX}/lib64" NO_DEFAULT_PATH)
+add_executable(memory_bridge bridge.cc "${LM_ROOT}/csrc/runtime/memory.cc" ${train_objects})
+target_compile_features(memory_bridge PRIVATE cxx_std_20)
+target_compile_definitions(memory_bridge PRIVATE GLOG_USE_GLOG_EXPORT)
+if(BASELINE)
+    target_compile_definitions(memory_bridge PRIVATE INFINIRT_BASELINE)
+endif()
+target_include_directories(memory_bridge PRIVATE "${LM_ROOT}/csrc" "${TRAIN_ROOT}"
+    "${EIGEN_ROOT}" "${GLOG_PREFIX}/include")
+target_compile_options(memory_bridge PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(memory_bridge PRIVATE -Wl,--gc-sections)
+target_link_libraries(memory_bridge PRIVATE InfiniRT::infinirt "${GLOG_LIBRARY}" pthread)
+find_library(UNWIND_LIBRARY unwind)
+if(UNWIND_LIBRARY)
+    target_link_libraries(memory_bridge PRIVATE "${UNWIND_LIBRARY}")
+endif()

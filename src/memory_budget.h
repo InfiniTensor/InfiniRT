@@ -28,7 +28,6 @@ class ArenaReservation {
     std::thread::id builder;
     std::size_t reserved = 0, limit = SIZE_MAX;
     std::map<void*, Entry> contexts;
-    Cache* deferred = nullptr;  // Independent OnDemand caches.
   };
 
   static std::shared_ptr<Budget> budget_for(Device device, bool create = true) {
@@ -62,7 +61,6 @@ class ArenaReservation {
   std::size_t bytes_ = 0;
   void* key_ = nullptr;
   bool linear_ = false;
-  Cache* next_ = nullptr;
 
  public:
   std::size_t physical_bytes() const noexcept { return bytes_; }
@@ -81,10 +79,7 @@ class ArenaReservation {
   void retain(Cache* state) noexcept {
     if (!budget_) return;
     std::lock_guard<std::mutex> lock(budget_->mutex);
-    if (bytes_)
-      budget_->contexts.at(key_).pending = state;
-    else
-      next_ = std::exchange(budget_->deferred, state);
+    budget_->contexts.at(key_).pending = state;
   }
 
   // Detach one snapshot under the same lock used by Arena admission.
@@ -99,25 +94,10 @@ class ArenaReservation {
       auto entry = budget->contexts.find(key);
       if (entry != budget->contexts.end())
         batch = std::exchange(entry->second.pending, nullptr);
-      auto** link = &budget->deferred;
-      while (*link) {
-        auto* item = *link;
-        auto& next = item->reservation.next_;
-        if (item->context.context != key) {
-          link = &next;
-          continue;
-        }
-        *link = next;
-        next = std::exchange(batch, item);
-      }
     }
     if (!batch) return runtime::kSuccess;
     PhysicalPhase phase;
-    while (batch) {
-      auto* item = batch;
-      batch = std::exchange(item->reservation.next_, nullptr);
-      Cache::reclaim(item);
-    }
+    Cache::reclaim(batch);
     return phase.result().status;
   }
 
@@ -141,15 +121,6 @@ class ArenaReservation {
   static std::shared_ptr<Cache> acquire(std::unique_ptr<Cache> candidate,
                                         const MemoryPoolOptions& o) {
     auto d = candidate->device_;
-    RequirePoolIdentity(d.type(), o.policy);
-    if (o.policy != MemoryPoolPolicy::Arena) {
-      if (o.device_budget_bytes)
-        throw std::invalid_argument("device budgets require Arena");
-      if (o.policy == MemoryPoolPolicy::OnDemand)
-        candidate->reservation.budget_ = budget_for(d);
-      candidate->initialize(o, 0);
-      return {candidate.release(), Cache::dispose};
-    }
     auto ctx = candidate->context;
     if ((candidate->caps.current_context || candidate->caps.stream_context) &&
         (!ctx.valid() || !ctx.context))

@@ -107,7 +107,7 @@ struct Runtime<Device::Type::kCpu> : RuntimeBase<Runtime<Device::Type::kCpu>> {
     *free = 0;
     *total = 0;
 
-#ifndef _WIN32
+#ifdef __linux__
     FILE* fp = std::fopen("/proc/meminfo", "r");
     if (fp == nullptr) {
       return kErrorInvalidValue;

@@ -1,5 +1,5 @@
 #include <infini/rt/device_guard.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <stdexcept>
 
@@ -41,7 +41,7 @@ void CheckRejected(test::TestContext& context, Device::Type type) {
   context.Expect(threw, "Required unavailable device must throw.");
   threw = false;
   try {
-    ReusableMemoryPool pool(Device{type, 0});
+    StreamMemoryPool pool(Device{type, 0});
   } catch (const std::exception&) {
     threw = true;
   }

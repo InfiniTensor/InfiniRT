@@ -1,7 +1,7 @@
 #pragma once
 
 #include <infini/rt.h>
-#include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/memory_manager.h>
 
 #include <algorithm>
 #include <cassert>
@@ -35,6 +35,10 @@ struct PoolSpace {
     Stream primary{};
     Lane* lane = nullptr;
     bool shared = false, live = false, indexed = false;
+    // Only for paired framework callbacks. Linked while live, never while
+    // a block belongs to an idle index. Protected by the cache mutex.
+    RawPoolClient* client = nullptr;
+    Block *client_prev = nullptr, *client_next = nullptr;
     Block *before = nullptr, *after = nullptr, *next = nullptr;
     std::vector<Stream> readers;
     std::mutex order;
@@ -369,7 +373,8 @@ struct PoolSpace {
     auto& region = first->region;
     // Splitting on the producer's own stream needs a second reference
     // to the existing lane, with no new hash lookup or lane construction.
-    auto* dest = first->lane && first->primary == stream ? first->lane : nullptr;
+    auto* dest =
+        first->lane && first->primary == stream ? first->lane : nullptr;
     if (dest)
       ++dest->owners;
     else
@@ -407,5 +412,21 @@ struct PoolSpace {
     first->readers.clear();
     return *first;
   }
+};
+
+// Bound to the stable address of one MemoryClient state. The manager keeps
+// pool alive until all callbacks and any residual raw leases have retired.
+struct RawPoolClient {
+  MultiStreamMemoryPool* pool = nullptr;
+  PoolSpace::Block* head = nullptr;
+  // When there is no private quota, update counters in the same critical
+  // section as the block instead of taking a second client lock.
+  MemoryClientStats* inline_stats = nullptr;
+  std::mutex& mutex() const;
+  RawPoolClient() = default;
+  RawPoolClient(const RawPoolClient&) = delete;
+  ~RawPoolClient();
+  std::byte* allocate(std::size_t, runtime::Stream, AllocationLifetime);
+  std::size_t release(void*);
 };
 }  // namespace infini::rt::detail

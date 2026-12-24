@@ -21,6 +21,7 @@
 #include "native_memory.h"
 #include "pool_activity.h"
 #include "pool_space.h"
+#include "private_pool_retirement.h"
 #include "reclamation.h"
 #include "segment_provider.h"
 #include "stream_dependency.h"
@@ -81,7 +82,7 @@ struct MultiStreamMemoryPool::State {
   State() = default;
   State(Device device, MemoryPoolOptions options);
   std::shared_ptr<Cache> cache;
-  // Preallocated transfer node, only present on a Legacy client.
+  // Preallocated transfer node, only present on a stream-owning client.
   std::list<Stream> owned;
 };
 
@@ -268,7 +269,18 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     block.readers.clear();
   }
 
-  void activate(Block& b, bool shared, std::size_t requested) {
+  void activate(Block& b, bool shared, std::size_t requested,
+                detail::RawPoolClient* client) {
+    if (client) {
+      if (auto* stats = client->inline_stats) {
+        stats->live_bytes += requested;
+        ++stats->live_allocations;
+        stats->peak_bytes = std::max(stats->peak_bytes, stats->live_bytes);
+      }
+      b.client = client;
+      b.client_next = std::exchange(client->head, &b);
+      if (b.client_next) b.client_next->client_prev = &b;
+    }
     b.requested = requested;
     usage.requested_bytes += requested;
     b.live = true;
@@ -281,7 +293,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   std::byte* checkout(
       std::size_t bytes, Stream stream, bool shared,
       AllocationLifetime lifetime = AllocationLifetime::Temporary,
-      std::optional<bool> legacy_capture = std::nullopt, bool* ready = nullptr) {
+      std::optional<bool> owned_stream_capture = std::nullopt,
+      bool* ready = nullptr, detail::RawPoolClient* client = nullptr) {
     if (!bytes) return nullptr;
     detail::PoolActivity::Call call(activity);
     if (lifetime != AllocationLifetime::Temporary &&
@@ -289,10 +302,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       throw std::invalid_argument("invalid allocation lifetime");
     auto device = device_;
     detail::RequireExplicitStream(device, stream);
-    const bool capture = legacy_capture.value_or(false);
+    const bool capture = owned_stream_capture.value_or(false);
     std::optional<detail::DeviceScope> guard;
-    if (legacy_capture.has_value()) {
-      // Legacy owns this stream from registration through retirement.
+    if (owned_stream_capture.has_value()) {
+      // The single-stream pool owns this stream through retirement.
       // Its binding cannot change. Check the current thread's context,
       // without re-querying the immutable stream owner on every hit.
       if (caps.current_context || caps.stream_context) {
@@ -322,7 +335,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           auto* b = lane->second.idle.fit(size);
           if (b && b->readers.empty()) return b;
         }
-        // Legacy capture can replay its warmed stream cache only. Untouched
+        // Stream capture can replay its warmed stream cache only. Untouched
         // capacity is a miss even though the Arena has reserved it already.
         return static_cast<Block*>(nullptr);
       };
@@ -337,7 +350,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         if (block->size == size && block->lane && block->primary == stream &&
             block->readers.empty()) {
           unlink(*block);
-          activate(*block, shared, bytes);
+          activate(*block, shared, bytes, client);
           return block->ptr;
         }
         const bool high = lifetime == AllocationLifetime::Persistent;
@@ -359,7 +372,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           if (page && !high && !capture && &block->region == &general)
             align_front(selected, size, page);
           auto& result = commit(selected, size, high, stream);
-          activate(result, shared, bytes);
+          activate(result, shared, bytes, client);
           return result.ptr;
         } catch (...) {
           if (!lock.owns_lock()) lock.lock();
@@ -407,10 +420,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           if (auto* idle = general.ready.fit(size)) {
             auto selected = claim(*idle, size, false, stream);
             try {
-              auto& result = commit(selected, size,
-                                    lifetime == AllocationLifetime::Persistent,
-                                    stream);
-              activate(result, shared, bytes);
+              auto& result =
+                  commit(selected, size,
+                         lifetime == AllocationLifetime::Persistent, stream);
+              activate(result, shared, bytes, client);
               if (ready) *ready = true;
               return result.ptr;
             } catch (...) {
@@ -437,7 +450,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
               : b;
       // Even for high-end placement, b remains the leftmost fragment.
       b.segment = std::exchange(physical, {});
-      activate(result, shared, bytes);
+      activate(result, shared, bytes, client);
       return result.ptr;
     } catch (...) {
       if (lock.owns_lock()) {
@@ -503,11 +516,26 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     adopt(block, stream);
   }
 
-  void release(std::byte* ptr, bool shared, bool ready = false) {
+  std::size_t release(std::byte* ptr, bool shared, bool ready = false,
+                      detail::RawPoolClient* client = nullptr) {
     std::unique_lock<std::mutex> lock(mutex);
     auto& block = find(ptr);
-    if (block.shared != shared)
-      throw std::invalid_argument("allocation has a shared owner");
+    if (block.shared != shared || block.client != client)
+      throw std::invalid_argument("allocation belongs to a different owner");
+    const auto requested = block.requested;
+    if (client) {
+      if (auto* stats = client->inline_stats) {
+        stats->live_bytes -= requested;
+        --stats->live_allocations;
+      }
+      if (block.client_prev)
+        block.client_prev->client_next = block.client_next;
+      else
+        client->head = block.client_next;
+      if (block.client_next) block.client_next->client_prev = block.client_prev;
+      block.client = nullptr;
+      block.client_next = block.client_prev = nullptr;
+    }
     if (ready && !block.handoffs && block.readers.empty() &&
         block.primary == backing->stream()) {
       drop(block);
@@ -518,6 +546,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     usage.active_bytes -= block.size;
     --usage.active_allocations;
     if (!block.handoffs) retire(block, lock);
+    return requested;
   }
 
   void retire_stream(Stream stream) {
@@ -695,9 +724,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     // Check before detaching any blocks, even on an empty trim.
     if (backing)
       validate_context(backing->stream());
-    else if (context.valid() &&
-             !context.matches(
-                 CheckedContext(runtime::AllocationContext(device_))))
+    else if (context.valid() && !context.matches(CheckedContext(
+                                    runtime::AllocationContext(device_))))
       throw std::invalid_argument("foreign pool context");
     if (retirement)
       detail::Check(retirement->retry(), "retry direct allocation cleanup");
@@ -809,7 +837,11 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
 
   static void reclaim(detail::ReclaimNode* node) noexcept {
     auto* state = static_cast<Cache*>(node);
-    if (!cleanup(state)) state->reservation.retain(state);
+    if (cleanup(state)) return;
+    if (state->reservation.physical_bytes())
+      state->reservation.retain(state);
+    else
+      state->private_retirement.retain(state);
   }
 
   static bool cleanup(Cache* state) noexcept {
@@ -855,6 +887,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   }
 
   detail::ArenaReservation<Cache> reservation;
+  detail::PrivatePoolRetirement<Cache> private_retirement;
   const Device device_;
   const detail::PoolLayout layout;
   std::size_t page = 0;
@@ -872,11 +905,39 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   std::map<Stream, runtime::Event> checkpoints;
 };
 
+std::mutex& detail::RawPoolClient::mutex() const {
+  return pool->state_->cache->mutex;
+}
+
+detail::RawPoolClient::~RawPoolClient() {
+  // No callers remain. Each release unlinks before a possible coalescence.
+  while (head) release(head->ptr);
+}
+std::byte* detail::RawPoolClient::allocate(std::size_t n, Stream s,
+                                           AllocationLifetime lifetime) {
+  return pool->state_->cache->checkout(n, s, false, lifetime, std::nullopt,
+                                       nullptr, this);
+}
+std::size_t detail::RawPoolClient::release(void* p) {
+  return pool->state_->cache->release(static_cast<std::byte*>(p), false, false,
+                                      this);
+}
+
 MultiStreamMemoryPool::State::State(Device device, MemoryPoolOptions options) {
   detail::DeviceScope guard(device.type(), device.index(), true);
   RequireEager(device);
-  cache = detail::ArenaReservation<Cache>::acquire(
-      std::make_unique<Cache>(device, options), options);
+  detail::RequirePoolIdentity(device.type(), options.policy);
+  auto candidate = std::make_unique<Cache>(device, options);
+  if (options.policy == MemoryPoolPolicy::Arena) {
+    cache =
+        detail::ArenaReservation<Cache>::acquire(std::move(candidate), options);
+    return;
+  }
+  if (options.device_budget_bytes)
+    throw std::invalid_argument("device budgets require Arena");
+  candidate->private_retirement.bind(options.policy);
+  candidate->initialize(options, 0);
+  cache = {candidate.release(), Cache::dispose};
 }
 
 MultiStreamMemoryPool::MultiStreamMemoryPool(Device device)
@@ -892,15 +953,22 @@ MultiStreamMemoryPool::MultiStreamMemoryPool(std::unique_ptr<State> state)
 
 std::unique_ptr<MultiStreamMemoryPool> MultiStreamMemoryPool::client_(
     Device d, void* key, Stream stream, std::optional<std::size_t> alignment) {
+  return stream_client_(d, key, stream, alignment, true);
+}
+
+std::unique_ptr<MultiStreamMemoryPool> MultiStreamMemoryPool::stream_client_(
+    Device d, void* key, Stream stream, std::optional<std::size_t> alignment,
+    bool implicit) {
   std::unique_ptr<MultiStreamMemoryPool> client;
-  if (d.type() == Device::Type::kCpu) {
+  if (implicit && d.type() == Device::Type::kCpu) {
     // Host memory is not subject to the accelerator reservation policy.
     auto state = std::make_unique<State>();
     state->cache = detail::ArenaReservation<State::Cache>::existing(d, key);
     if (!state->cache) return {};
     client.reset(new MultiStreamMemoryPool(std::move(state)));
   } else {
-    auto options = detail::ConfiguredMemoryOptions();
+    auto options =
+        implicit ? detail::ConfiguredMemoryOptions() : MemoryPoolOptions{};
     options.policy = MemoryPoolPolicy::Arena;
     options.alignment_bytes = alignment;
     client = std::make_unique<MultiStreamMemoryPool>(d, options);
@@ -919,7 +987,25 @@ void* MultiStreamMemoryPool::context_() const {
 
 runtime::Error MultiStreamMemoryPool::retry_cleanup_(Device device,
                                                      void* context) {
-  return detail::ArenaReservation<State::Cache>::retry(device, context);
+  return retry_policy_(device, context,
+                       detail::DefaultMemoryOptions(device.type()).policy);
+}
+
+runtime::Error MultiStreamMemoryPool::retry_policy_(Device device,
+                                                    void* context,
+                                                    MemoryPoolPolicy policy) {
+  if (policy == MemoryPoolPolicy::Arena)
+    return detail::ArenaReservation<State::Cache>::retry(device, context);
+  return detail::PrivatePoolRetirement<State::Cache>::retry(device, context,
+                                                            policy);
+}
+
+runtime::Error MultiStreamMemoryPool::retry_cleanup(Device d,
+                                                    MemoryPoolPolicy policy) {
+  detail::DeviceScope guard(d.type(), d.index(), true);
+  RequireEager(d);
+  auto context = CheckedContext(runtime::AllocationContext(d));
+  return retry_policy_(d, context.context, policy);
 }
 
 runtime::Stream MultiStreamMemoryPool::service_stream_() const {
@@ -939,10 +1025,10 @@ void MultiStreamMemoryPool::order_(Stream stream, bool returning) {
 }
 
 std::byte* MultiStreamMemoryPool::borrow_(
-    std::size_t bytes, Stream s, std::optional<bool> legacy_capture,
+    std::size_t bytes, Stream s, std::optional<bool> owned_stream_capture,
     bool* ready) {
   return state_->cache->checkout(bytes, s, true, AllocationLifetime::Temporary,
-                                 legacy_capture, ready);
+                                 owned_stream_capture, ready);
 }
 
 void MultiStreamMemoryPool::return_slice_(void* ptr, bool ready) noexcept {
@@ -1005,8 +1091,8 @@ std::unique_ptr<Allocator> MultiStreamMemoryPool::allocator(
       auto owner = cache->lease(cache, bytes, stream, lifetime);
       auto* data = owner.get();
       if (!bytes)
-        owner = std::shared_ptr<std::byte>(
-            nullptr, State::Cache::Owner{cache, nullptr});
+        owner = std::shared_ptr<std::byte>(nullptr,
+                                           State::Cache::Owner{cache, nullptr});
       auto kind = device.type() == Device::Type::kCpu ? MemoryKind::Host
                                                       : MemoryKind::Device;
       return Storage::import(device, data, bytes, std::move(owner), kind);

@@ -1,6 +1,6 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <chrono>
@@ -113,10 +113,24 @@ void CheckHost() {
   Device cpu;
   CHECK(capabilities(cpu).device_available && !capabilities(cpu).graph);
   CHECK(!capabilities({Device::Type::kCpu, 1}).device_available);
-  auto allocate = &ReusableMemoryPool::allocate;
-  ReusableMemoryPool cpu_pool(cpu);
-  cpu_pool.deallocate((cpu_pool.*allocate)(32));
+  StreamMemoryPool cpu_pool(cpu);
+  cpu_pool.deallocate(cpu_pool.allocate(32));
   auto f = DataType::kFloat32;
+  for (auto type :
+       {DataType::kComplex32, DataType::kComplex64, DataType::kComplex128}) {
+    auto t = Tensor::empty(cpu, {{2, 3}, type});
+    CHECK(t.storage().capacity() == 6 * kDataTypeToSize.at(type));
+    CHECK(t.slice(1, 1, 1).byte_offset() == kDataTypeToSize.at(type));
+  }
+  for (auto layout :
+       {Layout{{2, 1}, f, {1, 42}}, Layout{{1, 3, 1}, f, {-1, 1, 0}},
+        Layout{{0, 3}, f, {17, 5}}}) {
+    auto t = Tensor::empty(cpu, layout);
+    CHECK(inspect_layout(layout).contiguous && t.view().IsContiguous());
+    (void)t.reshape_view({t.view().numel()});
+  }
+  TensorView malformed{nullptr, {2, 3}, f, cpu, {1}};
+  CHECK(!malformed.IsContiguous());
   {
     auto x = Tensor::empty(cpu, {{1, 1}, f});
     auto y = std::move(x);
@@ -221,7 +235,7 @@ int main(int argc, char** argv) {
   auto cap = capabilities(gpu);
   CHECK(cap.graph && cap.events && cap.memory_info);
   CHECK(runtime_device_type() == gpu.type());
-  ReusableMemoryPool pool(gpu);
+  StreamMemoryPool pool(gpu);
   auto s = pool.stream();
   auto current = r::CurrentGraphContext(s);
   CHECK(current.valid());

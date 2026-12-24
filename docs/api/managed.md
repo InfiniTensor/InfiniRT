@@ -145,7 +145,103 @@ capture queries. Do not share the borrowed stream with another thread
 during recording. For direct SDK capture on such backends the caller must
 keep queues and memory pools out of capture.
 
-For a `ReusableMemoryPool`, `allocate(size)` continues to use the pool stream.
+## Sharing memory across frameworks
+
+Create the Arena once before any implicit accelerator allocation. Keep the
+manager alive through application shutdown. Each framework binds its own
+borrowed stream and receives a client. A second manager with default options
+on the same device and native context joins the reservation in the same
+loaded InfiniRT library. A conflicting explicit layout fails at construction.
+
+```cpp
+#include <infini/rt/memory_manager.h>
+#include <infini/rt/execution.h>
+
+using namespace infini::rt;
+void run(Device d, runtime::Stream inference, runtime::Stream training) {
+  MemoryPoolOptions options;
+  options.capacity_bytes = 256u << 20;
+  options.alignment_bytes = 4096;
+  MemoryManager memory(d, options);
+  {
+    auto lm = memory.bind("InfiniLM", inference);
+    auto train = memory.bind("InfiniTrain", training,
+                             AllocationLifetime::Temporary, 128u << 20);
+    auto weights = Tensor::empty(d, {{128, 128}, DataType::kFloat32}, &lm);
+    ExecutionContext context{d, training, 1, &train};
+    auto workspace = context.workspace(8192);
+    auto* ptr = train.allocate_raw(123);
+    train.release(ptr);
+  }
+  memory.retire_stream(training);
+  if (training != inference) memory.retire_stream(inference);
+}
+```
+
+`bind` creates a distinct account even when names match. Copies of a client
+share the same owner and quota. Use `client.stats()` for requested live and
+peak bytes, allocation count and failed requests. A nonzero client limit
+includes in-flight requests. `memory.stats()` describes the underlying pool,
+including allocations by other frameworks, with padding in active bytes.
+A client limit is an upper bound, not a reservation of guaranteed capacity.
+
+A raw pointer must be released once through its original client. For
+RAII use `allocate_shared` or `allocate(device, bytes)`. The final owner keeps
+the original strategy alive, including after selecting a different manager
+for new requests. An explicit manager never changes the process defaults
+used by `runtime::Malloc`, `Storage::allocate` and legacy clients. To share
+an accelerator Arena with those entry points, keep their default policy on
+Arena and avoid conflicting environment overrides. On CPU use explicit
+clients for shared allocations. Other SDK allocators remain outside the pool.
+
+Submit all uses before release. Join foreign work back onto the bound
+stream first. A shared Arena orders subsequent reuse across streams. It
+cannot infer unregistered readers of a live pointer. Drain work and drop
+all owners before retiring and destroying an external stream.
+
+### Adding a policy
+
+Implement `MemoryStrategy::allocate(bytes, stream, lifetime)` and pass an
+instance to `MemoryManager::custom(device, std::make_unique<MyStrategy>(...))`.
+Bind and use the returned manager like the built-in policies. There is no
+global factory or mutable default. Return an owning shared pointer with a
+nonthrowing deleter. It must order retirement with outstanding uses, including
+on another host thread. The manager checks nonempty results and the declared
+power-of-two alignment. Strategies that keep stream history must implement
+`retire_stream`. Implement `stats` and `trim` to expose pool-specific metrics
+and reclamation. See the fixed-slot strategy in `tests/test_memory_manager.cc`.
+
+Direct and OnDemand have independent caches or retirement state per manager.
+Failed final cleanup can be retried with
+`MultiStreamMemoryPool::retry_cleanup(device, policy)` in the original
+context. A retry only processes that policy. The Arena budget has no entries
+for private pools. All strategies still compete for physical device memory.
+
+## Single-stream allocations
+
+```cpp
+#include <infini/rt/execution.h>
+#include <infini/rt/stream_memory_pool.h>
+
+using namespace infini::rt;
+void example(Device device) {
+  StreamMemoryPool pool(device);
+  ExecutionContext ctx{device, pool.stream(), 1, &pool};
+  auto tensor = Tensor::empty(device, {{2, 4}, DataType::kFloat32}, &pool);
+  auto workspace = ctx.workspace(1024);
+}
+```
+
+The pool implements `StreamBoundAllocator`. An owning `Storage` from
+`allocate(device, bytes)`, including one held by a tensor or a workspace
+region, keeps the pool state and stream alive. Do not manually free this
+storage. The context borrows the allocator, so keep the handle alive while
+using the context. Join foreign streams before releasing the last owner.
+
+The optional `<infini/rt/reusable_memory_pool.h>` adapter forwards the
+historical raw-pointer and capture APIs to this same implementation.
+For raw pointers, `allocate(size)` uses the pool stream. Return pointers
+with `deallocate` while the pool is alive.
 Use `allocate_on_stream(size, consumer)` to order a different stream after
 pool work, including cache hits. Join any outstanding consumer work back
 to the pool stream before returning that block. The optional third argument
@@ -153,7 +249,7 @@ can reclaim completed allocations on a recognized out-of-memory error.
 
 ## Choosing an allocation policy
 
-On accelerators, the first `ReusableMemoryPool`, `MultiStreamMemoryPool`,
+On accelerators, the first `StreamMemoryPool`, `MultiStreamMemoryPool`,
 `Storage::allocate` or nonempty `runtime::Malloc` or `runtime::MallocAsync`
 request initializes the shared Arena. Clients using the same loaded InfiniRT
 library, device and native context join it automatically, in any order.
@@ -170,11 +266,11 @@ raw pointers. If a prerequisite is missing, implicit clients use Direct.
 An explicit environment policy instead reports the missing capability.
 Explicit stream pools can operate without a device-wide fence, because
 they track each use. Explicit pool policies take precedence. For example,
-`ReusableMemoryPool(device, MemoryPoolPolicy::Direct)` selects native backing
+`StreamMemoryPool(device, MemoryPoolPolicy::Direct)` selects native backing
 for that client. Raw allocation lifetimes and the context shutdown procedure
 are described in [Memory functions](runtime.md#memory-functions).
 
-A Legacy client borrows slices on its own stream. The final
+A single-stream client borrows slices on its own stream. The final
 logical release returns the slice to the shared index immediately, with its
 stream dependency. A graph lease keeps its exact range until the last pin
 and logical owner are gone. When a client retires, the arena retains its
@@ -193,7 +289,7 @@ the resulting lease alive through the last replay. Prewarm simultaneously
 needed buffers together on the recording stream before starting graph
 capture. A capture miss fails even if untouched Arena space remains.
 
-With OnDemand, native segments can double in capacity. Legacy can
+With OnDemand, native segments can double in capacity. A single-stream pool can
 replace an idle segment even while other segments hold weights. OnDemand
 retains smaller segments for independent streams until trim or pressure.
 Only a recognized allocation failure permits one retry at the requested
@@ -227,7 +323,7 @@ MultiStreamMemoryPool baseline(device, {MemoryPoolPolicy::Direct});
 
 `alignment_bytes` sets the minimum alignment of **each returned address**.
 Use a nonzero power of two. Arena and OnDemand default to 256 bytes.
-`ReusableMemoryPool(device, {alignment_bytes})` uses the same rule. Omit the
+`StreamMemoryPool(device, {alignment_bytes})` uses the same rule. Omit the
 alignment to inherit an existing Arena's choice. Conflicting explicit values
 are rejected. Query the effective value with `pool.alignment_bytes()`.
 Direct preserves native allocation sizes and addresses unless explicitly
@@ -239,7 +335,7 @@ Explicit capacity is usable space rounded down. A native allocation may need
 up to `alignment_bytes - 1` additional bytes per segment. Arena counts this
 padding in `device_reserved_bytes`, the device ceiling and headroom checks.
 The original SDK pointer is retained for release. OnDemand and standalone
-ReusableMemoryPool first try the aligned slice size without extra padding.
+StreamMemoryPool first try the aligned slice size without extra padding.
 If a native address falls short of the requested alignment, they release
 that segment and use padded allocations for subsequent growth. Every new
 base is checked. Cache hits never need this probe.

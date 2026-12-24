@@ -1,7 +1,7 @@
 #include <infini/rt.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <cstddef>
@@ -498,7 +498,7 @@ void TestPool(infini::rt::test::TestContext* context,
 
     // A reuse hit must join the previous pool-stream write, including
     // backends that use synchronous backing allocations.
-    infini::rt::ReusableMemoryPool cached({type, 0});
+    infini::rt::StreamMemoryPool cached({type, 0});
     auto* first = cached.allocate(bytes);
     for (int i = 0; i < 32; ++i)
       expect(runtime::MemsetAsync(first, i, bytes, cached.stream()),
@@ -587,7 +587,7 @@ int main() {
   TestCompletion(context);
 
 #if defined(INFINI_RT_TEST_WITH_CPU)
-#ifdef _WIN32
+#ifndef __linux__
   constexpr bool cpu_memory_info = false;
 #else
   constexpr bool cpu_memory_info = true;

@@ -2,7 +2,7 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #ifdef INFINI_RT_TEST_CUDA_DRIVER
 #include <cuda.h>
@@ -211,7 +211,7 @@ using namespace infini::rt;
 // in the same live pool is stalled at an SDK entry point.
 bool observe_during_sdk(Device gpu, runtime::Stream stream, bool trim,
                         bool query) {
-  ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
+  StreamMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   CompletionQueue queue({gpu, stream, 1});
   auto* live = pool.allocate(4096);
   pool.begin_pin_mode();
@@ -579,16 +579,16 @@ bool retry_client(Device gpu, runtime::Stream consumer) {
   MultiStreamMemoryPool pool(gpu, opts);
   fail_context = true;
   try {
-    ReusableMemoryPool unknown(gpu);
+    StreamMemoryPool unknown(gpu);
     return false;
   } catch (const std::runtime_error&) {
     if (fail_context || runtime::fail_lookup) return false;
   }
   for (bool pinned : {false, true}) {
-    std::shared_ptr<ReusableMemoryPool::PinLease> lease;
+    std::shared_ptr<StreamMemoryPool::PinLease> lease;
     runtime::Stream client{};
     {
-      ReusableMemoryPool legacy(gpu);
+      StreamMemoryPool legacy(gpu);
       client = legacy.stream();
       if (pinned) legacy.begin_pin_mode();
       auto* p = legacy.allocate(4096);
@@ -668,8 +668,8 @@ bool bounded_growth(Device gpu, runtime::Stream stream) {
     return false;
   constexpr std::size_t initial = 512 << 10, grown = 768 << 10;
   enum class Return { Sync, Async, Storage, Split };
-  for (auto path : {Return::Sync, Return::Async, Return::Storage,
-                    Return::Split}) {
+  for (auto path :
+       {Return::Sync, Return::Async, Return::Storage, Return::Split}) {
     const int start = allocations, retired = frees;
     void* p = nullptr;
     if (path == Return::Storage) {
@@ -718,7 +718,7 @@ bool bounded_growth(Device gpu, runtime::Stream stream) {
 }
 
 bool dynamic_legacy(Device gpu) {
-  ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
+  StreamMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   auto* weights = pool.allocate(4 << 20);
   const int start = allocations, released = frees;
   for (int dir : {0, 1, -1}) {
@@ -787,9 +787,9 @@ int main(int argc, char** argv) {
     if (runtime::StreamCreate(&stream) != runtime::kSuccess) return 1;
     const bool passed = bounded_growth(gpu, stream);
     return runtime::StreamDestroy(stream) == runtime::kSuccess && passed ? 0
-                                                                        : 1;
+                                                                         : 1;
   }
-  ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
+  StreamMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   runtime::Stream consumer{};
   if (cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking) !=
       cudaSuccess)
@@ -832,7 +832,7 @@ int main(int argc, char** argv) {
     if (allocations != 5 || frees != 4) return 12;
   }
   for (bool exact : {false, true}) {
-    if (!test_free<ReusableMemoryPool>(
+    if (!test_free<StreamMemoryPool>(
             gpu,
             [exact](auto& p) {
               auto* data = exact ? p.allocate_exact(4096) : p.allocate(4096);

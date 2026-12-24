@@ -1,5 +1,5 @@
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -29,13 +29,13 @@ namespace infini::rt {
 namespace {
 void warn(runtime::Error status, const char* operation) noexcept {
   if (status != runtime::kSuccess)
-    std::fprintf(stderr, "ReusableMemoryPool cleanup %s error=%lld\n",
-                 operation, static_cast<long long>(status));
+    std::fprintf(stderr, "StreamMemoryPool cleanup %s error=%lld\n", operation,
+                 static_cast<long long>(status));
 }
 }  // namespace
 
-struct ReusableMemoryPool::State : detail::ReclaimNode,
-                                   std::enable_shared_from_this<State> {
+struct StreamMemoryPool::State : detail::ReclaimNode,
+                                 std::enable_shared_from_this<State> {
   struct Block {
     void* ptr = nullptr;
     detail::NativeSegment segment;
@@ -85,7 +85,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
   uint64_t capture_generation_ = 0;
   std::unordered_map<void*, std::shared_ptr<Block>> all_blocks_;
   // Reuse one map node and its control block on the common sequential
-  // Legacy path. The slice itself is immediately returned to the Arena.
+  // Single-stream path. The slice itself is immediately returned to the Arena.
   decltype(all_blocks_)::node_type spare_;
   std::vector<std::shared_ptr<Block>> capture_frozen_blocks_;
   std::unordered_set<Block*> capture_frozen_block_set_;
@@ -94,7 +94,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
   detail::PoolLayout layout_;
   std::unique_ptr<MultiStreamMemoryPool> direct_;
   State(Device device, std::optional<std::size_t> alignment,
-        MemoryPoolPolicy policy)
+        MemoryPoolPolicy policy, bool implicit = false)
       : device_(device),
         layout_(device,
                 alignment.value_or(detail::PoolLayout::default_alignment)) {
@@ -115,8 +115,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
         if ((caps.stream_context || caps.current_context) &&
             (!context_.valid() || !context_.context))
           throw std::runtime_error("cannot identify pool context");
-        arena_ = MultiStreamMemoryPool::client_(device_, context_.context,
-                                                stream_, alignment);
+        arena_ = MultiStreamMemoryPool::stream_client_(
+            device_, context_.context, stream_, alignment, implicit);
         if (arena_)
           layout_ = detail::PoolLayout(device_, arena_->alignment_bytes());
       } else if (policy == MemoryPoolPolicy::Direct) {
@@ -125,7 +125,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
         direct_ = std::make_unique<MultiStreamMemoryPool>(device_, options);
         layout_ = detail::PoolLayout(device_, direct_->alignment_bytes());
       } else if (policy != MemoryPoolPolicy::OnDemand) {
-        throw std::invalid_argument("invalid legacy allocation policy");
+        throw std::invalid_argument("invalid stream pool policy");
       }
       if (!arena_ && !direct_)
         segments_.emplace(device_, stream_, caps.async_allocation,
@@ -308,7 +308,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
       node = std::move(spare_);
     std::shared_ptr<Block> block;
     if (direct_)
-      block = std::shared_ptr<DirectBlock>(new DirectBlock, DirectBlock::dispose);
+      block =
+          std::shared_ptr<DirectBlock>(new DirectBlock, DirectBlock::dispose);
     else
       block = node.empty() ? std::make_shared<Block>() : node.mapped();
     block->ptr = nullptr;
@@ -405,7 +406,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
       throw std::runtime_error("Pointer not allocated by this allocator");
     auto block = it->second;
     if (!block->in_use || block->use_count == 0)
-      throw std::runtime_error("Double free detected in ReusableMemoryPool");
+      throw std::runtime_error("Double free detected in StreamMemoryPool");
     if (block->use_count > 1) {
       --block->use_count;
       return;
@@ -432,8 +433,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
   std::size_t retained_bytes() const noexcept {
     std::size_t bytes = 0;
     for (const auto& entry : all_blocks_)
-      bytes +=
-          (arena_ || direct_) ? entry.second->size : entry.second->segment.bytes;
+      bytes += (arena_ || direct_) ? entry.second->size
+                                   : entry.second->segment.bytes;
     return bytes;
   }
   // Pin leases and the pool share this deleter. Only the last reference
@@ -479,14 +480,13 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
         if (root.before) continue;
         segments_->release(root.segment);
       }
-      const auto diagnostics = segments_ ? segments_->diagnostics()
-                                         : PoolFreeDiagnostics{};
+      const auto diagnostics =
+          segments_ ? segments_->diagnostics() : PoolFreeDiagnostics{};
       if (diagnostics.ambiguous_blocks)
         std::fprintf(stderr,
-                     "ReusableMemoryPool uncertain free outcome for %zu "
+                     "StreamMemoryPool uncertain free outcome for %zu "
                      "blocks (%zu bytes), last error=%lld\n",
-                     diagnostics.ambiguous_blocks,
-                     diagnostics.ambiguous_bytes,
+                     diagnostics.ambiguous_blocks, diagnostics.ambiguous_bytes,
                      static_cast<long long>(diagnostics.last_error));
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
@@ -503,20 +503,19 @@ struct ReusableMemoryPool::State : detail::ReclaimNode,
     } catch (const std::exception& error) {
       detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
                                     retained_bytes());
-      std::fprintf(stderr,
-                   "ReusableMemoryPool cleanup resources retained: %s\n",
+      std::fprintf(stderr, "StreamMemoryPool cleanup resources retained: %s\n",
                    error.what());
     } catch (...) {
       detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
                                     retained_bytes());
       std::fprintf(
           stderr,
-          "ReusableMemoryPool cleanup resources retained: unknown error\n");
+          "StreamMemoryPool cleanup resources retained: unknown error\n");
     }
   }
 };
 
-struct ReusableMemoryPool::PinState {
+struct StreamMemoryPool::PinState {
   std::shared_ptr<State> owner;
   std::vector<std::shared_ptr<State::Block>> blocks;
   PinState(std::shared_ptr<State> state,
@@ -524,41 +523,61 @@ struct ReusableMemoryPool::PinState {
       : owner(std::move(state)), blocks(std::move(retained)) {}
   ~PinState() noexcept { owner->release_frozen_blocks_(blocks); }
 };
-ReusableMemoryPool::PinLease::PinLease(std::shared_ptr<PinState> state) noexcept
+StreamMemoryPool::PinLease::PinLease(std::shared_ptr<PinState> state) noexcept
     : state_(std::move(state)) {}
-ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
-ReusableMemoryPool::ReusableMemoryPool(Device device)
-    : ReusableMemoryPool(device,
-                         detail::DefaultMemoryOptions(device.type()).policy) {}
-ReusableMemoryPool::ReusableMemoryPool(Device device, MemoryPoolPolicy policy)
+StreamMemoryPool::PinLease::~PinLease() noexcept = default;
+StreamMemoryPool::StreamMemoryPool(Device device)
+    : state_(
+          new State(device, std::nullopt,
+                    detail::DefaultMemoryOptions(device.type()).policy, true),
+          State::dispose) {}
+StreamMemoryPool::StreamMemoryPool(Device device, MemoryPoolPolicy policy)
     : state_(new State(device, std::nullopt, policy), State::dispose) {}
-ReusableMemoryPool::ReusableMemoryPool(Device device, Alignment alignment)
-    : state_(new State(device, alignment.bytes,
-                       detail::DefaultMemoryOptions(device.type()).policy),
-             State::dispose) {}
-ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
-Device ReusableMemoryPool::device() const { return state_->device_; }
-runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
-std::size_t ReusableMemoryPool::alignment_bytes() const noexcept {
+StreamMemoryPool::StreamMemoryPool(Device device, Alignment alignment)
+    : state_(
+          new State(device, alignment.bytes,
+                    detail::DefaultMemoryOptions(device.type()).policy, true),
+          State::dispose) {}
+StreamMemoryPool::~StreamMemoryPool() noexcept = default;
+Device StreamMemoryPool::device() const { return state_->device_; }
+runtime::Stream StreamMemoryPool::stream() const { return state_->stream_; }
+runtime::Stream StreamMemoryPool::allocation_stream() const noexcept {
+  return state_->stream_;
+}
+
+Storage StreamMemoryPool::allocate(Device d, std::size_t bytes) {
+  if (d != device()) throw std::invalid_argument("allocator device mismatch");
+  auto* ptr = allocate(bytes);
+  // A zero-byte allocation still needs a live control block. Constructing
+  // shared_ptr also invokes the deleter if control block allocation fails.
+  std::shared_ptr<void> owner(ptr, [state = state_](void* address) noexcept {
+    state->deallocate(static_cast<std::byte*>(address));
+  });
+  auto kind =
+      d.type() == Device::Type::kCpu ? MemoryKind::Host : MemoryKind::Device;
+  return Storage::import(d, ptr, bytes, std::move(owner), kind);
+}
+
+std::size_t StreamMemoryPool::alignment_bytes() const noexcept {
   return state_->layout_.alignment;
 }
-std::byte* ReusableMemoryPool::allocate(std::size_t size) {
+std::byte* StreamMemoryPool::allocate(std::size_t size) {
   return allocate_on_stream(size, stream());
 }
-std::byte* ReusableMemoryPool::allocate_exact(std::size_t size) {
+std::byte* StreamMemoryPool::allocate_exact(std::size_t size) {
   return allocate_with_retry_(size, stream(), {}, true);
 }
-std::byte* ReusableMemoryPool::allocate_on_stream(std::size_t size,
-                                                  runtime::Stream consumer) {
+std::byte* StreamMemoryPool::allocate_on_stream(std::size_t size,
+                                                runtime::Stream consumer) {
   return allocate_on_stream(size, consumer, {});
 }
-std::byte* ReusableMemoryPool::allocate_on_stream(
+std::byte* StreamMemoryPool::allocate_on_stream(
     std::size_t size, runtime::Stream consumer,
     const MemoryPressureHandler& reclaim) {
   return allocate_with_retry_(size, consumer, reclaim, false);
 }
 
-std::byte* ReusableMemoryPool::allocate_with_retry_(
+std::byte* StreamMemoryPool::allocate_with_retry_(
     std::size_t size, runtime::Stream consumer,
     const MemoryPressureHandler& reclaim, bool exact) {
   detail::DeviceScope guard(device().type(), device().index(), true);
@@ -616,7 +635,7 @@ std::byte* ReusableMemoryPool::allocate_with_retry_(
   return ptr;
 }
 
-bool ReusableMemoryPool::can_reuse_queued(
+bool StreamMemoryPool::can_reuse_queued(
     std::byte* ptr, runtime::Stream s,
     const runtime::GraphContext& created) const {
   if (!ptr || !s || s != stream() || runtime_device_type() != device().type() ||
@@ -635,11 +654,11 @@ bool ReusableMemoryPool::can_reuse_queued(
   const auto& b = *it->second;
   return b.in_use && b.use_count == 1 && !b.pin_count && !b.exact;
 }
-void ReusableMemoryPool::deallocate(std::byte* ptr) { state_->deallocate(ptr); }
-std::size_t ReusableMemoryPool::retain_allocation(void* ptr) {
+void StreamMemoryPool::deallocate(std::byte* ptr) { state_->deallocate(ptr); }
+std::size_t StreamMemoryPool::retain_allocation(void* ptr) {
   return state_->retain_allocation(ptr);
 }
-void ReusableMemoryPool::begin_pin_mode() {
+void StreamMemoryPool::begin_pin_mode() {
   std::lock_guard<std::mutex> lock(state_->mutex_);
   if (state_->pinned_mode_ || state_->recovering_)
     throw std::runtime_error("allocator graph capture is already active");
@@ -652,8 +671,8 @@ void ReusableMemoryPool::begin_pin_mode() {
   state_->pinned_mode_ = true;
   state_->pin_owner_ = std::this_thread::get_id();
 }
-std::shared_ptr<ReusableMemoryPool::PinLease>
-ReusableMemoryPool::commit_pin_mode() {
+std::shared_ptr<StreamMemoryPool::PinLease>
+StreamMemoryPool::commit_pin_mode() {
   std::vector<std::shared_ptr<State::Block>> blocks;
   {
     std::lock_guard<std::mutex> lock(state_->mutex_);
@@ -675,7 +694,7 @@ ReusableMemoryPool::commit_pin_mode() {
     throw;
   }
 }
-void ReusableMemoryPool::cancel_pin_mode() {
+void StreamMemoryPool::cancel_pin_mode() {
   std::vector<std::shared_ptr<State::Block>> retired;
   std::lock_guard<std::mutex> lock(state_->mutex_);
   if (state_->pinned_mode_ && state_->pin_owner_ != std::this_thread::get_id())
@@ -689,7 +708,7 @@ void ReusableMemoryPool::cancel_pin_mode() {
   state_->pinned_mode_ = false;
   state_->pin_owner_ = {};
 }
-bool ReusableMemoryPool::retain_for_capture(void* ptr) {
+bool StreamMemoryPool::retain_for_capture(void* ptr) {
   std::lock_guard<std::mutex> lock(state_->mutex_);
   if (!state_->pinned_mode_ || state_->pin_owner_ != std::this_thread::get_id())
     throw std::runtime_error(
@@ -701,19 +720,19 @@ bool ReusableMemoryPool::retain_for_capture(void* ptr) {
   return it->second->allocation_capture_generation !=
          state_->capture_generation_;
 }
-std::size_t ReusableMemoryPool::pinned_bytes() {
+std::size_t StreamMemoryPool::pinned_bytes() {
   std::lock_guard<std::mutex> lock(state_->mutex_);
   std::size_t bytes = 0;
   for (const auto& entry : state_->all_blocks_)
     if (entry.second->pin_count > 0) bytes += entry.second->size;
   return bytes;
 }
-PoolFreeDiagnostics ReusableMemoryPool::free_diagnostics() const {
+PoolFreeDiagnostics StreamMemoryPool::free_diagnostics() const {
   if (state_->direct_) return state_->direct_->free_diagnostics();
   return state_->segments_ ? state_->segments_->diagnostics()
                            : PoolFreeDiagnostics{};
 }
-void ReusableMemoryPool::trim() {
+void StreamMemoryPool::trim() {
   if (state_->direct_) return state_->direct_->trim();
   if (device().type() != Device::Type::kCpu && detail::managed_capture_active())
     throw std::logic_error("pool trim during managed capture");

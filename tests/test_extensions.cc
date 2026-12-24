@@ -1,6 +1,6 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <algorithm>
 #include <array>
@@ -211,7 +211,7 @@ int main() {
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
   if (caps.graph) {
-    ReusableMemoryPool pool(device, MemoryPoolPolicy::OnDemand);
+    StreamMemoryPool pool(device, MemoryPoolPolicy::OnDemand);
     auto s = pool.stream();
     auto* p = pool.allocate(256);
     pool.deallocate(p);

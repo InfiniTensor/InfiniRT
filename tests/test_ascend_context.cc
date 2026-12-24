@@ -1,5 +1,6 @@
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <cstdio>
@@ -28,10 +29,11 @@ aclrtContext current() {
 }
 
 void check_placement(Device device) {
-  const auto granularity = r::Runtime<Device::Type::kAscend>::
-      LinearAllocationGranularity(device.index());
+  const auto granularity =
+      r::Runtime<Device::Type::kAscend>::LinearAllocationGranularity(
+          device.index());
   const auto page = r::PreferredAllocationGranularity(device);
-  ReusableMemoryPool client(device);
+  StreamMemoryPool client(device);
   MultiStreamMemoryPool arena(device);
   const auto initial = arena.stats();
   if (granularity && initial.device_reserved_bytes >= granularity &&

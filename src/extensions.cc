@@ -67,7 +67,7 @@ auto stream_context() {
 
 const MemoryCapabilities& MemorySupport(Type type) noexcept {
   if (type == Type::kCpu) {
-#ifdef _WIN32
+#ifndef __linux__
     static const MemoryCapabilities host{true, false, false, true};
 #else
     static const MemoryCapabilities host{true, false, true, true};

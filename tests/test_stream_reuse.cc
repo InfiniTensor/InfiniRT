@@ -1,6 +1,7 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <algorithm>
 #include <chrono>
@@ -282,7 +283,7 @@ void concurrent(Device device, r::Stream a, r::Stream b) {
 
 #ifdef INFINI_RT_TEST_CPU_FAULTS
 void native_alignment() {
-  infini::rt::ReusableMemoryPool pool(Device{});
+  infini::rt::StreamMemoryPool pool(Device{});
   auto verify = [&](std::byte* raw, std::size_t count, std::size_t bytes) {
     native = raw;
     auto* ptr = pool.allocate(256);

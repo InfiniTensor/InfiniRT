@@ -69,7 +69,7 @@ const MemoryPoolOptions& DefaultMemoryOptions(Device::Type type) {
 
 // Raw pointers have no user-facing pool handle. Keep one client per native
 // context between calls, including across the last Free. The shared Arena
-// registry serializes actual reservation with Legacy and explicit clients.
+// registry serializes actual reservation with stream pool clients.
 struct RuntimeMemory {
   using Stream = runtime::Stream;
   using Error = runtime::Error;
@@ -266,13 +266,13 @@ Error allocate(void** ptr, std::size_t n, const Stream* stream) {
   if (!ptr) return static_cast<Error>(1);
   *ptr = nullptr;
   return checked([&] {
-    if (direct())
-      return AllocatePhysical(ptr, n, stream);
+    if (direct()) return AllocatePhysical(ptr, n, stream);
     if (n) *ptr = detail::RuntimeMemory::client(true)->allocate(n, stream);
     return kSuccess;
   });
 }
-Error release(void* ptr, const Stream* stream, bool* native_attempted = nullptr) {
+Error release(void* ptr, const Stream* stream,
+              bool* native_attempted = nullptr) {
   if (!ptr) return kSuccess;
   return checked([&] {
     if (direct()) {

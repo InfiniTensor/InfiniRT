@@ -1,5 +1,5 @@
 #include <infini/rt/device_guard.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <cstdlib>
 #include <stdexcept>
@@ -26,8 +26,8 @@ using namespace infini::rt;
 namespace r = infini::rt::runtime;
 using Policy = MemoryPoolPolicy;
 
-#define CHECK(expr)                              \
-  do {                                           \
+#define CHECK(expr)                               \
+  do {                                            \
     if (!(expr)) throw std::runtime_error(#expr); \
   } while (false)
 
@@ -43,7 +43,8 @@ void contracts() {
   CHECK(!live.insert(UINTPTR_MAX - 15, 16).second);
   CHECK(live.insert(UINTPTR_MAX, 1).second == 16);
   MemoryPoolOptions options;
-  r::MemoryCapabilities caps{true, false, true, true, static_cast<r::Error>(42)};
+  r::MemoryCapabilities caps{true, false, true, true,
+                             static_cast<r::Error>(42)};
   auto resolve = [&](bool explicit_policy = false) {
     return detail::ResolveMemoryOptions(options, explicit_policy, caps).policy;
   };
@@ -100,7 +101,7 @@ void lifecycle(Device d) {
 #endif
   CHECK(r::Malloc(&p, 512) == r::kSuccess && p);
   {
-    ReusableMemoryPool legacy(d);
+    StreamMemoryPool legacy(d);
     auto* block = legacy.allocate(256);
     auto storage = Storage::allocate(d, 256);
     CHECK(block && storage.data());

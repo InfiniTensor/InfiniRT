@@ -1,6 +1,6 @@
 #pragma once
 
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/memory_pool_types.h>
 
 #include <atomic>
 #include <cstdio>

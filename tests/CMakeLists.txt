@@ -60,6 +60,11 @@ endfunction()
 add_infini_rt_test(test_smoke test_smoke.cc)
 # Includes standalone device backends without a graph or a device fence.
 add_infini_rt_mixed_test(test_memory_defaults)
+add_infini_rt_mixed_test(test_stream_allocator)
+if(INFINI_RT_BUILD_LEGACY)
+    add_infini_rt_device_test(test_legacy_pool ../legacy/test_pool.cc)
+    target_include_directories(test_legacy_pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(test_memory_defaults PROPERTIES ENABLE_EXPORTS ON)
 endif()
@@ -111,7 +116,7 @@ set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND OFF)
 
 if(WITH_CPU)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
-    if(WIN32)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(_cpu_mem_info 0)
     else()
         set(_cpu_mem_info 1)
@@ -193,8 +198,8 @@ if(WITH_NVIDIA)
             SKIP_RETURN_CODE 77 ENVIRONMENT "INFINIRT_MEMORY_POLICY=on_demand")
         set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
     endif()
-    add_infini_rt_device_test(test_reusable_memory_pool_capture
-                             test_reusable_memory_pool_capture.cc)
+    add_infini_rt_device_test(test_stream_memory_pool_capture
+                             test_stream_memory_pool_capture.cc)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
     add_infini_rt_backend_runtime_test(
         NVIDIA infini::rt::Device::Type::kNvidia
@@ -337,9 +342,18 @@ endif()
 
 if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_device_test(test_runtime_dispatch test_runtime_dispatch.cc)
+    if(WITH_NVIDIA OR WITH_METAX OR WITH_CAMBRICON OR WITH_ASCEND OR WITH_HYGON)
+        add_infini_rt_device_test(test_runtime_pipeline test_runtime_pipeline.cc)
+        set_tests_properties(test_runtime_pipeline PROPERTIES TIMEOUT 120
+            FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")
+    endif()
     add_infini_rt_mixed_test(test_completion)
     target_link_libraries(test_completion PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_infini_rt_mixed_test(test_memory_policy)
+    add_infini_rt_mixed_test(test_memory_manager)
+    target_link_libraries(test_memory_manager PRIVATE Threads::Threads)
+    set_tests_properties(test_memory_manager PROPERTIES
+        FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")
     add_infini_rt_mixed_test(test_stream_reuse)
     target_link_libraries(test_stream_reuse PRIVATE Threads::Threads)
     set_tests_properties(test_stream_reuse PROPERTIES

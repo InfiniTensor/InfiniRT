@@ -1,7 +1,7 @@
 #include <cuda_runtime.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <atomic>
 #include <chrono>
@@ -115,7 +115,7 @@ void cleanup_failure(ExecutionContext ctx, Source source) {
     ambiguous = block.data();
     resources.hold(block);
   } else if (source == Source::Lease) {
-    ReusableMemoryPool pool(ctx.device, MemoryPoolPolicy::OnDemand);
+    StreamMemoryPool pool(ctx.device, MemoryPoolPolicy::OnDemand);
     auto* ptr = pool.allocate(4096);
     ambiguous = ptr;
     pool.begin_pin_mode();

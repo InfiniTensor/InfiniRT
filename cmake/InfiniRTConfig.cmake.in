@@ -1,5 +1,7 @@
 @PACKAGE_INIT@
 
+set(InfiniRT_WITH_LEGACY @INFINI_RT_BUILD_LEGACY@)
+
 include(CMakeFindDependencyMacro)
 
 set(InfiniRT_VERSION "@PROJECT_VERSION@")

@@ -1,6 +1,6 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <iostream>
@@ -21,7 +21,7 @@ void TestSharedCapture(test::TestContext& context) {
   DeviceGuard guard(Device::Type::kNvidia, 0, true);
   Device gpu(Device::Type::kNvidia, 0);
   MultiStreamMemoryPool arena(gpu, {MemoryPoolPolicy::Arena, 8192});
-  ReusableMemoryPool client(gpu);
+  StreamMemoryPool client(gpu);
   auto* base = client.allocate(4096);
   client.deallocate(base);
   client.begin_pin_mode();
@@ -61,8 +61,8 @@ void TestSharedCapture(test::TestContext& context) {
 
 void TestCapture(test::TestContext& context) {
   DeviceGuard guard(Device::Type::kNvidia, 0, true);
-  ReusableMemoryPool pool(Device{Device::Type::kNvidia, 0},
-                          MemoryPoolPolicy::OnDemand);
+  StreamMemoryPool pool(Device{Device::Type::kNvidia, 0},
+                        MemoryPoolPolicy::OnDemand);
   auto* upper = pool.allocate(2 << 20);
   auto* cached = pool.allocate(32);
   pool.deallocate(upper);

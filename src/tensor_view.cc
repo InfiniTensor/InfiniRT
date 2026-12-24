@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "dispatcher.h"
+#include "layout_contiguity.h"
 
 namespace infini::rt {
 
@@ -95,15 +96,7 @@ bool TensorView::HasBroadcastDim() const {
 }
 
 bool TensorView::IsContiguous() const {
-  if (ndim() == 0) {
-    return true;
-  }
-
-  if (!IsMergeable(0, ndim() - 1)) {
-    return false;
-  }
-
-  return stride(ndim() - 1) == 1;
+  return detail::IsContiguousLayout(shape(), strides());
 }
 
 const DataType TensorView::DefaultDataType() { return DataType::kFloat32; }

@@ -10,6 +10,7 @@
 #include "capture_scope.h"
 #include "device_scope.h"
 #include "extension_capabilities.h"
+#include "layout_contiguity.h"
 #include "memory_policy.h"
 #include "native_memory.h"
 #include "reclamation.h"
@@ -31,9 +32,9 @@ Size add(Size x, Size y) {
 }
 Size magnitude(Stride x) { return x < 0 ? Size(-(x + 1)) + 1 : Size(x); }
 Size width(DataType dtype) {
-  if (static_cast<unsigned>(dtype) > static_cast<unsigned>(DataType::kBool))
-    throw std::invalid_argument("invalid data type");
-  return kDataTypeToSize.at(dtype);
+  const auto* size = kDataTypeToSize.find(dtype);
+  if (!size) throw std::invalid_argument("invalid data type");
+  return *size;
 }
 uintptr_t address(const void* p) { return reinterpret_cast<uintptr_t>(p); }
 void validate_range(Size cap, Size offset, Size bytes) {
@@ -61,13 +62,12 @@ LayoutInfo inspect(const Layout& l) {
   if (std::find(l.shape.begin(), l.shape.end(), 0) != l.shape.end())
     return {0, 0, 0, true, Overlap::No};
   Size before = 0, after = 0, count = 1;
-  bool contiguous = true;
+  const bool contiguous = detail::IsContiguousLayout(l.shape, l.strides);
   std::vector<std::pair<Size, Size>> axes;
   for (Size i = l.shape.size(); i-- > 0;) {
     const Size n = l.shape[i];
     if (n == 1) continue;
     Stride s = l.strides[i];
-    if (s < 0 || Size(s) != count) contiguous = false;
     count = mul(count, n);
     auto& side = s < 0 ? before : after;
     side = add(side, mul(n - 1, magnitude(s)));
@@ -219,8 +219,8 @@ Storage Storage::allocate(Device d, Size n) {
   DeviceAllocation* recycled = nullptr;
   const bool accelerator = n && d.type() != Device::Type::kCpu;
   const bool direct =
-      accelerator && detail::DefaultMemoryOptions(d.type()).policy ==
-                         MemoryPoolPolicy::Direct;
+      accelerator &&
+      detail::DefaultMemoryOptions(d.type()).policy == MemoryPoolPolicy::Direct;
   if (direct)
     recycled = static_cast<DeviceAllocation*>(
         detail::Reclaimer::take(runtime::AllocationContext(d), n));

@@ -1,6 +1,7 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -186,7 +187,7 @@ void local_first(Device device, r::Stream a, r::Stream b, r::Stream c) {
 void legacy_slices(Device device, r::Stream consumer) {
   constexpr std::size_t mib = 1 << 20;
   {
-    ReusableMemoryPool pool(device);
+    StreamMemoryPool pool(device);
     auto* base = pool.allocate(2 * mib);
     check(reinterpret_cast<std::uintptr_t>(base) % 256 == 0);
     pool.deallocate(base);
@@ -211,7 +212,7 @@ void legacy_slices(Device device, r::Stream consumer) {
   MemoryPoolOptions opts{MemoryPoolPolicy::Arena, 10 * mib};
   opts.small_region_bytes = 256 * 1024;
   MultiStreamMemoryPool arena(device, opts);
-  ReusableMemoryPool client(device);
+  StreamMemoryPool client(device);
   auto* weight = client.allocate(4 * mib);
   std::vector<std::byte*> saved;
   for (int i = 0; i < 64; ++i) {
@@ -244,14 +245,14 @@ void alignment(Device device, r::Stream a, r::Stream b) {
     o.alignment_bytes = n;
     invalid([&] { MultiStreamMemoryPool bad(device, o); });
     invalid(
-        [&] { ReusableMemoryPool bad(device, {static_cast<std::size_t>(n)}); });
+        [&] { StreamMemoryPool bad(device, {static_cast<std::size_t>(n)}); });
   }
   for (std::size_t n : {64, 256, 4096}) {
     auto aligned = [n](const void* p) {
       check(p && reinterpret_cast<std::uintptr_t>(p) % n == 0);
     };
     {
-      ReusableMemoryPool pool(device, {n});
+      StreamMemoryPool pool(device, {n});
       auto* base = pool.allocate(3 * n);
       aligned(base);
       pool.deallocate(base);
@@ -289,7 +290,7 @@ void alignment(Device device, r::Stream a, r::Stream b) {
       pool.release(whole);
       if (policy != MemoryPoolPolicy::Arena) continue;
       MultiStreamMemoryPool joined(device);
-      ReusableMemoryPool legacy(device);
+      StreamMemoryPool legacy(device);
       check(joined.alignment_bytes() == n && legacy.alignment_bytes() == n);
       auto* p = legacy.allocate(1);
       aligned(p);
@@ -299,7 +300,7 @@ void alignment(Device device, r::Stream a, r::Stream b) {
       MemoryPoolOptions mismatch;
       mismatch.alignment_bytes = n * 2;
       invalid([&] { MultiStreamMemoryPool bad(device, mismatch); });
-      invalid([&] { ReusableMemoryPool bad(device, {n * 2}); });
+      invalid([&] { StreamMemoryPool bad(device, {n * 2}); });
     }
   }
   o.policy = MemoryPoolPolicy::Arena;

@@ -1,7 +1,9 @@
-#include "../src/reclamation.h"
-#include "nvidia_reclaim_fixture.h"
+#include <infini/rt/stream_memory_pool.h>
 
 #include <optional>
+
+#include "../src/reclamation.h"
+#include "nvidia_reclaim_fixture.h"
 
 namespace infini::rt::runtime {
 static std::atomic<unsigned> launches{0};
@@ -117,10 +119,10 @@ void consecutive(ExecutionContext ctx, Second mode, Gate start, Gate tail,
                pin_policy ? int(*pin_policy) : -1);
   CompletionQueue queue(ctx), other(ctx);
   Resources first;
-  std::unique_ptr<ReusableMemoryPool> pool;
+  std::unique_ptr<StreamMemoryPool> pool;
   std::byte* data;
   if (pin_policy) {
-    pool = std::make_unique<ReusableMemoryPool>(ctx.device, *pin_policy);
+    pool = std::make_unique<StreamMemoryPool>(ctx.device, *pin_policy);
     data = pool->allocate(4096);
     pool->begin_pin_mode();
     pool->retain_for_capture(data);
@@ -607,7 +609,7 @@ void pool_limit(ExecutionContext ctx,
   CompletionQueue queue(ctx, 256, 1024);
   Resources resources;
   if (pin_policy) {
-    ReusableMemoryPool pool(ctx.device, *pin_policy);
+    StreamMemoryPool pool(ctx.device, *pin_policy);
     auto* data = pool.allocate(4096);
     allocation = data;
     frees = 0;
@@ -643,7 +645,7 @@ void pool_limit(ExecutionContext ctx,
 void direct_graph_pin(ExecutionContext ctx) {
   CompletionQueue queue(ctx);
   {
-    ReusableMemoryPool pool(ctx.device, MemoryPoolPolicy::Direct);
+    StreamMemoryPool pool(ctx.device, MemoryPoolPolicy::Direct);
     auto* data = pool.allocate(4096);
     allocation = data;
     frees = 0;
@@ -668,8 +670,8 @@ void direct_graph_pin(ExecutionContext ctx) {
 }
 
 void direct_capture_release(ExecutionContext ctx) {
-  auto pool = std::make_unique<ReusableMemoryPool>(ctx.device,
-                                                   MemoryPoolPolicy::Direct);
+  auto pool =
+      std::make_unique<StreamMemoryPool>(ctx.device, MemoryPoolPolicy::Direct);
   auto* data = pool->allocate(4096);
   allocation = data;
   frees = 0;

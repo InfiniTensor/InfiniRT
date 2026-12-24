@@ -2,7 +2,7 @@
 #define INFINI_RT_MULTISTREAM_MEMORY_POOL_H_
 
 #include <infini/rt.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/memory_pool_types.h>
 #include <infini/rt/storage.h>
 
 #include <cstddef>
@@ -13,7 +13,8 @@ namespace infini::rt {
 
 namespace detail {
 struct RuntimeMemory;
-}
+struct RawPoolClient;
+}  // namespace detail
 // LocalFirst keeps the last cached native block local when growing is
 // possible. AllowHandoff prefers migration over consuming untouched space.
 enum class StreamReuse { Automatic, LocalFirst, AllowHandoff };
@@ -35,7 +36,7 @@ struct MemoryPoolOptions {
   StreamReuse reuse = StreamReuse::Automatic;
   // Aggregate Arena ceiling for this device in this runtime. Zero inherits
   // the current ceiling. An explicit ceiling lasts until the last backing
-  // retires. Legacy Arena clients share the charge. Direct, OnDemand and
+  // retires. Single-stream Arena clients share the charge. Direct, OnDemand and
   // third-party SDK allocations remain external.
   std::size_t device_budget_bytes = 0;
   // Power of two. Unset inherits the shared Arena or defaults to 256 bytes.
@@ -131,20 +132,29 @@ class MultiStreamMemoryPool {
   // Failures whose release status could not be established by the SDK.
   PoolFreeDiagnostics free_diagnostics() const;
 
+  // Retry failed final cleanup for this policy and current device context
+  // only. Does not trim or close any live pool.
+  static runtime::Error retry_cleanup(Device, MemoryPoolPolicy);
+
  private:
-  friend class ReusableMemoryPool;
+  friend class StreamMemoryPool;
   friend struct detail::RuntimeMemory;
+  friend struct detail::RawPoolClient;
   struct State;
   explicit MultiStreamMemoryPool(std::unique_ptr<State>);
   static std::unique_ptr<MultiStreamMemoryPool> client_(
       Device, void* context, runtime::Stream, std::optional<std::size_t>);
+  static std::unique_ptr<MultiStreamMemoryPool> stream_client_(
+      Device, void*, runtime::Stream, std::optional<std::size_t>,
+      bool implicit);
+  static runtime::Error retry_policy_(Device, void*, MemoryPoolPolicy);
   void* context_() const;
   static runtime::Error retry_cleanup_(Device, void* context);
   runtime::Stream service_stream_() const;
   void validate_client_stream_(runtime::Stream) const;
   void order_(runtime::Stream, bool);
   std::byte* borrow_(std::size_t, runtime::Stream,
-                     std::optional<bool> legacy_capture,
+                     std::optional<bool> owned_stream_capture,
                      bool* ready = nullptr);
   void return_slice_(void*, bool ready = false) noexcept;
   void close_client_() noexcept;

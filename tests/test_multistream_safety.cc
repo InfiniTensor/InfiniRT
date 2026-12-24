@@ -2,7 +2,7 @@
 #include <infini/rt/execution.h>
 #include <infini/rt/extensions.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <cstdlib>
@@ -35,7 +35,7 @@ void implicit_arena(Device d, r::Stream stream) {
   void* raw = nullptr;
   std::size_t reserved;
   {
-    ReusableMemoryPool legacy(d);
+    StreamMemoryPool legacy(d);
     auto* first = legacy.allocate(101);
     check(r::Malloc(&raw, 503) == r::kSuccess && raw != first);
     auto storage = Storage::allocate(d, 700);
@@ -45,8 +45,9 @@ void implicit_arena(Device d, r::Stream stream) {
     check(reserved && reserved >= s.capacity_bytes &&
           reserved - s.capacity_bytes <= peer.alignment_bytes());
 #ifdef WITH_CAMBRICON
-    const auto granularity = r::Runtime<Device::Type::kCambricon>::
-        LinearAllocationGranularity(d.index());
+    const auto granularity =
+        r::Runtime<Device::Type::kCambricon>::LinearAllocationGranularity(
+            d.index());
     if (granularity && reserved >= granularity &&
         !std::getenv("INFINIRT_ARENA_BYTES"))
       check(reserved % granularity == 0);
@@ -144,7 +145,7 @@ void shared_arena(Device device, r::Stream a, r::Stream b) {
   rejected([&] { MultiStreamMemoryPool bad(device, conflict); });
   {
     MultiStreamMemoryPool joined(device);
-    ReusableMemoryPool legacy(device);
+    StreamMemoryPool legacy(device);
     auto* ptr = legacy.allocate(4096);
     check(joined.stats().active_bytes == 4096);
     legacy.deallocate(ptr);
@@ -200,8 +201,8 @@ void trim_segments(Device device, r::Stream a, r::Stream b) {
   pool.release(right);
   pool.trim();
   auto s = pool.stats();
-  check(s.active_bytes == 2048 && s.ready_bytes == 2048 &&
-        !s.pending_bytes && s.fragments == 3);
+  check(s.active_bytes == 2048 && s.ready_bytes == 2048 && !s.pending_bytes &&
+        s.fragments == 3);
   // Both tails remain usable around the live middle after trim.
   auto* x = pool.allocate(1024, a);
   auto* y = pool.allocate(1024, a);
@@ -407,7 +408,7 @@ void historical_stream(Device device) {
     pool.trim();
 
     auto* live = pool.allocate(256, b);
-    ReusableMemoryPool single(device);
+    StreamMemoryPool single(device);
     ExecutionContext ctx{device, a, 1};
     CompletionQueue queue(ctx);
     auto work = [&] { check(r::MemsetAsync(ptr, 2, 256, a) == r::kSuccess); };

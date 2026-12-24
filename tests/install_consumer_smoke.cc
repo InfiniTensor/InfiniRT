@@ -2,7 +2,7 @@
 #include <infini/rt/execution.h>
 #include <infini/rt/memory_pool_types.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 #if defined(INFINI_RT_CONSUMER_BACKEND_HYGON)
 #include <infini/rt/hygon/driver_.h>
 #include <infini/rt/hygon/runtime_.h>
@@ -17,9 +17,8 @@
 #include "device_probe.h"
 
 int main() {
-  static_assert(std::is_same_v<
-                decltype(infini::rt::MemoryPoolOptions{}.policy),
-                infini::rt::MemoryPoolPolicy>);
+  static_assert(std::is_same_v<decltype(infini::rt::MemoryPoolOptions{}.policy),
+                               infini::rt::MemoryPoolPolicy>);
   if (infini::rt::PoolFreeDiagnostics{}.ambiguous_blocks) return 1;
   infini::rt::Completion empty;
   if (empty.valid()) return 1;

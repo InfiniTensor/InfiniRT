@@ -40,6 +40,14 @@ Common options include:
 -DINFINI_RT_BUILD_TESTING=ON
 ```
 
+For multi-framework sharing and custom strategies, see [MemoryManager](docs/api/managed.md#sharing-memory-across-frameworks).
+New single-stream clients can use [StreamMemoryPool](docs/api/managed.md#single-stream-allocations).
+The optional `legacy/` directory provides the `ReusableMemoryPool` header
+and ABI in the same shared library. The adapter is enabled by default when
+present. Use `-DINFINI_RT_BUILD_LEGACY=OFF` or omit that directory to build
+the core alone. Use a fresh install prefix to avoid stale headers. CMake
+consumers can check `InfiniRT_WITH_LEGACY` after `find_package(InfiniRT)`.
+
 Example CPU build:
 
 ```bash

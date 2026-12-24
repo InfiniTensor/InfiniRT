@@ -5,7 +5,7 @@
 #include <cuda_runtime.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/multistream_memory_pool.h>
-#include <infini/rt/reusable_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <atomic>
 #include <chrono>
