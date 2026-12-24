@@ -104,6 +104,45 @@ void contiguous(Device device, r::Stream a, r::Stream b) {
   }
 }
 
+void pressure(Device device, r::Stream a, r::Stream b) {
+  constexpr std::size_t n = 4096;
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, 4 * n});
+  auto* first = pool.allocate(n, a);
+  auto* second = pool.allocate(n, b);
+  auto* third = pool.allocate(n, a);
+  auto* fourth = pool.allocate(n, b);
+  auto miss = [&](std::size_t bytes) {
+    try {
+      pool.allocate(bytes, b);
+      check(false);
+    } catch (const std::bad_alloc&) {
+    }
+  };
+  miss(1);
+  check(pool.stats().capacity_misses == 1 && !pool.stats().layout_misses);
+  check(r::MemsetAsync(first, 71, n, a) == r::kSuccess);
+  pool.release(first);
+  pool.release(third);
+  auto stats = pool.stats();
+  check(stats.pending_bytes == 2 * n && stats.free_bytes == 2 * n &&
+        stats.largest_free == n);
+  miss(2 * n);
+  check(pool.stats().layout_misses == 1 && pool.stats().capacity_misses == 1);
+  pool.release(second);
+  auto* joined = pool.allocate(3 * n, b);
+  check(joined == first);
+  check(r::StreamSynchronize(b) == r::kSuccess);
+  unsigned char value{};
+  check(r::Memcpy(&value, joined, 1, r::kMemcpyDeviceToHost) == r::kSuccess &&
+        value == 71);
+  pool.release(joined);
+  pool.release(fourth);
+  pool.trim();
+  stats = pool.stats();
+  check(stats.ready_bytes == 4 * n && !stats.pending_bytes &&
+        stats.fragments == 1 && !stats.active_bytes);
+}
+
 void local_first(Device device, r::Stream a, r::Stream b, r::Stream c) {
   MemoryPoolOptions opts{MemoryPoolPolicy::OnDemand};
   opts.reuse = StreamReuse::LocalFirst;
@@ -414,6 +453,7 @@ int main(int argc, char** argv) {
         r::StreamCreate(&b) == r::kSuccess &&
         r::StreamCreate(&c) == r::kSuccess);
   exercise(d, a, b);
+  if (a && b && a != b) pressure(d, a, b);
   local_first(d, a, b, c);
   check(r::StreamDestroy(a) == r::kSuccess &&
         r::StreamDestroy(b) == r::kSuccess &&

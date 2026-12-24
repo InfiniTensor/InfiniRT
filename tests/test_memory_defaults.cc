@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../src/allocation_audit.h"
 #include "../src/memory_policy.h"
 #include "device_probe.h"
 
@@ -31,6 +32,16 @@ using Policy = MemoryPoolPolicy;
   } while (false)
 
 void contracts() {
+  detail::ActiveRanges live;
+  CHECK(!live.insert(1024, 256).second);
+  CHECK(!live.insert(1280, 256).second);
+  CHECK(live.insert(1000, 25).first == 1024);
+  CHECK(live.insert(1024, 1).first == 1024);
+  CHECK(live.insert(1281, 1).first == 1280);
+  CHECK(live.erase(1024) == 256);
+  CHECK(!live.insert(1024, 256).second);
+  CHECK(!live.insert(UINTPTR_MAX - 15, 16).second);
+  CHECK(live.insert(UINTPTR_MAX, 1).second == 16);
   MemoryPoolOptions options;
   r::MemoryCapabilities caps{true, false, true, true, static_cast<r::Error>(42)};
   auto resolve = [&](bool explicit_policy = false) {

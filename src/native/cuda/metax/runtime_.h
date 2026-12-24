@@ -42,7 +42,22 @@ struct Runtime<Device::Type::kMetax>
   static constexpr auto DeviceSynchronize = mcDeviceSynchronize;
 
   static constexpr bool SupportsHostAllocation() { return true; }
+  // C500 with MACA 3.5.3.18 / KMD 3.6.11 can return overlapping live
+  // allocations. Both version APIs expose only 3050 on that installation.
+  // Keep allocation and free on the same path for the process lifetime.
+  static bool UseSynchronousAllocation() {
+    static const bool required = [] {
+      int version = 0;
+      return mcRuntimeGetVersion(&version) != mcSuccess || version <= 0 ||
+             version == 3050;
+    }();
+    return required;
+  }
   static bool SupportsAsyncAllocation(Error* status = nullptr) {
+    if (UseSynchronousAllocation()) {
+      if (status) *status = mcSuccess;
+      return false;
+    }
     int device = 0, supported = 0;
     auto result = mcGetDevice(&device);
     if (result == mcSuccess)
@@ -67,9 +82,16 @@ struct Runtime<Device::Type::kMetax>
     return mcMallocHost(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto MallocAsync = [](auto&&... args) {
-    return mcMallocAsync(std::forward<decltype(args)>(args)...);
-  };
+  static Error MallocAsync(void** ptr, std::size_t bytes, Stream stream) {
+    if (!UseSynchronousAllocation()) return mcMallocAsync(ptr, bytes, stream);
+    if (stream) {
+      CaptureState state{};
+      auto status = StreamCaptureStatus(stream, &state);
+      if (status != kSuccess) return status;
+      if (state != CaptureState::Detached) return mcErrorInvalidValue;
+    }
+    return mcMalloc(ptr, bytes);
+  }
 
   static constexpr auto Free = [](auto&&... args) {
     return mcFree(std::forward<decltype(args)>(args)...);
@@ -79,9 +101,12 @@ struct Runtime<Device::Type::kMetax>
     return mcFreeHost(std::forward<decltype(args)>(args)...);
   };
 
-  static constexpr auto FreeAsync = [](auto&&... args) {
-    return mcFreeAsync(std::forward<decltype(args)>(args)...);
-  };
+  static Error FreeAsync(void* ptr, Stream stream) {
+    if (!UseSynchronousAllocation()) return mcFreeAsync(ptr, stream);
+    // Direct users may still have work pending on this stream.
+    auto status = mcStreamSynchronize(stream);
+    return status == kSuccess ? mcFree(ptr) : status;
+  }
 
   static constexpr auto MemGetInfo = [](auto&&... args) {
     return mcMemGetInfo(std::forward<decltype(args)>(args)...);

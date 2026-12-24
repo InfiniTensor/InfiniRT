@@ -34,9 +34,9 @@ void warn(runtime::Error status, const char* operation) noexcept {
 }
 }  // namespace
 
-struct ReusableMemoryPool::State : detail::ReclaimNode {
+struct ReusableMemoryPool::State : detail::ReclaimNode,
+                                   std::enable_shared_from_this<State> {
   struct Block {
-    std::shared_ptr<std::byte> direct;
     void* ptr = nullptr;
     detail::NativeSegment segment;
     std::size_t size = 0;
@@ -51,6 +51,22 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     std::size_t use_count = 0;
     uint64_t generation = 0;
     uint64_t allocation_capture_generation = 0;
+  };
+  // The nested Direct allocator borrows stream_. Retire its allocation and
+  // the stream owner together, even if another queue drops the last lease.
+  struct DirectBlock : Block, detail::ReclaimNode {
+    std::shared_ptr<State> owner;
+    std::shared_ptr<std::byte> allocation;  // Destroy before owner.
+
+    static void dispose(DirectBlock* block) noexcept {
+      block->destroy = [](detail::ReclaimNode* node) noexcept {
+        delete static_cast<DirectBlock*>(node);
+      };
+      if (block->owner && detail::Reclaimer::Scope::defer(
+                              block, block->owner->device_, block->size))
+        return;
+      delete block;
+    }
   };
   // Return to either index needs no host allocation, even on rollback.
   using Idle = detail::FreeExtents<Block, &Block::link>;
@@ -194,6 +210,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   // stay intact until the last lease releases the address.
   void recycle_(Block& b) noexcept {
     if (direct_ && !b.pin_count) {
+      // Take the reference only as the block leaves the owning index.
+      static_cast<DirectBlock&>(b).owner = shared_from_this();
       all_blocks_.erase(b.ptr);
       return;
     }
@@ -288,7 +306,11 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     decltype(all_blocks_)::node_type node;
     if (!spare_.empty() && spare_.mapped().use_count() == 1)
       node = std::move(spare_);
-    auto block = node.empty() ? std::make_shared<Block>() : node.mapped();
+    std::shared_ptr<Block> block;
+    if (direct_)
+      block = std::shared_ptr<DirectBlock>(new DirectBlock, DirectBlock::dispose);
+    else
+      block = node.empty() ? std::make_shared<Block>() : node.mapped();
     block->ptr = nullptr;
     block->size = size;
     block->exact = exact;
@@ -313,8 +335,9 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     try {
       if (direct_) {
         check_growth_();
-        block->direct = direct_->allocate_shared(size, stream_);
-        block->ptr = block->direct.get();
+        auto& direct = static_cast<DirectBlock&>(*block);
+        direct.allocation = direct_->allocate_shared(size, stream_);
+        block->ptr = direct.allocation.get();
       } else if (arena_) {
         block->ptr = borrow_(requested, allow_retry);
       } else {
@@ -438,6 +461,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     try {
       detail::PoolCleanupScope guard(device_, context_);
       if (direct_) {
+        capture_frozen_blocks_.clear();
         all_blocks_.clear();
         direct_->trim();
         direct_.reset();

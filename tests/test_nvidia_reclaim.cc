@@ -1,6 +1,8 @@
 #include "../src/reclamation.h"
 #include "nvidia_reclaim_fixture.h"
 
+#include <optional>
+
 namespace infini::rt::runtime {
 static std::atomic<unsigned> launches{0};
 Error GraphLaunch(GraphExec exec, Stream stream) {
@@ -110,15 +112,15 @@ enum class Second {
 };
 
 void consecutive(ExecutionContext ctx, Second mode, Gate start, Gate tail,
-                 bool pinned = false) {
-  std::fprintf(stderr, "second=%d pinned=%d\n", int(mode), pinned);
+                 std::optional<MemoryPoolPolicy> pin_policy = {}) {
+  std::fprintf(stderr, "second=%d pin_policy=%d\n", int(mode),
+               pin_policy ? int(*pin_policy) : -1);
   CompletionQueue queue(ctx), other(ctx);
   Resources first;
   std::unique_ptr<ReusableMemoryPool> pool;
   std::byte* data;
-  if (pinned) {
-    pool = std::make_unique<ReusableMemoryPool>(ctx.device,
-                                                MemoryPoolPolicy::OnDemand);
+  if (pin_policy) {
+    pool = std::make_unique<ReusableMemoryPool>(ctx.device, *pin_policy);
     data = pool->allocate(4096);
     pool->begin_pin_mode();
     pool->retain_for_capture(data);
@@ -600,12 +602,15 @@ void replay_limit(ExecutionContext ctx) {
   CHECK(runtime::StreamDestroy(other.stream) == runtime::kSuccess);
 }
 
-void pool_limit(ExecutionContext ctx, bool pinned) {
+void pool_limit(ExecutionContext ctx,
+                std::optional<MemoryPoolPolicy> pin_policy = {}) {
   CompletionQueue queue(ctx, 256, 1024);
   Resources resources;
-  if (pinned) {
-    ReusableMemoryPool pool(ctx.device, MemoryPoolPolicy::OnDemand);
+  if (pin_policy) {
+    ReusableMemoryPool pool(ctx.device, *pin_policy);
     auto* data = pool.allocate(4096);
+    allocation = data;
+    frees = 0;
     pool.begin_pin_mode();
     pool.retain_for_capture(data);
     resources.hold(pool.commit_pin_mode());
@@ -620,6 +625,7 @@ void pool_limit(ExecutionContext ctx, bool pinned) {
   }
   queue.submit_async(std::move(resources), [] {}).wait();
   queue.poll();
+  if (pin_policy) CHECK(frees == 0);
   int runs = 0;
   try {
     queue.submit({}, [&] { ++runs; });
@@ -631,6 +637,48 @@ void pool_limit(ExecutionContext ctx, bool pinned) {
   queue.submit({}, [&] { ++runs; });
   queue.drain();
   CHECK(runs == 1);
+  if (pin_policy) CHECK(frees == 1);
+}
+
+void direct_graph_pin(ExecutionContext ctx) {
+  CompletionQueue queue(ctx);
+  {
+    ReusableMemoryPool pool(ctx.device, MemoryPoolPolicy::Direct);
+    auto* data = pool.allocate(4096);
+    allocation = data;
+    frees = 0;
+    pool.begin_pin_mode();
+    pool.retain_for_capture(data);
+    Resources inputs;
+    inputs.hold(pool.commit_pin_mode());
+    pool.deallocate(data);
+    auto graph = CapturedGraph::capture(ctx, std::move(inputs), [&] {
+      CHECK(cudaMemsetAsync(data, 7, 4096, ctx.stream) == cudaSuccess);
+    });
+    graph.launch_async(ctx).wait();
+    check_data(data, 7);
+    graph.release_async(queue).wait();
+    CHECK(pool.pinned_bytes() == 0);
+  }
+  // The pool can disappear outside the observer, before the graph's queue
+  // drains. Reordering the queue's cleanup list alone cannot protect it.
+  CHECK(frees == 0);
+  queue.drain();
+  CHECK(frees == 1);
+}
+
+void direct_capture_release(ExecutionContext ctx) {
+  auto pool = std::make_unique<ReusableMemoryPool>(ctx.device,
+                                                   MemoryPoolPolicy::Direct);
+  auto* data = pool->allocate(4096);
+  allocation = data;
+  frees = 0;
+  auto graph = CapturedGraph::capture(ctx, {}, [&] {
+    pool->deallocate(data);
+    pool.reset();
+    CHECK(frees == 0);
+  });
+  CHECK(frees == 1);
 }
 
 int peer(ExecutionContext ctx) {
@@ -728,6 +776,11 @@ int peer(ExecutionContext ctx) {
 int main(int argc, char** argv) {
   return on_device([&](ExecutionContext ctx) {
     if (argc == 2 && std::strcmp(argv[1], "--peer") == 0) return peer(ctx);
+    pool_limit(ctx);
+    pool_limit(ctx, MemoryPoolPolicy::OnDemand);
+    pool_limit(ctx, MemoryPoolPolicy::Direct);
+    direct_graph_pin(ctx);
+    direct_capture_release(ctx);
     for (auto mode : {Loop::Poll, Loop::Query, Loop::Graph}) bounded(ctx, mode);
     return with_gates(ctx, [&](Gate start, Gate tail) {
       for (bool pooled : {false, true})
@@ -740,7 +793,8 @@ int main(int argc, char** argv) {
         consecutive(ctx, mode, start, tail);
         independent(ctx, mode, start, tail);
       }
-      consecutive(ctx, Second::Query, start, tail, true);
+      for (auto policy : {MemoryPoolPolicy::OnDemand, MemoryPoolPolicy::Direct})
+        consecutive(ctx, Second::Query, start, tail, policy);
       independent(ctx, Second::Concurrent, start, tail);
       independent(ctx, Second::Replay, start, tail);
       independent(ctx, Second::OlderReplay, start, tail);
@@ -756,7 +810,6 @@ int main(int argc, char** argv) {
         mixed(ctx, start, tail, mode);
       retention_limit(ctx);
       replay_limit(ctx);
-      for (bool pinned : {false, true}) pool_limit(ctx, pinned);
     });
   });
 }

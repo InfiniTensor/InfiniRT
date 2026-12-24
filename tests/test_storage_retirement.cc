@@ -34,6 +34,10 @@ bool fail_selection = false;
 #endif
 #ifdef WITH_NVIDIA
 int failures = 0, fences = 0;
+int sync_failure = 0, event_failures = 0, native_frees = 0;
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+int context_queries = 0, context_failure = 0;
+#endif
 bool unknown_end = false;
 #endif
 }  // namespace
@@ -63,15 +67,57 @@ Error NativeFree(void* ptr) {
     ++frees;
   }
 #ifdef WITH_NVIDIA
-  if (runtime_device_type() == Device::Type::kNvidia)
+  if (runtime_device_type() == Device::Type::kNvidia) {
+    ++native_frees;
     CHECK(cudaFree(ptr) == cudaSuccess);
-  else
+  } else
 #endif
     std::free(ptr);  // CPU Runtime::Malloc uses malloc.
   return tracked && ambiguous ? static_cast<Error>(1) : kSuccess;
 }
 
 #ifdef WITH_NVIDIA
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+GraphContext AllocationContext(Device d) noexcept {
+  GraphContext result;
+  result.device = d;
+  if (d.type() == Device::Type::kCpu) {
+    result.scope = GraphContext::Scope::Device;
+    return result;
+  }
+  ++context_queries;
+  if (context_failure && !--context_failure) {
+    result.native_status = CUDA_ERROR_INVALID_CONTEXT;
+    return result;
+  }
+  CUcontext current{};
+  result.native_status = cuCtxGetCurrent(&current);
+  result.context = current;
+  if (current) result.scope = GraphContext::Scope::Native;
+  return result;
+}
+#endif
+
+Error NativeFreeAsync(void* ptr, Stream stream) {
+  ++native_frees;
+  return cudaFreeAsync(ptr, stream);
+}
+
+Error StreamSynchronize(Stream stream) {
+  if (runtime_device_type() == Device::Type::kCpu) return kSuccess;
+  if (sync_failure && !--sync_failure) return cudaErrorInvalidResourceHandle;
+  return cudaStreamSynchronize(stream);
+}
+
+Error EventSynchronize(Event event) {
+  if (runtime_device_type() == Device::Type::kCpu) return kSuccess;
+  if (event_failures) {
+    --event_failures;
+    return cudaErrorInvalidResourceHandle;
+  }
+  return cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(event));
+}
+
 Error DeviceSynchronize() {
   CHECK(!detail::managed_capture_active());
   ++fences;
@@ -165,6 +211,64 @@ void host() {
 #ifdef WITH_NVIDIA
 constexpr std::size_t bytes = 1u << 20;
 enum class Exit { Normal, Rejected, Throw, Unknown };
+
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+void retry_context(Device d, bool direct) {
+  // Target the last Direct query, after any diagnostic allocation probes.
+  // Pooled storage inherits its client's validated identity.
+  if (direct) {
+    context_queries = 0;
+    auto probe = Storage::allocate(d, bytes).retain();
+    const int queries = context_queries;
+    probe.reset();
+    CHECK(queries >= 2);
+    context_failure = queries;
+  }
+  auto owner = Storage::allocate(d, bytes).retain();
+  CHECK(!context_failure);
+  const auto before = native_frees;
+  if (!direct) context_failure = 1;
+  owner.reset();
+  CHECK(!context_failure);
+  CHECK(r::ReleaseMemoryPool() == r::kSuccess);
+  CHECK(native_frees == before + 1);
+  CHECK(r::ReleaseMemoryPool() == r::kSuccess && native_frees == before + 1);
+}
+#endif
+
+void retry_close(ExecutionContext ctx, bool arena) {
+  const bool async = r::GetExtensionCapabilities().async_allocation;
+  for (bool submitted : {false, true}) {
+    if (submitted && arena && !async) continue;
+    void* ptr = nullptr;
+    CHECK(r::MallocAsync(&ptr, bytes, ctx.stream) == r::kSuccess && ptr);
+    CHECK(r::FreeAsync(ptr, ctx.stream) == r::kSuccess);
+    const int before = native_frees;
+    // Fail before and after native free submission. Replay a failed
+    // checkpoint or confirmation fence, never the free itself.
+    for (int attempt = 0; attempt != 2; ++attempt) {
+      if (!submitted && !arena)
+        event_failures = 1;
+      else
+        sync_failure = submitted && arena && !attempt ? 2 : 1;
+      CHECK(r::ReleaseMemoryPool() == cudaErrorInvalidResourceHandle);
+      CHECK(!sync_failure && !event_failures);
+      CHECK(native_frees == before + int(submitted));
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+      if (!submitted && !attempt) {
+        CUcontext original{}, other{};
+        CHECK(cuCtxGetCurrent(&original) == CUDA_SUCCESS && original);
+        CHECK(cuCtxCreate(&other, 0, ctx.device.index()) == CUDA_SUCCESS);
+        CHECK(r::ReleaseMemoryPool() == r::kSuccess && native_frees == before);
+        CHECK(cuCtxDestroy(other) == CUDA_SUCCESS);
+        CHECK(cuCtxSetCurrent(original) == CUDA_SUCCESS);
+      }
+#endif
+    }
+    CHECK(r::ReleaseMemoryPool() == r::kSuccess && native_frees == before + 1);
+    CHECK(r::ReleaseMemoryPool() == r::kSuccess && native_frees == before + 1);
+  }
+}
 
 void capture(ExecutionContext ctx, bool direct, Exit path) {
   CompletionQueue q(ctx);
@@ -270,6 +374,10 @@ int main(int argc, char** argv) {
   ExecutionContext ctx{Device(gpu), nullptr, 1};
   CHECK(r::StreamCreate(&ctx.stream) == r::kSuccess);
   const bool direct = std::strcmp(argv[1], "direct") == 0;
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+  retry_context(ctx.device, direct);
+#endif
+  if (!direct) retry_close(ctx, std::strcmp(argv[1], "arena") == 0);
   if (direct)
     ambiguous_free(ctx.device);
   else

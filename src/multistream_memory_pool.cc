@@ -49,10 +49,21 @@ class ServiceStream {
   }
   ServiceStream(const ServiceStream&) = delete;
   Stream stream() const noexcept { return stream_; }
+  runtime::Error close() {
+    if (!stream_) return runtime::kSuccess;
+    const auto status = runtime::StreamSynchronize(stream_);
+    if (status != runtime::kSuccess) return status;
+    // StreamDestroy may consume the handle even on failure.
+    const auto destroyed = runtime::StreamDestroy(std::exchange(stream_, {}));
+    if (destroyed != runtime::kSuccess) {
+      detail::PhysicalPhase::report(destroyed, 0);
+      std::fprintf(stderr, "Pool stream destruction error=%lld\n",
+                   static_cast<long long>(destroyed));
+    }
+    return runtime::kSuccess;
+  }
   ~ServiceStream() {
-    if (!stream_) return;
-    auto status = runtime::StreamSynchronize(stream_);
-    if (status == runtime::kSuccess) status = runtime::StreamDestroy(stream_);
+    auto status = close();
     if (status != runtime::kSuccess) {
       detail::PhysicalPhase::report(status, 0);
       std::fprintf(stderr, "Pool stream cleanup error=%lld\n",
@@ -141,10 +152,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       // The reservation has a single owner. Do not bury its release
       // inside a nested allocator destructor that cannot signal failure.
       const auto physical = reservation.physical_bytes();
-      auto status =
-          async_reservation()
-              ? runtime::NativeMallocAsync(&arena, physical, backing->stream())
-              : detail::ReserveBacking(&arena, physical, reservation.linear());
+      const auto stream = backing->stream();
+      auto status = runtime::AllocatePhysical(
+          &arena, physical, async_reservation() ? &stream : nullptr,
+          reservation.linear());
       detail::Check(status, "reserve arena");
       auto* base = layout.start(arena);
       if (!options.capacity_bytes && !options.alignment_bytes) {
@@ -389,6 +400,25 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           data = segments->allocate(physical, segment, layout, true);
         } catch (const detail::Exhausted&) {
           drain();
+          // LocalFirst may have protected the last idle fragment on a
+          // different lane. A live sibling prevents returning its segment
+          // to the SDK, but after the fence this slice is ready to use.
+          lock.lock();
+          if (auto* idle = general.ready.fit(size)) {
+            auto selected = claim(*idle, size, false, stream);
+            try {
+              auto& result = commit(selected, size,
+                                    lifetime == AllocationLifetime::Persistent,
+                                    stream);
+              activate(result, shared, bytes);
+              if (ready) *ready = true;
+              return result.ptr;
+            } catch (...) {
+              rollback(selected);
+              throw;
+            }
+          }
+          lock.unlock();
           segment = size;
           data = segments->allocate(physical, size, layout, false);
         }
@@ -440,8 +470,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   // Validate the actual owner, not the public address of a possibly offset
   // view. Never infer ownership from a coincidentally equal device pointer.
   std::byte* base_of(const Storage& storage) const {
-    auto owner = storage.retain();
-    auto* lease = std::get_deleter<Owner>(owner);
+    auto* lease = std::get_deleter<Owner>(storage.owner_);
     if (!lease || lease->cache.get() != this || storage.device() != device_)
       throw std::invalid_argument("storage not allocated by this pool");
     return lease->base;
@@ -752,20 +781,24 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   // returning an error may have consumed the pointer and is never replayed.
   enum class Release { Owned, Submitted, Uncertain };
   Release release_state = Release::Owned;
+  runtime::Error release_error = static_cast<runtime::Error>(1);
   void* arena = nullptr;
 
   void close_arena() {
     if (!arena) return;
     if (release_state == Release::Uncertain)
-      throw std::runtime_error("arena free outcome unknown");
+      throw FailedCheckpoint{release_error};
     if (release_state == Release::Owned) {
       detail::Check(runtime::StreamSynchronize(backing->stream()),
                     "drain arena backing");
       release_state = Release::Uncertain;
-      auto status = async_reservation()
-                        ? runtime::NativeFreeAsync(arena, backing->stream())
-                        : runtime::NativeFree(arena);
-      if (status != runtime::kSuccess) throw FailedCheckpoint{status};
+      const auto stream = backing->stream();
+      auto status =
+          runtime::FreePhysical(arena, async_reservation() ? &stream : nullptr);
+      if (status != runtime::kSuccess) {
+        release_error = status;
+        throw FailedCheckpoint{status};
+      }
       release_state = Release::Submitted;
     }
     if (async_reservation())
@@ -790,6 +823,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       if (state->usage.active_allocations)
         throw std::logic_error("pool still has live allocations");
       state->close_arena();
+      if (state->backing)
+        detail::Check(state->backing->close(), "drain pool service stream");
       delete state;
       return true;
     } catch (FailedCheckpoint error) {
@@ -800,6 +835,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                    "MultiStreamMemoryPool retains resources: checkpoint "
                    "error=%lld\n",
                    static_cast<long long>(error.status));
+    } catch (const detail::NativeError& error) {
+      detail::PhysicalPhase::report(error.status, state->retained());
+      std::fprintf(stderr, "MultiStreamMemoryPool retains resources: %s\n",
+                   error.what());
     } catch (const std::exception& error) {
       detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
                                     state->retained());
@@ -876,6 +915,11 @@ std::unique_ptr<MultiStreamMemoryPool> MultiStreamMemoryPool::client_(
 
 void* MultiStreamMemoryPool::context_() const {
   return state_->cache->context.context;
+}
+
+runtime::Error MultiStreamMemoryPool::retry_cleanup_(Device device,
+                                                     void* context) {
+  return detail::ArenaReservation<State::Cache>::retry(device, context);
 }
 
 runtime::Stream MultiStreamMemoryPool::service_stream_() const {

@@ -349,6 +349,8 @@ bool retire_during_handoff(Device gpu, runtime::Stream producer,
   auto* p = pool.allocate(256, producer);
   auto* probe = pool.allocate(256, target);
   if (!retirement_rejected(pool, producer)) return false;
+  // Discard warm dependency events so this case exercises creation.
+  pool.trim();
   pool.release(p);
   retiring_stream = producer;
   late_use = retired = false;
@@ -643,6 +645,27 @@ bool retry_client(Device gpu, runtime::Stream consumer) {
 // exactly one segment, so growth requires a real eviction and one retry.
 bool bounded_growth(Device gpu, runtime::Stream stream) {
   bounded = true;
+  // One segment, one live half and one protected half on another lane.
+  // Reuse must succeed in the same call that observes the SDK OOM.
+  runtime::Stream other{};
+  if (runtime::StreamCreate(&other) != runtime::kSuccess) return false;
+  {
+    MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};
+    options.reuse = StreamReuse::LocalFirst;
+    MultiStreamMemoryPool pool(gpu, options);
+    auto* base = pool.allocate(8192, stream);
+    pool.release(base);
+    auto* left = pool.allocate(4096, stream);
+    const auto before = allocations;
+    auto* right = pool.allocate(4096, other);
+    if (allocations != before + 1 || right != left + 4096 ||
+        pool.stats().active_bytes != 8192)
+      return false;
+    pool.release(right);
+    pool.release(left);
+  }
+  if (runtime::StreamDestroy(other) != runtime::kSuccess || held_segment)
+    return false;
   constexpr std::size_t initial = 512 << 10, grown = 768 << 10;
   enum class Return { Sync, Async, Storage, Split };
   for (auto path : {Return::Sync, Return::Async, Return::Storage,

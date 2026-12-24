@@ -15,6 +15,9 @@ function(_infinirt_use_backend_runtime include_dirs link_libraries)
 endfunction()
 
 file(GLOB BASE_SRCS CONFIGURE_DEPENDS "*.cc")
+if(INFINI_RT_CHECK_ALLOCATIONS)
+    target_compile_definitions(infinirt PRIVATE INFINI_RT_CHECK_ALLOCATIONS=1)
+endif()
 target_sources(infinirt PRIVATE
     ${BASE_SRCS}
     ${PROJECT_BINARY_DIR}/generated/src/runtime_dispatch.cc)

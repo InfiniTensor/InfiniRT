@@ -38,7 +38,7 @@ struct DirectAllocation : ReclaimNode {
     block->size = bytes;
     block->retirement = retirement;
     void* addr = nullptr;
-    Check(runtime::NativeMalloc(&addr, bytes), "direct allocation");
+    Check(runtime::AllocatePhysical(&addr, bytes), "direct allocation");
     block->data = static_cast<std::byte*>(addr);
     return block;
   }
@@ -106,7 +106,7 @@ class DirectRetirement {
       }
       if (error == runtime::kSuccess) {
         submitted = true;
-        error = runtime::NativeFree(b->data);
+        error = runtime::FreePhysical(b->data);
       }
     } catch (...) {
       error = static_cast<runtime::Error>(1);

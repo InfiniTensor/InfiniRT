@@ -29,6 +29,7 @@ class Storage {
 
  private:
   friend class Tensor;
+  friend class MultiStreamMemoryPool;
   Storage(Device, void*, std::size_t, std::shared_ptr<void>, MemoryKind,
           Access);
   Device device_;

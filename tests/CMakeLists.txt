@@ -245,6 +245,9 @@ if(WITH_METAX)
         METAX infini::rt::Device::Type::kMetax
         infini/rt/metax/runtime_.h
         1 1 PROBE 1 1 1 1 1)
+    target_compile_definitions(test_metax_runtime PRIVATE INFINI_RT_TEST_MACA_FALLBACK)
+    add_executable(metax_allocation_repro EXCLUDE_FROM_ALL metax_allocation_repro.cc)
+    target_link_libraries(metax_allocation_repro PRIVATE infinirt)
     add_infini_rt_backend_graph_test(
         METAX infini::rt::Device::Type::kMetax)
 endif()

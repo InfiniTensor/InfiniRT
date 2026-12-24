@@ -5,8 +5,10 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "memory_policy.h"
+#include "reclamation.h"
 
 namespace infini::rt::detail {
 
@@ -26,14 +28,20 @@ class ArenaReservation {
     std::thread::id builder;
     std::size_t reserved = 0, limit = SIZE_MAX;
     std::map<void*, Entry> contexts;
+    Cache* deferred = nullptr;  // Independent OnDemand caches.
   };
 
-  static std::shared_ptr<Budget> budget_for(Device device) {
+  static std::shared_ptr<Budget> budget_for(Device device, bool create = true) {
     static std::mutex mutex;
     static std::map<std::pair<Device::Type, int>, std::weak_ptr<Budget>>
         devices;
     std::lock_guard<std::mutex> guard(mutex);
-    auto& slot = devices[{device.type(), device.index()}];
+    const auto key = std::make_pair(device.type(), device.index());
+    if (!create) {
+      auto it = devices.find(key);
+      return it == devices.end() ? nullptr : it->second.lock();
+    }
+    auto& slot = devices[key];
     auto ptr = slot.lock();
     if (!ptr) slot = ptr = std::make_shared<Budget>();
     return ptr;
@@ -54,6 +62,7 @@ class ArenaReservation {
   std::size_t bytes_ = 0;
   void* key_ = nullptr;
   bool linear_ = false;
+  Cache* next_ = nullptr;
 
  public:
   std::size_t physical_bytes() const noexcept { return bytes_; }
@@ -70,9 +79,46 @@ class ArenaReservation {
   }
 
   void retain(Cache* state) noexcept {
-    if (!bytes_) return;
+    if (!budget_) return;
     std::lock_guard<std::mutex> lock(budget_->mutex);
-    budget_->contexts.at(key_).pending = state;
+    if (bytes_)
+      budget_->contexts.at(key_).pending = state;
+    else
+      next_ = std::exchange(budget_->deferred, state);
+  }
+
+  // Detach one snapshot under the same lock used by Arena admission.
+  // A racing builder sees a transition until cleanup removes the charge
+  // or puts the failed owner back. SDK waits never hold the budget lock.
+  static runtime::Error retry(Device d, void* key) {
+    auto budget = budget_for(d, false);
+    if (!budget) return runtime::kSuccess;
+    Cache* batch = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(budget->mutex);
+      auto entry = budget->contexts.find(key);
+      if (entry != budget->contexts.end())
+        batch = std::exchange(entry->second.pending, nullptr);
+      auto** link = &budget->deferred;
+      while (*link) {
+        auto* item = *link;
+        auto& next = item->reservation.next_;
+        if (item->context.context != key) {
+          link = &next;
+          continue;
+        }
+        *link = next;
+        next = std::exchange(batch, item);
+      }
+    }
+    if (!batch) return runtime::kSuccess;
+    PhysicalPhase phase;
+    while (batch) {
+      auto* item = batch;
+      batch = std::exchange(item->reservation.next_, nullptr);
+      Cache::reclaim(item);
+    }
+    return phase.result().status;
   }
 
   static std::shared_ptr<Cache> existing(Device d, void* key) {
@@ -86,7 +132,7 @@ class ArenaReservation {
   }
 
   void snapshot(MemoryPoolStats& stats) const {
-    if (!budget_) return;
+    if (!bytes_) return;
     std::lock_guard<std::mutex> lock(budget_->mutex);
     stats.device_reserved_bytes = budget_->reserved;
     if (budget_->limit != SIZE_MAX) stats.device_budget_bytes = budget_->limit;
@@ -99,6 +145,8 @@ class ArenaReservation {
     if (o.policy != MemoryPoolPolicy::Arena) {
       if (o.device_budget_bytes)
         throw std::invalid_argument("device budgets require Arena");
+      if (o.policy == MemoryPoolPolicy::OnDemand)
+        candidate->reservation.budget_ = budget_for(d);
       candidate->initialize(o, 0);
       return {candidate.release(), Cache::dispose};
     }
@@ -130,7 +178,7 @@ class ArenaReservation {
       }
       // A queued deleter may still own this address. Never allocate a
       // replacement until its final fence and native free have succeeded.
-      pending = entry->second.pending;
+      pending = std::exchange(entry->second.pending, nullptr);
       if (!pending) throw std::logic_error("arena retirement in progress");
     }
     budget->builder = me;
@@ -141,8 +189,10 @@ class ArenaReservation {
       budget->changed.notify_all();
     };
     try {
-      if (pending && !Cache::cleanup(pending))
+      if (pending && !Cache::cleanup(pending)) {
+        pending->reservation.retain(pending);
         throw std::runtime_error("previous arena still owns device memory");
+      }
       const auto& caps = runtime::MemorySupport(d.type());
       if (!caps.memory_info && d.type() != Device::Type::kCpu &&
           NeedsMemoryInfo(o))

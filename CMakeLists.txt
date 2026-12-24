@@ -43,6 +43,7 @@ option(WITH_KUNLUN "Enable Kunlun XPU backend" OFF)
 
 option(AUTO_DETECT_DEVICES "Automatically detect available devices" OFF)
 option(INFINI_RT_BUILD_TESTING "Build InfiniRT tests" OFF)
+option(INFINI_RT_CHECK_ALLOCATIONS "Check live native device ranges (diagnostic build)" OFF)
 option(INFINI_RT_BUILD_PERFORMANCE_TESTING "Build InfiniRT performance tests" OFF)
 option(INFINI_RT_BUILD_DOCS "Build InfiniRT documentation" OFF)
 

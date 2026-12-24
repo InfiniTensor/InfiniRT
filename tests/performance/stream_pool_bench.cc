@@ -139,7 +139,7 @@ void validate(Device device, r::Stream a, r::Stream b,
 }
 
 void measure(const char* mode, Device device, r::Stream a, r::Stream b,
-             int count, MemoryPoolOptions options) {
+             int count, MemoryPoolOptions options, bool mixed = false) {
   if (!count) {
     validate(device, a, b, options);
     std::printf("PASS mode=%s\n", mode);
@@ -147,6 +147,13 @@ void measure(const char* mode, Device device, r::Stream a, r::Stream b,
   }
   MultiStreamMemoryPool pool(device, options);
   auto run = [&](int n) {
+    if (mixed) {
+      constexpr size_t sizes[] = {2 * bytes, 1024, 2 * bytes, 4096,
+                                  65536, bytes / 2, 2 * bytes, 8192};
+      for (int i = 0; i < n; ++i)
+        pool.allocate_shared(sizes[i % 8], a);
+      return;
+    }
     for (int i = 0; i < n; ++i)
       pool.release(pool.allocate(bytes, i % 2 ? b : a));
   };
@@ -201,6 +208,8 @@ int main(int argc, char** argv) {
   check(r::StreamCreate(&a));
   check(r::StreamCreate(&b));
   if (!handoff) measure("same", device, a, a, count, options);
+  if (count && !handoff && policy == "arena")
+    measure("mixed_shared", device, a, a, count, options, true);
   if (a != b)
     measure(handoff ? "handoff" : "ready", device, a, b, count, options);
   if (handoff && a == b) std::puts("SKIP handoff requires distinct streams");

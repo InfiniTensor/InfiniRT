@@ -211,7 +211,11 @@ int main() {
   int pools = 0;
   MACA_OK(
       mcDeviceGetAttribute(&pools, mcDeviceAttributeMemoryPoolsSupported, 0));
-  CHECK_METAX(caps.host_allocation && caps.async_allocation == (pools != 0));
+  int version = 0;
+  MACA_OK(mcRuntimeGetVersion(&version));
+  CHECK_METAX(caps.host_allocation &&
+              caps.async_allocation ==
+                  (version > 0 && version != 3050 && pools != 0));
   CHECK_METAX(caps.current_context && caps.stream_context && caps.stream_id);
   CHECK_METAX(caps.stream_query && caps.capture_query && caps.last_error);
   CHECK_METAX(caps.graph_exec_update && !caps.graph_task_update);

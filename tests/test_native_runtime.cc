@@ -120,7 +120,10 @@ void TestHostMemory(infini::rt::test::TestContext* context) {
 void TestAsyncMemory(infini::rt::test::TestContext* context) {
 #ifdef INFINI_RT_TEST_PROBE_ASYNC_MEMORY
   auto status = Runtime::kSuccess;
-  const bool supported = Runtime::SupportsAsyncAllocation(&status);
+  bool supported = Runtime::SupportsAsyncAllocation(&status);
+#ifdef INFINI_RT_TEST_MACA_FALLBACK
+  supported |= Runtime::UseSynchronousAllocation();
+#endif
   if (!context->Expect(status == Runtime::kSuccess,
                        "Failed to probe the device memory pool."))
     return;

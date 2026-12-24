@@ -179,6 +179,23 @@ including SDK destruction concurrent with a device or default-stream sweep.
 
 ## Capture, updates and recovery
 
+### MetaX allocation safety
+
+MACA C500 installations reporting runtime version `3050` are known to return
+overlapping live ranges from `mcMallocAsync` after fragmentation. InfiniRT
+therefore keeps the Arena and Direct physical paths on synchronous
+`mcMalloc`/`mcFree` for that runtime while retaining stream ordering at the
+pool boundary. The decision is made by the MetaX backend and is shared by
+all allocation entry points. It is not a framework or operator special case.
+
+The standalone `metax_allocation_repro` target reproduces the vendor layout
+without InfiniOps. Its `sync` and `async` modes call MACA directly, while
+`rt` uses the default shared Arena and `rt-direct` selects the explicit Direct
+policy. It must be run on an idle C500 in a fresh process. A
+diagnostic build with `-DINFINI_RT_CHECK_ALLOCATIONS=ON` records live physical
+ranges and aborts before use if two successful InfiniRT reservations overlap.
+The audit never treats slices within one Arena as separate physical ranges.
+
 On MetaX C500 with MACA 3.5.3, complete outstanding default-stream
 initialization before starting capture on another stream. In particular,
 synchronize after initializing graph buffers with `Memset`. A pending memset

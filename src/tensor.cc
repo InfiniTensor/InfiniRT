@@ -126,9 +126,15 @@ struct DeviceAllocation : detail::ReadyStorage {
     auto status = static_cast<runtime::Error>(1);
     try {
       detail::PoolCleanupScope guard(d, owner);
-      if (owner.valid() ? owner.matches(runtime::AllocationContext(d))
-                        : !runtime::MemorySupport(d.type()).current_context)
+      if (owner.valid()) {
+        const auto current = runtime::AllocationContext(d);
+        if (current.native_status)
+          status = static_cast<runtime::Error>(current.native_status);
+        else if (owner.matches(current))
+          status = runtime::ReleaseStorage(allocation->address, attempted);
+      } else if (!runtime::MemorySupport(d.type()).current_context) {
         status = runtime::ReleaseStorage(allocation->address, attempted);
+      }
     } catch (...) {
       // Failure to select the allocation context precedes dispatch.
     }
@@ -211,20 +217,38 @@ Storage Storage::allocate(Device d, Size n) {
   // Each checkout gets a fresh control block. A weak reference to a retired
   // allocation can never lock a subsequent tenant of the same address.
   DeviceAllocation* recycled = nullptr;
-  if (n && d.type() != Device::Type::kCpu &&
-      detail::DefaultMemoryOptions(d.type()).policy == MemoryPoolPolicy::Direct)
+  const bool accelerator = n && d.type() != Device::Type::kCpu;
+  const bool direct =
+      accelerator && detail::DefaultMemoryOptions(d.type()).policy ==
+                         MemoryPoolPolicy::Direct;
+  if (direct)
     recycled = static_cast<DeviceAllocation*>(
         detail::Reclaimer::take(runtime::AllocationContext(d), n));
   std::shared_ptr<DeviceAllocation> allocation(
       recycled ? recycled : new DeviceAllocation(d), DeviceAllocation::release);
   if (n && !recycled) {
     void* ptr = nullptr;
-    auto e = runtime::Malloc(&ptr, n);
+    auto e = accelerator && !direct
+                 ? runtime::AllocatePooledStorage(&ptr, n, allocation->context)
+                 : runtime::Malloc(&ptr, n);
     if (e != runtime::kSuccess)
       throw std::runtime_error("Malloc: " +
                                std::to_string(static_cast<long long>(e)));
-    if (d.type() != Device::Type::kCpu)
+    if (direct) {
       allocation->context = runtime::AllocationContext(d);
+      if (!allocation->context.valid() &&
+          runtime::MemorySupport(d.type()).current_context) {
+        // First use can bind a context. Resolve it while we still have the
+        // allocating thread and guard. Never publish an unidentified owner.
+        allocation->context = runtime::AllocationContext(d);
+        if (!allocation->context.valid()) {
+          detail::Check(runtime::Free(ptr), "roll back unidentified storage");
+          throw std::runtime_error(
+              "cannot identify storage context, status=" +
+              std::to_string(allocation->context.native_status));
+        }
+      }
+    }
     allocation->capacity = n;
     allocation->address = ptr;
   }

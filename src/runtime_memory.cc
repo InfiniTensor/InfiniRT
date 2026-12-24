@@ -88,6 +88,7 @@ struct RuntimeMemory {
     return index;
   }
   MultiStreamMemoryPool pool;
+  runtime::GraphContext context;
   std::mutex mutex;
   std::unordered_map<void*, bool> live;  // true while returning the slice
   explicit RuntimeMemory(Device d) : pool(d) {}
@@ -97,11 +98,13 @@ struct RuntimeMemory {
     Check(runtime::GetDevice(&index), "get allocation device");
     return {runtime_device_type(), index};
   }
-  static Key key(Device d, bool may_bind = false) {
+  static Key key(Device d, bool may_bind = false,
+                 runtime::GraphContext* owner = nullptr) {
     const auto ctx = runtime::AllocationContext(d);
     // A first allocation may still need to bind the calling thread.
     if (!may_bind && ctx.native_status)
       Check(static_cast<Error>(ctx.native_status), "get allocation context");
+    if (owner) *owner = ctx;
     return {d.type(), d.index(), ctx.context};
   }
 
@@ -127,16 +130,21 @@ struct RuntimeMemory {
       throw std::invalid_argument("no runtime allocations in this context");
     auto candidate = std::make_shared<RuntimeMemory>(device);
     // Some SDKs only bind a context on first stream creation.
-    const auto id = key(device);
-    if (std::get<2>(id) != candidate->pool.context_())
+    const auto id = key(device, false, &candidate->context);
+    if (!candidate->context.valid() ||
+        std::get<2>(id) != candidate->pool.context_())
       throw std::runtime_error("allocation context changed");
     std::lock_guard<std::mutex> lock(index.mutex);
     return index.clients.try_emplace(id, candidate).first->second;
   }
 
   static Error close() {
-    auto id = key(current());
+    const auto device = current();
+    auto id = key(device);
     auto& index = registry();
+    const auto status =
+        MultiStreamMemoryPool::retry_cleanup_(device, std::get<2>(id));
+    if (status != runtime::kSuccess) return status;
     std::shared_ptr<RuntimeMemory> retired;
     {
       std::lock_guard<std::mutex> lock(index.mutex);
@@ -259,7 +267,7 @@ Error allocate(void** ptr, std::size_t n, const Stream* stream) {
   *ptr = nullptr;
   return checked([&] {
     if (direct())
-      return stream ? NativeMallocAsync(ptr, n, *stream) : NativeMalloc(ptr, n);
+      return AllocatePhysical(ptr, n, stream);
     if (n) *ptr = detail::RuntimeMemory::client(true)->allocate(n, stream);
     return kSuccess;
   });
@@ -269,13 +277,21 @@ Error release(void* ptr, const Stream* stream, bool* native_attempted = nullptr)
   return checked([&] {
     if (direct()) {
       if (native_attempted) *native_attempted = true;
-      return stream ? NativeFreeAsync(ptr, *stream) : NativeFree(ptr);
+      return FreePhysical(ptr, stream);
     }
     return detail::RuntimeMemory::client(false)->release(ptr, stream);
   });
 }
 }  // namespace
 Error Malloc(void** ptr, std::size_t n) { return allocate(ptr, n, nullptr); }
+Error AllocatePooledStorage(void** ptr, std::size_t n, GraphContext& owner) {
+  return checked([&] {
+    auto client = detail::RuntimeMemory::client(true);
+    owner = client->context;
+    *ptr = client->allocate(n, nullptr);
+    return kSuccess;
+  });
+}
 Error MallocAsync(void** ptr, std::size_t n, Stream s) {
   return allocate(ptr, n, &s);
 }

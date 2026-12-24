@@ -21,24 +21,26 @@ inline bool ReliableQuery(bool supported) {
 class DependencyEvents {
  public:
   using Slot = std::atomic<runtime::Event>;
-#ifdef WITH_ASCEND
+#if defined(WITH_ASCEND) || defined(WITH_NVIDIA)
   DependencyEvents() {
     for (auto& slot : idle_) std::atomic_init(&slot, runtime::Event{});
   }
 
-  // CANN aclrtRecordEvent, for aclrtCreateEventExWithFlag events only:
-  // aclrtStreamWaitEvent snapshots the latest record. Subsequent records
-  // (including on a different producer) cannot retarget an issued wait.
-  // No reset or timestamp is needed for this kind of event.
+  // CUDA and CANN (ACL_EVENT_SYNC) waits snapshot the latest record.
+  // Re-record only after the wait has been submitted successfully.
   Slot* next() {
     return &idle_[cursor_.fetch_add(1, std::memory_order_relaxed) % count];
   }
 
   static runtime::Event create() {
+#ifdef WITH_ASCEND
     runtime::Event event{};
     Check(runtime::EventCreateWithFlags(&event, ACL_EVENT_SYNC),
           "create stream dependency");
     return event;
+#else
+    return EventOps{}.create();
+#endif
   }
 
   // Called by trim and final reclamation in the original context. Detach

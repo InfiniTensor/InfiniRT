@@ -139,6 +139,7 @@ class MultiStreamMemoryPool {
   static std::unique_ptr<MultiStreamMemoryPool> client_(
       Device, void* context, runtime::Stream, std::optional<std::size_t>);
   void* context_() const;
+  static runtime::Error retry_cleanup_(Device, void* context);
   runtime::Stream service_stream_() const;
   void validate_client_stream_(runtime::Stream) const;
   void order_(runtime::Stream, bool);

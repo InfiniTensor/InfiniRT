@@ -54,15 +54,6 @@ inline std::size_t LinearGranularity(Device device) {
   return Native::LinearAllocationGranularity(device.index());
 }
 
-// A backend may have a dedicated fast allocation for whole pages. It must
-// pair with the ordinary native free and preserve the physical byte charge.
-inline runtime::Error ReserveBacking(void** ptr, std::size_t bytes,
-                                     bool linear) {
-  if (!linear) return runtime::NativeMalloc(ptr, bytes);
-  using Native = runtime::generated_detail::DefaultErrorRuntime;
-  return Native::MallocLinear(ptr, bytes, runtime::NativeMalloc);
-}
-
 // The reservation is a one-time decision. Never borrow a user's headroom
 // as a hidden fallback after exhaustion or fragmentation.
 inline std::size_t ReservationSize(Device d, const MemoryPoolOptions& o,

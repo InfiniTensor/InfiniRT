@@ -82,9 +82,8 @@ std::byte* SegmentProvider::allocate(NativeSegment& segment, std::size_t size,
     const auto pending = allocation_policy(
         device_.type(), [](auto p) { return p.pending(); }, runtime::kSuccess);
     segment.bytes = bytes;
-    auto e = stream_
-                 ? runtime::NativeMallocAsync(&segment.address, bytes, stream_)
-                 : runtime::NativeMalloc(&segment.address, bytes);
+    auto e = runtime::AllocatePhysical(&segment.address, bytes,
+                                       stream_ ? &stream_ : nullptr);
     if (e != runtime::kSuccess && !segment.address &&
         pending == runtime::kSuccess) {
       const auto retry = allocation_policy(
@@ -123,8 +122,8 @@ runtime::Error SegmentProvider::release(NativeSegment& segment) {
   if (!stream_ && device_.type() != Device::Type::kCpu) phase.emplace();
   // A failed free may have consumed the address. Never submit it twice.
   const auto owned = std::exchange(segment, {});
-  const auto status = stream_ ? runtime::NativeFreeAsync(owned.address, stream_)
-                              : runtime::NativeFree(owned.address);
+  const auto status =
+      runtime::FreePhysical(owned.address, stream_ ? &stream_ : nullptr);
   if (status != runtime::kSuccess) {
     PhysicalPhase::report(status, owned.bytes);
     std::lock_guard<std::mutex> lock(mutex_);

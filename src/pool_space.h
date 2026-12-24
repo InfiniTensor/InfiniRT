@@ -50,6 +50,7 @@ struct PoolSpace {
     ExtentLink<Block> by_length, by_end, by_migration;
   };
 
+  using Blocks = std::unordered_map<std::byte*, Block>;
   struct Lane {
     explicit Lane(std::size_t limit) : idle(limit) {}
     FreeExtents<Block, &Block::local> idle;
@@ -65,6 +66,9 @@ struct PoolSpace {
     Ends ends{SIZE_MAX};
     FreeExtents<Block, &Block::by_migration> movable{SIZE_MAX};
     std::unordered_map<Stream, Lane> lanes;
+    // One detached metadata node per region amortizes alternating tensor
+    // sizes without retaining device memory or a high-water-mark slab.
+    Blocks::node_type spare;
     std::byte* base = nullptr;
     std::size_t limit = SIZE_MAX;
     // Count each idle fragment once, independent of its secondary indexes.
@@ -96,6 +100,9 @@ struct PoolSpace {
       if (b) return b;
       if (prefer_handoff)
         if (auto* free = ready.fit(bytes)) return free;
+      // A run must not bypass LocalFirst when a protected single fragment
+      // already fits. An allocation failure releases that protection.
+      if (keep_local && retired.largest() >= bytes) return nullptr;
       return runs.fit(bytes);
     }
 
@@ -188,7 +195,7 @@ struct PoolSpace {
   };
 
   Region small, general;
-  std::unordered_map<std::byte*, Block> blocks;
+  Blocks blocks;
   bool dirty = false;
 
   // The caller holds the cache mutex. Detached claims and trim batches
@@ -221,7 +228,29 @@ struct PoolSpace {
     left.after = right.after;
     if (left.after) left.after->before = &left;
     drop(right);
-    blocks.erase(right.ptr);
+    auto& spare = right.region.spare;
+    if (spare.empty()) {
+      assert(!right.live && !right.indexed && !right.handoffs &&
+             !right.direct && !right.segment.address && !right.tail);
+      right.readers.clear();
+      spare = blocks.extract(right.ptr);
+    } else {
+      blocks.erase(right.ptr);
+    }
+  }
+
+  // The cache mutex covers both the region and the address index. Merged
+  // nodes no longer belong to a lane, run, handoff or dependency list.
+  Block* new_edge(std::byte* ptr, std::size_t bytes, Region& region) {
+    auto& spare = region.spare;
+    if (spare.empty())
+      return &blocks.try_emplace(ptr, ptr, bytes, region).first->second;
+    auto& edge = spare.mapped();
+    spare.key() = edge.ptr = ptr;
+    edge.size = bytes;
+    edge.primary = {};
+    edge.next = nullptr;
+    return &blocks.insert(std::move(spare)).position->second;
   }
   Block& publish(Block& b, bool new_work = true) noexcept {
     Block* span = &b;
@@ -316,8 +345,7 @@ struct PoolSpace {
     const auto skip = (-reinterpret_cast<std::uintptr_t>(b->ptr)) & (page - 1);
     if (!skip || skip > bytes || skip > b->size - bytes) return;
     auto* addr = b->ptr + skip;
-    auto* right = &blocks.try_emplace(addr, addr, b->size - skip, b->region)
-                       .first->second;
+    auto* right = new_edge(addr, b->size - skip, b->region);
     right->after = b->after;
     if (right->after) right->after->before = right;
     right->before = b;
@@ -352,9 +380,7 @@ struct PoolSpace {
       auto* address = edge->ptr + offset;
       Block* right;
       try {
-        right =
-            &blocks.try_emplace(address, address, edge->size - offset, region)
-                 .first->second;
+        right = new_edge(address, edge->size - offset, region);
       } catch (...) {
         if (!--dest->owners) region.lanes.erase(stream);
         throw;
