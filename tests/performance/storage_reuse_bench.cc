@@ -2,9 +2,12 @@
 #include <infini/rt/execution.h>
 #include <infini/rt/extensions.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -37,6 +40,8 @@ void run(Device device, int sizes, int workers, int samples,
       ++arrived;
       while (arrived.load() < goal) std::this_thread::yield();
     };
+    auto* policy = std::getenv("INFINIRT_MEMORY_POLICY");
+    const bool direct = policy && std::string(policy) == "direct";
     double total_miss = 0, total_hit = 0;
     for (int round = 0; round <= samples; ++round) {
       Resources pending[2];
@@ -62,8 +67,25 @@ void run(Device device, int sizes, int workers, int samples,
         rendezvous();
         return elapsed.count() * 1e9 / sizes;
       };
-      const auto miss = measure(misses, 1);
-      const auto hit = measure(hits, 0);
+      // The direct queue cache skips mismatched sizes. An Arena can
+      // split the very same range for those requests, so replay first.
+      double miss, hit;
+      if (direct) {
+        miss = measure(misses, 1);
+        hit = measure(hits, 0);
+      } else {
+        hit = measure(hits, 0);
+        miss = measure(misses, 1);
+      }
+      std::vector<std::pair<std::uintptr_t, std::size_t>> ranges;
+      for (const auto* blocks : {&misses, &hits})
+        for (const auto& block : *blocks)
+          ranges.emplace_back(reinterpret_cast<std::uintptr_t>(block.data()),
+                              block.capacity());
+      std::sort(ranges.begin(), ranges.end());
+      for (std::size_t i = 1; i < ranges.size(); ++i)
+        if (ranges[i - 1].first + ranges[i - 1].second > ranges[i].first)
+          throw std::runtime_error("overlapping live storage");
       for (int i = 0; i < sizes; ++i)
         if (hits[i].data() != addresses[i] || hits[i].device() != device)
           throw std::runtime_error("incorrect cross-queue reuse");

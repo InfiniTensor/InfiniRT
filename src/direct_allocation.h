@@ -12,6 +12,7 @@
 
 #include "device_scope.h"
 #include "event_ops.h"
+#include "native_memory.h"
 #include "reclamation.h"
 
 namespace infini::rt::detail {
@@ -37,7 +38,7 @@ struct DirectAllocation : ReclaimNode {
     block->size = bytes;
     block->retirement = retirement;
     void* addr = nullptr;
-    Check(runtime::Malloc(&addr, bytes), "direct allocation");
+    Check(runtime::NativeMalloc(&addr, bytes), "direct allocation");
     block->data = static_cast<std::byte*>(addr);
     return block;
   }
@@ -105,7 +106,7 @@ class DirectRetirement {
       }
       if (error == runtime::kSuccess) {
         submitted = true;
-        error = runtime::Free(b->data);
+        error = runtime::NativeFree(b->data);
       }
     } catch (...) {
       error = static_cast<runtime::Error>(1);

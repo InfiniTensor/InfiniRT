@@ -43,7 +43,11 @@ if(_gpu_backend_count GREATER 0)
     find_package(Threads REQUIRED)
     add_infini_rt_performance_test(perf_storage_reuse storage_reuse_bench.cc)
     target_link_libraries(perf_storage_reuse PRIVATE Threads::Threads)
-    set_tests_properties(perf_storage_reuse PROPERTIES TIMEOUT 120)
+    add_test(NAME perf_storage_reuse_direct COMMAND perf_storage_reuse)
+    set_tests_properties(perf_storage_reuse perf_storage_reuse_direct
+                         PROPERTIES TIMEOUT 120 LABELS performance SKIP_RETURN_CODE 77)
+    set_tests_properties(perf_storage_reuse_direct PROPERTIES
+                         ENVIRONMENT "INFINIRT_MEMORY_POLICY=direct")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(stream_pool_counters EXCLUDE_FROM_ALL stream_pool_bench.cc)

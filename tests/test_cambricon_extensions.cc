@@ -242,13 +242,8 @@ int Run() {
   Success(rt::EventCreateWithFlags(
       &ready, CNRT_NOTIFIER_SYNC_WAIT | CNRT_NOTIFIER_DISABLE_TIMING));
   CheckPendingStream(a);
-  if (caps.async_allocation) {
-    CheckOrderedMemory(a, b, ready);
-  } else {
-    void* ptr = nullptr;
-    Check(rt::MallocAsync(&ptr, kBytes, a) != rt::kSuccess && !ptr,
-          "Async allocation succeeded without a device pool");
-  }
+  // The shared allocator orders slices even without a native CNRT pool.
+  CheckOrderedMemory(a, b, ready);
   CheckRecovery(a);
   void *src = nullptr, *dst = nullptr;
   Success(rt::Malloc(&src, kBytes));
@@ -257,8 +252,19 @@ int Run() {
   CheckUpdate(a, dst);
   if (count > 1) CheckSecondDevice(a, ready);
   Success(rt::EventDestroy(ready));
-  Success(rt::Free(src));
-  Success(rt::Free(dst));
+  // A deliberately invalidated capture can leave cnrtSyncDevice reporting
+  // the original error even after the recording queue has detached. Free
+  // must retain ownership on that failure. Both streams have finished, so
+  // we can retry with a narrower completion boundary.
+  const auto released = rt::Free(src);
+  if (released == cnrtErrorQueueCaptureUnsupported) {
+    Check(rt::GetLastError() == released, "Lost device synchronization error");
+    Success(rt::FreeAsync(src, a));
+  } else {
+    Success(released);
+  }
+  Success(rt::FreeAsync(dst, a));
+  Success(rt::StreamSynchronize(a));
   Success(rt::StreamDestroy(b));
   Success(rt::StreamDestroy(a));
   return 0;

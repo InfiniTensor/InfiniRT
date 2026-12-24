@@ -290,6 +290,7 @@ void retry_context() {
       copy.verify(83);
     }
   }
+  OK(r::ReleaseMemoryPool());
   OK(cuCtxDestroy(b));
   OK(cuCtxDestroy(a));
 }
@@ -306,5 +307,6 @@ int main() {
   replay_tail_reuse();
   saved_record();
   retry_primary();
+  OK(r::ReleaseMemoryPool());
   retry_context();
 }

@@ -10,6 +10,9 @@
 
 namespace infini::rt {
 
+// Arena shares a fixed reservation. Direct bypasses caching. OnDemand
+// grows native segments as needed.
+enum class MemoryPoolPolicy { Arena, Direct, OnDemand };
 class MultiStreamMemoryPool;
 
 // Cumulative native free calls whose outcome could not be determined.
@@ -45,6 +48,7 @@ class ReusableMemoryPool {
   };
 
   explicit ReusableMemoryPool(Device device);
+  ReusableMemoryPool(Device device, MemoryPoolPolicy policy);
   // Explicit alignment must match an existing shared Arena.
   struct Alignment {
     std::size_t bytes;
@@ -98,7 +102,8 @@ class ReusableMemoryPool {
   // Multi-stream callers need new blocks to be ready on the calling stream.
   enum class Growth { PoolStream, Adaptive };
   ReusableMemoryPool(Device device, Growth growth,
-                     std::optional<std::size_t> alignment);
+                     std::optional<std::size_t> alignment,
+                     MemoryPoolPolicy policy = MemoryPoolPolicy::OnDemand);
   std::byte* allocate_with_retry_(std::size_t, runtime::Stream,
                                   const MemoryPressureHandler&, bool exact,
                                   std::size_t* segment = nullptr);

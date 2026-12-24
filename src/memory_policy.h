@@ -10,6 +10,9 @@
 #include "stream_dependency.h"
 
 namespace infini::rt::detail {
+// Read once before the first implicit allocation in this runtime.
+const MemoryPoolOptions& DefaultMemoryOptions();
+
 // One layout for the SDK segment and every slice carved out of it.
 // Account for worst-case base padding in fixed reservations unless the
 // driver guarantees the requested alignment. Slices need no extra space.
@@ -52,6 +55,17 @@ struct PoolLayout {
     return static_cast<std::byte*>(raw) + skip;
   }
 };
+
+// Prefer a single linear SDK allocation when the driver advertises its
+// granularity. This applies to the backing only, never to user slices.
+inline std::size_t LinearGranularity([[maybe_unused]] Device device) {
+#ifdef WITH_CAMBRICON
+  if (device.type() == Device::Type::kCambricon)
+    return runtime::Runtime<Device::Type::kCambricon>::
+        LinearAllocationGranularity(device.index());
+#endif
+  return 0;
+}
 
 // The reservation is a one-time decision. Never borrow a user's headroom
 // as a hidden fallback after exhaustion or fragmentation.

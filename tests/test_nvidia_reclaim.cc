@@ -117,7 +117,8 @@ void consecutive(ExecutionContext ctx, Second mode, Gate start, Gate tail,
   std::unique_ptr<ReusableMemoryPool> pool;
   std::byte* data;
   if (pinned) {
-    pool = std::make_unique<ReusableMemoryPool>(ctx.device);
+    pool = std::make_unique<ReusableMemoryPool>(ctx.device,
+                                                MemoryPoolPolicy::OnDemand);
     data = pool->allocate(4096);
     pool->begin_pin_mode();
     pool->retain_for_capture(data);
@@ -603,7 +604,7 @@ void pool_limit(ExecutionContext ctx, bool pinned) {
   CompletionQueue queue(ctx, 256, 1024);
   Resources resources;
   if (pinned) {
-    ReusableMemoryPool pool(ctx.device);
+    ReusableMemoryPool pool(ctx.device, MemoryPoolPolicy::OnDemand);
     auto* data = pool.allocate(4096);
     pool.begin_pin_mode();
     pool.retain_for_capture(data);

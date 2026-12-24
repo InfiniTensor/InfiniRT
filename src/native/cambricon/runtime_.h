@@ -74,6 +74,22 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto Malloc = cnrtMalloc;
 
+  static std::size_t LinearAllocationGranularity(int device) noexcept {
+#if defined(__linux__) && __has_include(<cn_api.h>)
+    static const auto query = reinterpret_cast<decltype(&cnDeviceGetAttribute)>(
+        DriverSymbol("cnDeviceGetAttribute"));
+    int bytes = 0;
+    if (query &&
+        query(&bytes, CN_DEVICE_ATTRIBUTE_LINEAR_RECOMMEND_GRANULARITY,
+              device) == CN_SUCCESS &&
+        bytes > 0)
+      return static_cast<std::size_t>(bytes);
+#else
+    (void)device;
+#endif
+    return 0;
+  }
+
   static bool SupportsHostAllocation() { return true; }
 
   static Error MallocHost(void** ptr, std::size_t bytes) {

@@ -59,7 +59,7 @@ void await(const std::atomic<bool>& flag, bool target) {
 // Intercept dispatch before a wrong backend can delete a native event as
 // a CPU timestamp. The SDK still creates, records and destroys each handle.
 namespace infini::rt::runtime {
-Error Free(void* ptr) {
+Error NativeFree(void* ptr) {
   if (ptr && ptr == allocation.load()) {
     entered = true;
     await(hold, false);
@@ -67,7 +67,7 @@ Error Free(void* ptr) {
   return after_free(ptr, cudaFree(ptr));
 }
 
-Error FreeAsync(void* ptr, Stream stream) {
+Error NativeFreeAsync(void* ptr, Stream stream) {
   return after_free(ptr, cudaFreeAsync(ptr, stream));
 }
 
@@ -115,7 +115,7 @@ void cleanup_failure(ExecutionContext ctx, Source source) {
     ambiguous = block.data();
     resources.hold(block);
   } else if (source == Source::Lease) {
-    ReusableMemoryPool pool(ctx.device);
+    ReusableMemoryPool pool(ctx.device, MemoryPoolPolicy::OnDemand);
     auto* ptr = pool.allocate(4096);
     ambiguous = ptr;
     pool.begin_pin_mode();

@@ -46,7 +46,7 @@ void operator delete(void* ptr, std::size_t) noexcept {
 
 namespace infini::rt::runtime {
 static_assert(generated_detail::kDefaultDeviceType == Device::Type::kCpu);
-Error Malloc(void** ptr, std::size_t size) {
+Error NativeMalloc(void** ptr, std::size_t size) {
   using Backend = generated_detail::DefaultErrorRuntime;
   if (native) {
     if (last_bytes || size > sizeof(segment) - 1) std::abort();
@@ -60,7 +60,7 @@ Error Malloc(void** ptr, std::size_t size) {
   return Backend::kErrorMemoryAllocation;
 }
 
-Error Free(void* ptr) {
+Error NativeFree(void* ptr) {
   if (!native) return generated_detail::DefaultErrorRuntime::Free(ptr);
   if (ptr != native || !last_bytes) std::abort();
   last_bytes = 0;
@@ -136,7 +136,7 @@ Error EventSynchronize(Event event) {
 
 #ifdef WITH_NVIDIA
 thread_local bool inject_oom = false;
-Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
+Error NativeMallocAsync(void** ptr, std::size_t size, Stream stream) {
   if (std::exchange(inject_oom, false)) {
     *ptr = nullptr;
     return cudaErrorMemoryAllocation;
@@ -407,6 +407,10 @@ void lane_lifetime(Device device, r::Stream a, r::Stream b, r::Stream c) {
 }
 
 void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
+#ifndef WITH_ASCEND
+  // The three Storage objects now consume five slices of this same Arena.
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes * 6});
+#endif
   auto left = Storage::allocate(device, bytes);
   auto right = Storage::allocate(device, bytes);
   // Kunlun emulates MemsetAsync with a synchronous default-stream copy.
@@ -418,8 +422,6 @@ void dependencies(Device device, r::Stream a, r::Stream b, r::Stream c) {
   ok(r::Memset(source + 2 * bytes, 41, bytes));
 #ifdef WITH_ASCEND
   MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::OnDemand});
-#else
-  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, bytes});
 #endif
   auto* ptr = pool.allocate(bytes, a);
 #ifdef WITH_ASCEND
@@ -645,8 +647,10 @@ int main(int argc, char** argv) {
 #endif
   lane_lifetime(device, a, b, c);
   dependencies(device, a, b, c);
+  ok(r::ReleaseMemoryPool());
 #ifdef WITH_ASCEND
   pending_writes(device, a, b);
+  ok(r::ReleaseMemoryPool());
 #ifdef __linux__
   dependency_retry(device, a, b);
 #endif

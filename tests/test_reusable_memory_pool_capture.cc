@@ -20,7 +20,7 @@ void Check(runtime::Error status) {
 void TestSharedCapture(test::TestContext& context) {
   DeviceGuard guard(Device::Type::kNvidia, 0, true);
   Device gpu(Device::Type::kNvidia, 0);
-  MultiStreamMemoryPool arena(gpu, {MemoryPoolPolicy::Arena, 4096});
+  MultiStreamMemoryPool arena(gpu, {MemoryPoolPolicy::Arena, 8192});
   ReusableMemoryPool client(gpu);
   auto* base = client.allocate(4096);
   client.deallocate(base);
@@ -28,6 +28,13 @@ void TestSharedCapture(test::TestContext& context) {
   Check(runtime::StreamBeginCapture(
       client.stream(), runtime::StreamCaptureMode::kStreamCaptureModeRelaxed));
   auto* ptr = client.allocate(512);
+  bool rejected = false;
+  try {
+    client.allocate(4096);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  context.Expect(rejected, "Untouched capacity must not mask a capture miss.");
   Check(runtime::MemsetAsync(ptr, 17, 512, client.stream()));
   client.deallocate(ptr);
   runtime::Graph graph{};
@@ -48,13 +55,14 @@ void TestSharedCapture(test::TestContext& context) {
   Check(runtime::GraphDestroy(graph));
   arena.release(tail);
   lease.reset();
-  context.Expect(arena.stats().largest_free == 4096,
+  context.Expect(arena.stats().largest_free == 8192,
                  "Graph slices did not merge.");
 }
 
 void TestCapture(test::TestContext& context) {
   DeviceGuard guard(Device::Type::kNvidia, 0, true);
-  ReusableMemoryPool pool(Device{Device::Type::kNvidia, 0});
+  ReusableMemoryPool pool(Device{Device::Type::kNvidia, 0},
+                          MemoryPoolPolicy::OnDemand);
   auto* upper = pool.allocate(2 << 20);
   auto* cached = pool.allocate(32);
   pool.deallocate(upper);

@@ -529,7 +529,12 @@ def _dispatch_cases(devices, function):
 
 
 def _write_runtime_dispatch_function(function, devices):
-    return f"""{function.signature()} {{
+    # Device malloc/free enter the shared allocator. The private dispatch
+    # endpoints below are reserved for physical allocations and Direct.
+    signature = function.signature()
+    if function.name in {"Malloc", "MallocAsync", "Free", "FreeAsync"}:
+        signature = signature.replace(function.name, "Native" + function.name, 1)
+    return f"""{signature} {{
   switch (infini::rt::runtime_device_type()) {{
 {_dispatch_cases(devices, function)}
   }}

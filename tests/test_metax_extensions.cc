@@ -8,6 +8,8 @@
 #include <iostream>
 #include <thread>
 
+#include "../src/native_memory.h"
+
 namespace {
 namespace rt = infini::rt::runtime;
 using State = rt::CaptureState;
@@ -34,7 +36,10 @@ void CheckAllocationError() {
   MACA_OK(mcMemGetInfo(&available, &total));
   MACA_OK(rt::PeekAtLastError());
   void* ptr = nullptr;
+  // An Arena miss reports capacity exhaustion without poisoning the SDK.
   CHECK_METAX(rt::Malloc(&ptr, total + 4096) == mcErrorMemoryAllocation);
+  CHECK_METAX(!ptr && mcPeekAtLastError() == mcSuccess);
+  CHECK_METAX(rt::NativeMalloc(&ptr, total + 4096) == mcErrorMemoryAllocation);
   CHECK_METAX(!ptr && mcPeekAtLastError() == mcErrorMemoryAllocation);
   CHECK_METAX(rt::PeekAtLastError() == mcErrorMemoryAllocation);
   MACA_OK(rt::Malloc(&ptr, 4096));

@@ -67,12 +67,13 @@ void check(r::Error status) {
     throw std::runtime_error("runtime error " + std::to_string(status));
 }
 
+constexpr size_t handoff_rounds = 16;
 // Each stream reads its predecessor's write before overwriting it. Queue
 // the entire chain before synchronizing, including on SDKs that implement
 // MemsetAsync as a synchronous operation on a different stream.
 void validate_handoff(Device device, MultiStreamMemoryPool& pool, r::Stream a,
                       r::Stream b) {
-  constexpr size_t rounds = 16;
+  constexpr size_t rounds = handoff_rounds;
   auto source = Storage::allocate(device, 2 * bytes);
   auto result = Storage::allocate(device, rounds * bytes);
   auto* patterns = static_cast<std::byte*>(const_cast<void*>(source.data()));
@@ -107,13 +108,18 @@ void validate_handoff(Device device, MultiStreamMemoryPool& pool, r::Stream a,
 
 void validate(Device device, r::Stream a, r::Stream b,
               MemoryPoolOptions options) {
-  MultiStreamMemoryPool pool(device, options);
   if (a != b && options.policy == MemoryPoolPolicy::Arena &&
       options.capacity_bytes == bytes) {
+    // Include the patterns and snapshots. Exactly one slice remains for
+    // handoff after the Storage allocations join the same reservation.
+    options.capacity_bytes += (2 + handoff_rounds) * bytes;
+    MultiStreamMemoryPool pool(device, options);
     validate_handoff(device, pool, a, b);
     pool.trim();
+    check(r::ReleaseMemoryPool());
     return;
   }
+  MultiStreamMemoryPool pool(device, options);
   std::vector<unsigned char> output(bytes);
   for (int round = 1; round <= 16; ++round) {
     auto stream = round % 2 ? a : b;

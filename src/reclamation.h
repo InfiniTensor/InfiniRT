@@ -95,6 +95,9 @@ class Reclaimer {
     Scope& operator=(const Scope&) = delete;
     static bool defer(ReclaimNode*, Device, std::size_t bytes) noexcept;
     static bool cache(ReadyStorage*) noexcept;
+    static bool completed(const runtime::GraphContext& context) noexcept {
+      return active_ && active_->context_.matches(context);
+    }
     static runtime::Error retire(HandleNode*) noexcept;
     static void retire_graph(HandleNode*) noexcept;
 

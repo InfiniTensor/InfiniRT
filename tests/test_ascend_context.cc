@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "../src/extension_capabilities.h"
+
 namespace {
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
@@ -23,6 +25,27 @@ aclrtContext current() {
   OK(aclrtGetCurrentContext(&context));
   CHECK(context);
   return context;
+}
+
+void check_placement(Device device) {
+  const auto page = r::PreferredAllocationGranularity(device);
+  if (!page || (page & (page - 1))) return;
+  ReusableMemoryPool client(device);
+  MultiStreamMemoryPool arena(device);
+  const auto n = page / 2;
+  if (n < arena.alignment_bytes() || page > arena.stats().capacity_bytes / 2)
+    return;
+  auto* first = client.allocate(n);
+  auto* second = client.allocate(n);
+  auto* third = client.allocate(n);
+  if (reinterpret_cast<std::uintptr_t>(first) % page == 0) {
+    CHECK(second == first + page);
+    CHECK(third == first + n);
+  }
+  CHECK(arena.stats().active_bytes == 3 * n);
+  for (auto* ptr : {second, first, third}) client.deallocate(ptr);
+  arena.trim();
+  CHECK(arena.stats().largest_free == arena.stats().capacity_bytes);
 }
 
 void exercise_pool(const ExecutionContext& context, aclrtContext other) {
@@ -152,6 +175,7 @@ int main() {
   }
   OK(r::SetDevice(0));
   const auto primary = current();
+  check_placement(Device(type, 0));
   aclrtContext custom = nullptr;
   OK(aclrtCreateContext(&custom, 0));
   CHECK(custom && custom != primary);
@@ -162,6 +186,7 @@ int main() {
     exercise_pool(context, target == primary ? custom : primary);
     exercise(context, target == primary ? custom : primary);
     CHECK(current() == target);
+    OK(r::ReleaseMemoryPool());
     OK(r::StreamDestroy(context.stream));
   }
   OK(aclrtSetCurrentContext(primary));

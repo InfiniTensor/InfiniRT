@@ -5,6 +5,7 @@
 #include <infini/rt/reusable_memory_pool.h>
 
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -27,6 +28,72 @@ void rejected(F operation) {
     return;
   }
   throw std::runtime_error("expected operation to be rejected");
+}
+
+void implicit_arena(Device d, r::Stream stream) {
+  // No pool initialization or adapter at either framework entry point.
+  void* raw = nullptr;
+  std::size_t reserved;
+  {
+    ReusableMemoryPool legacy(d);
+    auto* first = legacy.allocate(101);
+    check(r::Malloc(&raw, 503) == r::kSuccess && raw != first);
+    auto storage = Storage::allocate(d, 700);
+    MultiStreamMemoryPool peer(d);
+    const auto s = peer.stats();
+    reserved = s.device_reserved_bytes;
+    check(reserved && reserved >= s.capacity_bytes &&
+          reserved - s.capacity_bytes <= peer.alignment_bytes());
+#ifdef WITH_CAMBRICON
+    const auto granularity = r::Runtime<Device::Type::kCambricon>::
+        LinearAllocationGranularity(d.index());
+    if (granularity && reserved >= granularity &&
+        !std::getenv("INFINIRT_ARENA_BYTES"))
+      check(reserved % granularity == 0);
+#endif
+    check(s.requested_bytes == 1304 && s.active_allocations == 3);
+    check(r::ReleaseMemoryPool() != r::kSuccess);
+    check(r::Free(first) != r::kSuccess);
+    legacy.deallocate(first);
+    check(peer.stats().active_allocations == 2);
+  }
+  MultiStreamMemoryPool peer(d);
+  check(peer.stats().requested_bytes == 503);
+  check(r::Free(raw) == r::kSuccess);
+  check(r::Free(raw) != r::kSuccess);
+  {
+    CompletionQueue queue({d, stream, 1});
+    Resources resources;
+    resources.hold(Storage::allocate(d, 700));
+    check(peer.stats().requested_bytes == 700);
+    queue.submit_async(std::move(resources), [] {}).wait();
+    check(!peer.stats().active_allocations);
+  }
+  for (int i = 0; i < 32; ++i) {
+    void* p = nullptr;
+    check(r::MallocAsync(&p, 503, stream) == r::kSuccess);
+    check(r::MemsetAsync(p, i, 503, stream) == r::kSuccess);
+    check(r::FreeAsync(p, stream) == r::kSuccess);
+  }
+  check(r::ReleaseMemoryPool() == r::kSuccess);
+  // Concurrent raw clients must converge even when there is no client
+  // handle yet. The runtime, not a caller thread, owns the allocation.
+  std::array<void*, 4> pointers{};
+  std::array<std::thread, 4> workers;
+  for (std::size_t i = 0; i < workers.size(); ++i) {
+    workers[i] = std::thread([&, i] {
+      DeviceGuard guard(d.type(), d.index(), true);
+      check(r::Malloc(&pointers[i], 513) == r::kSuccess);
+    });
+  }
+  for (auto& thread : workers) thread.join();
+  check(peer.stats().requested_bytes == pointers.size() * 513);
+  for (auto p : pointers) check(r::Free(p) == r::kSuccess);
+  check(r::ReleaseMemoryPool() == r::kSuccess);
+  peer.trim();
+  check(!peer.stats().active_allocations &&
+        peer.stats().device_reserved_bytes == reserved &&
+        peer.stats().largest_free == peer.stats().capacity_bytes);
 }
 
 void shared_arena(Device device, r::Stream a, r::Stream b) {
@@ -242,11 +309,12 @@ void historical_stream(Device device) {
   graph_retirement({device, a, 1}, {device, b, 2}, false);
   graph_retirement({device, a, 1}, {device, b, 2}, true);
   {
-    MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, 256});
+    check(r::ReleaseMemoryPool() == r::kSuccess);
+    MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, 512});
+    auto scratch = Storage::allocate(device, 256);
     auto* retired = pool.allocate(256, a);
     pool.release(retired);
     check(r::StreamSynchronize(a) == r::kSuccess);
-    auto scratch = Storage::allocate(device, 256);
     auto* ptr = const_cast<void*>(scratch.data());
     auto record = [&] {
       check(r::MemsetAsync(ptr, 1, 256, a) == r::kSuccess);
@@ -318,6 +386,7 @@ void historical_stream(Device device) {
     pool.release(live);
     pool.trim();
   }
+  check(r::ReleaseMemoryPool() == r::kSuccess);
   check(r::StreamDestroy(b) == r::kSuccess);
   check(r::StreamDestroy(a) == r::kSuccess);
 }
@@ -351,6 +420,7 @@ int main(int argc, char** argv) {
       r::Stream a{}, b{};
       check(r::StreamCreate(&a) == r::kSuccess);
       check(r::StreamCreate(&b) == r::kSuccess);
+      implicit_arena(device, a);
       shared_arena(device, a, b);
       check(r::StreamDestroy(b) == r::kSuccess);
       check(r::StreamDestroy(a) == r::kSuccess);

@@ -153,11 +153,23 @@ can reclaim completed allocations on a recognized out-of-memory error.
 
 ## Choosing an allocation policy
 
-Independent frameworks linked to one InfiniRT shared library can construct
-`MultiStreamMemoryPool(device)` to join the same arena. They must use the
-same native context and compatible layout, reserve and reuse options.
-Construct the arena before creating framework runtimes. New
-`ReusableMemoryPool` instances borrow slices from that arena. The final
+On accelerators, the first `ReusableMemoryPool`, `MultiStreamMemoryPool`,
+`Storage::allocate` or nonempty `runtime::Malloc` or `runtime::MallocAsync`
+request initializes the shared Arena. Clients using the same loaded InfiniRT
+library, device and native context join it automatically, in any order.
+To customize the layout, create an explicit Arena before the first client
+and keep its handle alive. A default handle inherits this layout. Conflicting
+explicit settings fail without making another reservation.
+
+The runtime reads `INFINIRT_MEMORY_POLICY` once on first use. The choices
+are `arena` (default), `direct` and `on_demand`. Set `INFINIRT_ARENA_BYTES`
+to a positive decimal capacity in bytes to override automatic sizing for
+implicit Arena clients. Explicit pool policies take precedence. For example,
+`ReusableMemoryPool(device, MemoryPoolPolicy::Direct)` selects native backing
+for that client. Raw allocation lifetimes and the context shutdown procedure
+are described in [Memory functions](runtime.md#memory-functions).
+
+A Legacy client borrows slices on its own stream. The final
 logical release returns the slice to the shared index immediately, with its
 stream dependency. A graph lease keeps its exact range until the last pin
 and logical owner are gone. When a client retires, the arena retains its
@@ -165,17 +177,18 @@ stream across a failed fence or an outstanding transfer. Arena trim and
 final cleanup retry the fence before destroying that stream. A failed
 context lookup cannot bypass an existing reservation on the device.
 
-Legacy instances created earlier use their own native segments. Raw SDK
-calls and external allocators remain outside the arena. Ordinary requests
-receive only their size rounded up to the pool alignment (default 256 bytes). A larger free range is
+Host RAM, pinned host buffers, direct vendor SDK calls and external
+allocators remain outside the device Arena. Ordinary requests receive only
+their size rounded up to the pool alignment (default 256 bytes). A larger free range is
 split and its remainder stays available. Adjacent free slices coalesce
 within the same segment. Only whole, idle segments can be freed to the SDK.
 `allocate_exact` keeps a separate exact-length index on native backing.
 Retain a pointer before its final logical release. Use pin mode and keep
 the resulting lease alive through the last replay. Prewarm simultaneously
-needed buffers together before starting graph capture.
+needed buffers together on the recording stream before starting graph
+capture. A capture miss fails even if untouched Arena space remains.
 
-On successive growth, native segments can double in capacity. Legacy can
+With OnDemand, native segments can double in capacity. Legacy can
 replace an idle segment even while other segments hold weights. OnDemand
 retains smaller segments for independent streams until trim or pressure.
 Only a recognized allocation failure permits one retry at the requested
@@ -252,6 +265,18 @@ the reservation and prevents replacement in that context. Check the ceiling
 and `device_reserved_bytes` in `stats()`. This is not a system quota.
 Provision separate headroom for other processes, Direct and OnDemand,
 unmanaged allocations and operator libraries.
+
+For automatic sizing, a driver recommendation for linear allocation can
+round the backing reservation down within the available budget. On Cambricon
+this selects synchronous allocation and release for the linear segment.
+The Arena still tracks dependencies between streams for individual slices.
+Explicit capacities keep their requested layout.
+
+On devices that report a preferred page size, an automatically sized
+Arena with default alignment can place adjacent large temporaries on
+separate pages. The free prefix remains available for other requests.
+The hint never enlarges a slice. An explicit capacity or alignment keeps
+placement compact.
 
 Allocate weights first. Persistent allocations split from the high end of
 a chosen span, temporaries from the low end. Live addresses never move.
@@ -469,9 +494,11 @@ stream and context alive through reclamation. Each finalizer selects the
 resource's device and, on NVIDIA, Hygon and Ascend when available, its saved
 native context. The caller supplies usable contexts on other backends.
 
-An expired storage owner makes its backing allocation eligible for reuse.
-`Storage::allocate` may take an exact-size block, including from another
-queue, only with a matching device and verified current native context.
+Once device work completes, a storage owner released on its matching
+queue returns the slice to the shared Arena immediately. Other frameworks
+can reuse it before drain, including for a different shape. Under Direct,
+`Storage::allocate` can reclaim an exact-size allocation awaiting physical
+cleanup on a queue with a matching device and verified native context.
 An opaque owner that drops a peer device's block transfers it to deferred
 cleanup on that device. It never enters the observing queue's reuse index.
 The new allocation has a fresh identity and ownership control block. Unknown

@@ -11,9 +11,9 @@
 
 namespace infini::rt {
 
-// Arena owns a single fixed reservation. Direct bypasses reuse and calls
-// the SDK for every allocation. OnDemand grows by native segments.
-enum class MemoryPoolPolicy { Arena, Direct, OnDemand };
+namespace detail {
+struct RuntimeMemory;
+}
 // LocalFirst keeps the last cached native block local when growing is
 // possible. AllowHandoff prefers migration over consuming untouched space.
 enum class StreamReuse { Automatic, LocalFirst, AllowHandoff };
@@ -132,13 +132,18 @@ class MultiStreamMemoryPool {
 
  private:
   friend class ReusableMemoryPool;
+  friend struct detail::RuntimeMemory;
   struct State;
   explicit MultiStreamMemoryPool(std::unique_ptr<State>);
-  static std::unique_ptr<MultiStreamMemoryPool> existing_(Device, void*,
-                                                          bool identified,
-                                                          runtime::Stream);
-  std::byte* borrow_(std::size_t, runtime::Stream, bool capture);
-  void return_slice_(void*) noexcept;
+  static std::unique_ptr<MultiStreamMemoryPool> client_(
+      Device, void* context, runtime::Stream, std::optional<std::size_t>);
+  void* context_() const;
+  runtime::Stream service_stream_() const;
+  void validate_client_stream_(runtime::Stream) const;
+  void order_(runtime::Stream, bool);
+  std::byte* borrow_(std::size_t, runtime::Stream, bool capture,
+                     bool* ready = nullptr);
+  void return_slice_(void*, bool ready = false) noexcept;
   void close_client_() noexcept;
 
   std::unique_ptr<State> state_;

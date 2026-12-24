@@ -379,6 +379,7 @@ void user_context(ExecutionContext ctx, int devices) {
     queue.drain();
   }
   verify();
+  check(r::ReleaseMemoryPool() == r::kSuccess, "retire user context arena");
   check(r::StreamDestroy(ctx.stream) == r::kSuccess &&
             destroy(owner) == CUDA_SUCCESS && select(primary) == CUDA_SUCCESS,
         "destroy user context");
@@ -813,6 +814,7 @@ int main(int argc, char** argv) {
 #ifdef WITH_NVIDIA
     reverse_retirement(ctx);
 #ifdef __linux__
+    check(r::ReleaseMemoryPool() == r::kSuccess, "retire primary arena");
     user_context(ctx, devices);
 #endif
 #endif

@@ -565,8 +565,10 @@ void TestDispatch(infini::rt::test::TestContext* context,
   }
   TestCoreDispatch(context, backend_name, expectations);
   TestHostMemory(context, backend_name, expectations);
-  TestAsyncMemory(context, backend_name,
-                  expectations.async_memory.value_or(caps.async_allocation));
+  TestAsyncMemory(
+      context, backend_name,
+      device_type != infini::rt::Device::Type::kCpu ||
+          expectations.async_memory.value_or(caps.async_allocation));
   TestMemGetInfo(context, backend_name, expectations);
   TestMemsetAsync(context, backend_name, expectations);
   TestStream(context, backend_name);

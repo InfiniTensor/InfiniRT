@@ -211,7 +211,7 @@ int main() {
   OK(r::StreamDestroy(a));
   OK(r::StreamDestroy(b));
   if (caps.graph) {
-    ReusableMemoryPool pool(device);
+    ReusableMemoryPool pool(device, MemoryPoolPolicy::OnDemand);
     auto s = pool.stream();
     auto* p = pool.allocate(256);
     pool.deallocate(p);

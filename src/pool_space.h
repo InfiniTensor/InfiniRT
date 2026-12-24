@@ -303,6 +303,28 @@ struct PoolSpace {
     }
   }
 
+  // Prefer distinct device pages for consecutive large tensors without
+  // rounding up their sizes. Only split a single ready range. A reusable
+  // prefix stays in the free index, and rollback rejoins it on failure.
+  void align_front(Claim& selected, std::size_t bytes, std::size_t page) {
+    auto* b = selected.first;
+    if (bytes < page / 2 || b != selected.last || b->lane || !b->before ||
+        !b->before->live)
+      return;
+    const auto skip = (-reinterpret_cast<std::uintptr_t>(b->ptr)) & (page - 1);
+    if (!skip || skip > bytes || skip > b->size - bytes) return;
+    auto* addr = b->ptr + skip;
+    auto* right = &blocks.try_emplace(addr, addr, b->size - skip, b->region)
+                       .first->second;
+    right->after = b->after;
+    if (right->after) right->after->before = right;
+    right->before = b;
+    b->after = right;
+    b->size = skip;
+    selected.first = selected.last = right;
+    publish(*b);
+  }
+
   // Commit only after all joins. Allocate both metadata objects before
   // changing links. The unconsumed edge keeps its complete old history,
   // including a ready (unowned) remainder or any outstanding readers.

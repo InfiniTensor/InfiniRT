@@ -23,6 +23,10 @@ struct ExtensionCapabilities {
 };
 ExtensionCapabilities GetExtensionCapabilities();
 
+// Detach the idle runtime allocation client for this context before teardown.
+// Live allocations reject the request. Other Arena clients keep their leases.
+Error ReleaseMemoryPool();
+
 struct GraphContext {
   // Current identifies the active context without certifying stream ownership.
   enum class Scope { Unknown, Device, Native, Current };

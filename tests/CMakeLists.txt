@@ -122,6 +122,9 @@ if(WITH_HYGON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(test_hygon_partial_${mode} PROPERTIES
                              TIMEOUT 90 SKIP_RETURN_CODE 77)
     endforeach()
+    # These fixtures intentionally hide the driver context API.
+    set_tests_properties(test_hygon_recovery test_hygon_partial_missing
+                         PROPERTIES ENVIRONMENT "INFINIRT_MEMORY_POLICY=direct")
     set_tests_properties(test_hygon_boundaries test_hygon_recovery
                          PROPERTIES TIMEOUT 90)
 endif()
@@ -138,6 +141,8 @@ if(WITH_NVIDIA)
         add_test(NAME test_nvidia_peer_reclaim COMMAND test_nvidia_reclaim --peer)
         set_tests_properties(test_nvidia_reclaim test_nvidia_peer_reclaim
             test_nvidia_batch_recovery test_nvidia_failed_batches PROPERTIES
+            # These fixtures hold a physical free open and count SDK calls.
+            ENVIRONMENT "INFINIRT_MEMORY_POLICY=direct"
             TIMEOUT 60 SKIP_RETURN_CODE 77
             FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")
     endif()
@@ -145,7 +150,9 @@ if(WITH_NVIDIA)
         add_infini_rt_test(test_cleanup_backend test_cleanup_backend.cc)
         target_link_libraries(test_cleanup_backend PRIVATE CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
         set_target_properties(test_cleanup_backend PROPERTIES ENABLE_EXPORTS ON)
-        set_tests_properties(test_cleanup_backend PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+        # Inject failures into physical SDK frees, not logical slice returns.
+        set_tests_properties(test_cleanup_backend PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "INFINIRT_MEMORY_POLICY=direct")
         add_infini_rt_device_test(test_pool_retry test_pool_retry.cc)
         target_link_libraries(test_pool_retry PRIVATE Threads::Threads)
         if(TARGET CUDA::cuda_driver)

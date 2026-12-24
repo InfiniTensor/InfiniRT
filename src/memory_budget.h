@@ -53,8 +53,12 @@ class ArenaReservation {
   std::shared_ptr<Budget> budget_;
   std::size_t bytes_ = 0;
   void* key_ = nullptr;
+  bool linear_ = false;
 
  public:
+  std::size_t physical_bytes() const noexcept { return bytes_; }
+  bool linear() const noexcept { return linear_; }
+
   ArenaReservation() = default;
   ArenaReservation(const ArenaReservation&) = delete;
   ~ArenaReservation() {
@@ -71,12 +75,9 @@ class ArenaReservation {
     budget_->contexts.at(key_).pending = state;
   }
 
-  static std::shared_ptr<Cache> existing(Device d, void* key, bool identified) {
+  static std::shared_ptr<Cache> existing(Device d, void* key) {
     auto budget = budget_for(d);
     std::lock_guard<std::mutex> lock(budget->mutex);
-    if (!identified &&
-        (!budget->contexts.empty() || budget->builder != std::thread::id{}))
-      throw std::runtime_error("cannot identify shared arena context");
     auto it = budget->contexts.find(key);
     if (it == budget->contexts.end()) return {};
     auto pool = it->second.pool.lock();
@@ -146,6 +147,7 @@ class ArenaReservation {
             "explicit device capacity required without context queries");
       const auto& layout = candidate->layout;
       auto bytes = ReservationSize(d, o, layout);
+      const auto granularity = o.capacity_bytes ? 0 : LinearGranularity(d);
       lock.lock();
       if (o.device_budget_bytes && budget->limit != SIZE_MAX &&
           o.device_budget_bytes != budget->limit)
@@ -155,7 +157,18 @@ class ArenaReservation {
       if (limit <= budget->reserved) throw std::bad_alloc();
       const auto available = limit - budget->reserved;
       if (!o.capacity_bytes) bytes = std::min(bytes, layout.usable(available));
-      const auto physical = layout.physical(bytes);
+      auto physical = layout.physical(bytes);
+      // Round the physical reservation down after applying both budgets.
+      // Keep the exact layout for explicit capacities and small budgets.
+      if (granularity) {
+        const auto aligned = physical - physical % granularity;
+        const auto usable = layout.usable(aligned);
+        if (usable > o.small_region_bytes) {
+          physical = aligned;
+          bytes = usable;
+          candidate->reservation.linear_ = true;
+        }
+      }
       if (!bytes || physical > available) throw std::bad_alloc();
       // Charge before the first SDK allocation. Construction rollback and
       // normal retirement go through the same owner and confirmation path.

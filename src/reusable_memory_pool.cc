@@ -22,6 +22,7 @@
 #include "extension_capabilities.h"
 #include "free_extents.h"
 #include "memory_policy.h"
+#include "native_memory.h"
 #include "reclamation.h"
 #include "stream_dependency.h"
 
@@ -122,6 +123,7 @@ struct Exhausted : std::runtime_error {
 
 struct ReusableMemoryPool::State : detail::ReclaimNode {
   struct Block {
+    std::shared_ptr<std::byte> direct;
     void* ptr = nullptr;
     void* native = nullptr;  // Only the segment root owns an SDK address.
     std::size_t native_bytes = 0;
@@ -161,8 +163,10 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   std::mutex mutex_;
 
   detail::PoolLayout layout_;
+  std::unique_ptr<MultiStreamMemoryPool> direct_;
   std::atomic<bool> needs_padding_{false};
-  State(Device device, Growth growth, std::optional<std::size_t> alignment)
+  State(Device device, Growth growth, std::optional<std::size_t> alignment,
+        MemoryPoolPolicy policy)
       : device_(device),
         layout_(device,
                 alignment.value_or(detail::PoolLayout::default_alignment)) {
@@ -182,12 +186,20 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
           context_ = runtime::AllocationContext(device_);
         bool identified = (!caps.stream_context && !caps.current_context) ||
                           (context_.valid() && context_.context);
-        arena_ = MultiStreamMemoryPool::existing_(device_, context_.context,
-                                                  identified, stream_);
-        if (arena_) {
-          if (alignment && *alignment != arena_->alignment_bytes())
-            throw std::invalid_argument("conflicting shared arena alignment");
-          layout_ = detail::PoolLayout(device_, arena_->alignment_bytes());
+        if (policy == MemoryPoolPolicy::Arena) {
+          if (!identified)
+            throw std::runtime_error("cannot identify pool context");
+          arena_ = MultiStreamMemoryPool::client_(device_, context_.context,
+                                                  stream_, alignment);
+          if (arena_)
+            layout_ = detail::PoolLayout(device_, arena_->alignment_bytes());
+        } else if (policy == MemoryPoolPolicy::Direct) {
+          MemoryPoolOptions options{MemoryPoolPolicy::Direct};
+          options.alignment_bytes = alignment;
+          direct_ = std::make_unique<MultiStreamMemoryPool>(device_, options);
+          layout_ = detail::PoolLayout(device_, direct_->alignment_bytes());
+        } else if (policy != MemoryPoolPolicy::OnDemand) {
+          throw std::invalid_argument("invalid legacy allocation policy");
         }
       }
     } catch (...) {
@@ -249,9 +261,9 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     // classify and consume OOM when it is attributable to this attempt.
     const auto pending = allocation_policy(
         device_.type(), [](auto p) { return p.pending(); }, runtime::kSuccess);
-    const auto e = allocation_stream_
-                       ? runtime::MallocAsync(ptr, size, allocation_stream_)
-                       : runtime::Malloc(ptr, size);
+    const auto e = allocation_stream_ ? runtime::NativeMallocAsync(
+                                            ptr, size, allocation_stream_)
+                                      : runtime::NativeMalloc(ptr, size);
     if (e == runtime::kSuccess || *ptr || pending != runtime::kSuccess)
       return e;
     auto retry = allocation_policy(
@@ -276,8 +288,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   runtime::Error submit_free_(const Block& block) {
     const auto status =
         allocation_stream_ != nullptr
-            ? runtime::FreeAsync(block.native, allocation_stream_)
-            : runtime::Free(block.native);
+            ? runtime::NativeFreeAsync(block.native, allocation_stream_)
+            : runtime::NativeFree(block.native);
     // CUDA can report errors from earlier work. Even querying pointer
     // attributes after cudaFreeAsync is undefined. Never infer ownership
     // from the error code, or retry an address the SDK may have recycled.
@@ -354,6 +366,10 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   // The two adjacent idle ranges are already maximal. Pinned boundaries
   // stay intact until the last lease releases the address.
   void recycle_(Block& b) noexcept {
+    if (direct_ && !b.pin_count) {
+      all_blocks_.erase(b.ptr);
+      return;
+    }
     if (arena_ && !b.pin_count) {
       auto* ptr = b.ptr;
       all_blocks_.erase(ptr);
@@ -461,7 +477,11 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       block->size = detail::PlanGrowth(device_, size, previous, layout_).bytes;
     }
     try {
-      if (arena_) {
+      if (direct_) {
+        check_growth_();
+        block->direct = direct_->allocate_shared(size, stream_);
+        block->ptr = block->direct.get();
+      } else if (arena_) {
         detail::Check(allocate_block_(&block->ptr, requested, allow_retry),
                       "borrow arena slice");
       } else {
@@ -480,7 +500,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
         }
         all_blocks_.erase(block->ptr);
         lock.unlock();
-        free_block_(*block);
+        if (!direct_) free_block_(*block);
       }
       throw;
     }
@@ -515,7 +535,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
 
   void deallocate(std::byte* ptr) {
     if (!ptr) return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto it = all_blocks_.find(reinterpret_cast<void*>(ptr));
     if (it == all_blocks_.end())
       throw std::runtime_error("Pointer not allocated by this allocator");
@@ -529,6 +549,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     block->use_count = 0;
     block->in_use = false;
     recycle_(*block);
+    lock.unlock();  // A Direct owner may submit SDK cleanup.
   }
   std::size_t retain_allocation(void* ptr) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -547,7 +568,8 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   std::size_t retained_bytes() const noexcept {
     std::size_t bytes = 0;
     for (const auto& entry : all_blocks_)
-      bytes += arena_ ? entry.second->size : entry.second->native_bytes;
+      bytes +=
+          (arena_ || direct_) ? entry.second->size : entry.second->native_bytes;
     return bytes;
   }
   // Pin leases and the pool share this deleter. Only the last reference
@@ -574,6 +596,11 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     if (device_.type() != Device::Type::kCpu) phase.emplace();
     try {
       detail::PoolCleanupScope guard(device_, context_);
+      if (direct_) {
+        all_blocks_.clear();
+        direct_->trim();
+        direct_.reset();
+      }
       if (stream_) {
         const auto status = runtime::StreamSynchronize(stream_);
         if (status != runtime::kSuccess) {
@@ -634,15 +661,20 @@ ReusableMemoryPool::PinLease::PinLease(std::shared_ptr<PinState> state) noexcept
     : state_(std::move(state)) {}
 ReusableMemoryPool::PinLease::~PinLease() noexcept = default;
 ReusableMemoryPool::ReusableMemoryPool(Device device)
-    : ReusableMemoryPool(device, Growth::PoolStream, std::nullopt) {}
+    : ReusableMemoryPool(device, detail::DefaultMemoryOptions().policy) {}
+ReusableMemoryPool::ReusableMemoryPool(Device device, MemoryPoolPolicy policy)
+    : ReusableMemoryPool(device, Growth::PoolStream, std::nullopt, policy) {}
 ReusableMemoryPool::ReusableMemoryPool(Device device, Alignment alignment)
-    : ReusableMemoryPool(device, Growth::PoolStream, alignment.bytes) {}
+    : ReusableMemoryPool(device, Growth::PoolStream, alignment.bytes,
+                         detail::DefaultMemoryOptions().policy) {}
 ReusableMemoryPool::ReusableMemoryPool(Device device, Growth growth,
-                                       std::optional<std::size_t> alignment)
+                                       std::optional<std::size_t> alignment,
+                                       MemoryPoolPolicy policy)
     : state_(growth == Growth::Adaptive
-                 ? std::make_shared<State>(device, growth, alignment)
-                 : std::shared_ptr<State>(new State(device, growth, alignment),
-                                          State::dispose)) {}
+                 ? std::make_shared<State>(device, growth, alignment, policy)
+                 : std::shared_ptr<State>(
+                       new State(device, growth, alignment, policy),
+                       State::dispose)) {}
 ReusableMemoryPool::~ReusableMemoryPool() noexcept = default;
 Device ReusableMemoryPool::device() const { return state_->device_; }
 runtime::Stream ReusableMemoryPool::stream() const { return state_->stream_; }
@@ -796,6 +828,7 @@ ReusableMemoryPool::commit_pin_mode() {
   }
 }
 void ReusableMemoryPool::cancel_pin_mode() {
+  std::vector<std::shared_ptr<State::Block>> retired;
   std::lock_guard<std::mutex> lock(state_->mutex_);
   if (state_->pinned_mode_ && state_->pin_owner_ != std::this_thread::get_id())
     throw std::runtime_error(
@@ -803,7 +836,7 @@ void ReusableMemoryPool::cancel_pin_mode() {
         "capture");
   for (const auto& block : state_->capture_frozen_blocks_)
     state_->unpin_(*block);
-  state_->capture_frozen_blocks_.clear();
+  retired.swap(state_->capture_frozen_blocks_);
   state_->capture_frozen_block_set_.clear();
   state_->pinned_mode_ = false;
   state_->pin_owner_ = {};
@@ -828,10 +861,12 @@ std::size_t ReusableMemoryPool::pinned_bytes() {
   return bytes;
 }
 PoolFreeDiagnostics ReusableMemoryPool::free_diagnostics() const {
+  if (state_->direct_) return state_->direct_->free_diagnostics();
   std::lock_guard<std::mutex> lock(state_->mutex_);
   return state_->free_diagnostics_;
 }
 void ReusableMemoryPool::trim() {
+  if (state_->direct_) return state_->direct_->trim();
   if (device().type() != Device::Type::kCpu && detail::managed_capture_active())
     throw std::logic_error("pool trim during managed capture");
   detail::DeviceScope guard{state_->device_.type(), state_->device_.index(),

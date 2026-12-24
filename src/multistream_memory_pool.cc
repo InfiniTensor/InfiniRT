@@ -19,6 +19,7 @@
 #include "extension_capabilities.h"
 #include "memory_budget.h"
 #include "memory_policy.h"
+#include "native_memory.h"
 #include "pool_activity.h"
 #include "pool_space.h"
 #include "reclamation.h"
@@ -52,11 +53,11 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                                ? 1
                                : detail::PoolLayout::default_alignment)) {
     caps = runtime::GetExtensionCapabilities();
+    // On first use some drivers expose a transient primary context before
+    // any stream is bound. Use the stream's actual identity for sharing.
     if (caps.current_context || caps.stream_context) {
-      context = runtime::AllocationContext(device);
-      // Some drivers bind their default context on the first stream creation.
-      // A current-context probe alone can also have a weaker scope than
-      // the native stream identity. Obtain the latter before sharing.
+      if (options.policy == MemoryPoolPolicy::Direct)
+        context = runtime::AllocationContext(device);
       if (!context.valid() ||
           (caps.stream_context &&
            context.scope != runtime::GraphContext::Scope::Native))
@@ -82,8 +83,14 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   }
 
   std::size_t retained() const {
-    if (arena) return layout.physical(plan->capacity);
+    if (arena) return reservation.physical_bytes();
     return backing ? backing->retained_bytes_() : 0;
+  }
+
+  bool async_reservation() const noexcept {
+    // Native linear segments use the synchronous SDK allocator. Publication
+    // already requires readiness. Slice reuse stays stream ordered.
+    return caps.async_allocation && !reservation.linear();
   }
 
   void initialize(const MemoryPoolOptions& options, std::size_t bytes) {
@@ -96,13 +103,17 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     if (plan->capacity) {
       // The reservation has a single owner. Do not bury its release
       // inside a nested allocator destructor that cannot signal failure.
-      const auto physical = layout.physical(bytes);
+      const auto physical = reservation.physical_bytes();
       auto status =
-          caps.async_allocation
-              ? runtime::MallocAsync(&arena, physical, backing->stream())
-              : runtime::Malloc(&arena, physical);
+          async_reservation()
+              ? runtime::NativeMallocAsync(&arena, physical, backing->stream())
+              : runtime::NativeMalloc(&arena, physical);
       detail::Check(status, "reserve arena");
       auto* base = layout.start(arena);
+      if (!options.capacity_bytes && !options.alignment_bytes) {
+        const auto hint = runtime::PreferredAllocationGranularity(device);
+        if (hint > layout.alignment && !(hint & (hint - 1))) page = hint;
+      }
       if (device.type() != Device::Type::kCpu)
         detail::Check(runtime::StreamSynchronize(backing->stream()),
                       "initialize arena");
@@ -221,7 +232,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   std::byte* checkout(
       std::size_t bytes, Stream stream, bool shared,
       AllocationLifetime lifetime = AllocationLifetime::Temporary,
-      bool capture = false) {
+      bool capture = false, bool* ready = nullptr) {
     if (!bytes) return nullptr;
     detail::PoolActivity::Call call(activity);
     if (lifetime != AllocationLifetime::Temporary &&
@@ -256,11 +267,16 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           auto* b = lane->second.idle.fit(size);
           if (b && b->readers.empty()) return b;
         }
-        return region.ready.fit(size);
+        // Legacy capture can replay its warmed stream cache only. Untouched
+        // capacity is a miss even though the Arena has reserved it already.
+        return static_cast<Block*>(nullptr);
       };
       auto* block = plan->small(bytes, lifetime) ? available(small) : nullptr;
       if (!block) block = available(general);
       if (block) {
+        // A single ready extent needs neither a service-stream fence nor
+        // a dependency event. A composite claim can include pending lanes.
+        if (ready) *ready = !block->lane && block->size >= size;
         // An exact hit on the same lane has no split, wait or owner
         // transition. Its index removal and activation are one operation.
         if (block->size == size && block->lane && block->primary == stream &&
@@ -285,6 +301,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                 });
             lock.lock();
           }
+          if (page && !high && !capture && &block->region == &general)
+            align_front(selected, size, page);
           auto& result = commit(selected, size, high, stream);
           activate(result, shared, bytes);
           return result.ptr;
@@ -397,11 +415,16 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     adopt(block, stream);
   }
 
-  void release(std::byte* ptr, bool shared) {
+  void release(std::byte* ptr, bool shared, bool ready = false) {
     std::unique_lock<std::mutex> lock(mutex);
     auto& block = find(ptr);
     if (block.shared != shared)
       throw std::invalid_argument("allocation has a shared owner");
+    if (ready && !block.handoffs && block.readers.empty() &&
+        block.primary == backing->stream()) {
+      drop(block);
+      block.primary = {};
+    }
     block.live = false;
     usage.requested_bytes -= block.requested;
     usage.active_bytes -= block.size;
@@ -648,13 +671,13 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       detail::Check(runtime::StreamSynchronize(backing->stream()),
                     "drain arena backing");
       release_state = Release::Uncertain;
-      auto status = caps.async_allocation
-                        ? runtime::FreeAsync(arena, backing->stream())
-                        : runtime::Free(arena);
+      auto status = async_reservation()
+                        ? runtime::NativeFreeAsync(arena, backing->stream())
+                        : runtime::NativeFree(arena);
       if (status != runtime::kSuccess) throw FailedCheckpoint{status};
       release_state = Release::Submitted;
     }
-    if (caps.async_allocation)
+    if (async_reservation())
       detail::Check(runtime::StreamSynchronize(backing->stream()),
                     "confirm arena release");
     arena = nullptr;
@@ -704,6 +727,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   detail::ArenaReservation<Cache> reservation;
   const Device device_;
   const detail::PoolLayout layout;
+  std::size_t page = 0;
   std::unique_ptr<ReusableMemoryPool> backing;
   detail::StreamDependencies dependencies;
   runtime::ExtensionCapabilities caps;
@@ -725,7 +749,7 @@ MultiStreamMemoryPool::State::State(Device device, MemoryPoolOptions options) {
 }
 
 MultiStreamMemoryPool::MultiStreamMemoryPool(Device device)
-    : MultiStreamMemoryPool(device, MemoryPoolOptions{}) {}
+    : MultiStreamMemoryPool(device, detail::DefaultMemoryOptions()) {}
 
 MultiStreamMemoryPool::MultiStreamMemoryPool(Device device,
                                              MemoryPoolOptions options)
@@ -734,26 +758,57 @@ MultiStreamMemoryPool::MultiStreamMemoryPool(Device device,
 MultiStreamMemoryPool::MultiStreamMemoryPool(std::unique_ptr<State> state)
     : state_(std::move(state)) {}
 
-std::unique_ptr<MultiStreamMemoryPool> MultiStreamMemoryPool::existing_(
-    Device d, void* key, bool identified, Stream stream) {
-  auto cache =
-      detail::ArenaReservation<State::Cache>::existing(d, key, identified);
-  if (!cache) return {};
-  auto state = std::make_unique<State>();
-  if (stream) state->owned.push_back(stream);
-  state->cache = std::move(cache);
-  return std::unique_ptr<MultiStreamMemoryPool>(
-      new MultiStreamMemoryPool(std::move(state)));
+std::unique_ptr<MultiStreamMemoryPool> MultiStreamMemoryPool::client_(
+    Device d, void* key, Stream stream, std::optional<std::size_t> alignment) {
+  std::unique_ptr<MultiStreamMemoryPool> client;
+  if (d.type() == Device::Type::kCpu) {
+    // Host memory is not subject to the accelerator reservation policy.
+    auto state = std::make_unique<State>();
+    state->cache = detail::ArenaReservation<State::Cache>::existing(d, key);
+    if (!state->cache) return {};
+    client.reset(new MultiStreamMemoryPool(std::move(state)));
+  } else {
+    auto options = detail::DefaultMemoryOptions();
+    options.policy = MemoryPoolPolicy::Arena;
+    options.alignment_bytes = alignment;
+    client = std::make_unique<MultiStreamMemoryPool>(d, options);
+  }
+  if (client->state_->cache->context.context != key)
+    throw std::runtime_error("pool stream context changed");
+  if (alignment && *alignment != client->alignment_bytes())
+    throw std::invalid_argument("conflicting shared arena alignment");
+  if (stream) client->state_->owned.push_back(stream);
+  return client;
+}
+
+void* MultiStreamMemoryPool::context_() const {
+  return state_->cache->context.context;
+}
+
+runtime::Stream MultiStreamMemoryPool::service_stream_() const {
+  return state_->cache->backing->stream();
+}
+
+// A raw client owns its stream and may destroy it immediately after FreeAsync.
+// Transfer the dependency to the pool stream before publishing the slice.
+void MultiStreamMemoryPool::validate_client_stream_(Stream stream) const {
+  if (stream) state_->cache->validate(stream);
+}
+void MultiStreamMemoryPool::order_(Stream stream, bool returning) {
+  auto& c = *state_->cache;
+  const auto service = service_stream_();
+  detail::OrderAfter(returning ? service : stream, returning ? stream : service,
+                     c.caps.stream_query, &c.dependencies.events);
 }
 
 std::byte* MultiStreamMemoryPool::borrow_(std::size_t bytes, Stream s,
-                                          bool capture) {
+                                          bool capture, bool* ready) {
   return state_->cache->checkout(bytes, s, true, AllocationLifetime::Temporary,
-                                 capture);
+                                 capture, ready);
 }
 
-void MultiStreamMemoryPool::return_slice_(void* ptr) noexcept {
-  state_->cache->release(static_cast<std::byte*>(ptr), true);
+void MultiStreamMemoryPool::return_slice_(void* ptr, bool ready) noexcept {
+  state_->cache->release(static_cast<std::byte*>(ptr), true, ready);
 }
 
 void MultiStreamMemoryPool::close_client_() noexcept {

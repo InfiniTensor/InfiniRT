@@ -89,6 +89,7 @@ runtime::Error MallocHost(void** ptr, std::size_t size);
 runtime::Error MallocAsync(void** ptr, std::size_t size, runtime::Stream stream);
 runtime::Error Free(void* ptr);
 runtime::Error FreeHost(void* ptr);
+runtime::Error ReleaseMemoryPool();
 runtime::Error FreeAsync(void* ptr, runtime::Stream stream);
 runtime::Error MemGetInfo(std::size_t* free, std::size_t* total);
 runtime::Error Memcpy(void* dst, const void* src, std::size_t count,
@@ -99,6 +100,29 @@ runtime::Error Memset(void* ptr, int value, std::size_t count);
 runtime::Error MemsetAsync(void* ptr, int value, std::size_t count,
                            runtime::Stream stream);
 ```
+
+Device allocations use the [shared Arena](managed.md#choosing-an-allocation-policy)
+by default. `MemGetInfo` reports SDK free memory, which excludes the entire
+reservation. Use `MultiStreamMemoryPool(device).stats()` to inspect free
+space inside an existing Arena. Return pointers through the API that
+allocated them, on the same device and native context. Never pass a slice
+to the vendor's free function.
+
+`Malloc` returns ready storage. `Free` synchronizes the device because a raw
+pointer carries no record of its users. `MallocAsync` orders reuse on the
+supplied stream. Join all other users onto the release stream before calling
+`FreeAsync`. The pool transfers the dependency to its own stream before
+returning the slice. These operations work on pooled backends with stream
+ordering even when the SDK has no native asynchronous allocator. Native
+capability flags still describe the SDK. Keep raw allocation and release
+outside graph capture. Use prewarmed Legacy pin leases for captured addresses.
+
+The runtime keeps a client between raw calls so that returning the last
+pointer does not trigger another reservation on the next allocation.
+Release all pointers, finish queued work and call `ReleaseMemoryPool()`
+before tearing down a user context. It rejects a busy client. Other pool
+handles and graph leases retain the reservation until their last release.
+Release those owners before destroying their context as well.
 
 Not every backend supports every optional operation. Unsupported operations
 return a non-success status. See [Backends](../backends.md).

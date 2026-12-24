@@ -99,7 +99,7 @@ Error EventDestroy(Event event) {
   return status;
 }
 
-Error Free(void* ptr) {
+Error NativeFree(void* ptr) {
 #ifdef WITH_CPU
   if (runtime_device_type() == Device::Type::kCpu)
     return static_cast<Error>(Runtime<Device::Type::kCpu>::Free(ptr));
@@ -109,7 +109,7 @@ Error Free(void* ptr) {
   return status;
 }
 
-Error FreeAsync(void* ptr, Stream stream) {
+Error NativeFreeAsync(void* ptr, Stream stream) {
 #ifdef WITH_CPU
   if (runtime_device_type() == Device::Type::kCpu)
     return static_cast<Error>(Runtime<Device::Type::kCpu>::FreeAsync(

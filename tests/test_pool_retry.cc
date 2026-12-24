@@ -135,7 +135,7 @@ Error StreamSynchronize(Stream stream) {
   return cudaStreamSynchronize(stream);
 }
 
-Error Free(void* ptr) {
+Error NativeFree(void* ptr) {
   if (ptr && ptr == watched_direct) {
     if (++direct_calls != 1) std::abort();
     const auto status = cudaFree(ptr);
@@ -150,7 +150,7 @@ Error PeekAtLastError() {
                                  : cudaPeekAtLastError();
 }
 
-Error FreeAsync(void* ptr, Stream stream) {
+Error NativeFreeAsync(void* ptr, Stream stream) {
   if (pause_free) pause_free->wait();
   ++free_calls;
   // The pool sees exactly the same error on either side of the native call.
@@ -161,7 +161,7 @@ Error FreeAsync(void* ptr, Stream stream) {
   return mode == Fault::After ? cudaErrorInvalidValue : status;
 }
 
-Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
+Error NativeMallocAsync(void** ptr, std::size_t size, Stream stream) {
   if (pause_alloc) pause_alloc->wait();
   if (++allocations == 1 || std::exchange(fail_growth, false)) {
     *ptr = nullptr;
@@ -196,7 +196,7 @@ using namespace infini::rt;
 // in the same live pool is stalled at an SDK entry point.
 bool observe_during_sdk(Device gpu, runtime::Stream stream, bool trim,
                         bool query) {
-  ReusableMemoryPool pool(gpu);
+  ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   CompletionQueue queue({gpu, stream, 1});
   auto* live = pool.allocate(4096);
   pool.begin_pin_mode();
@@ -625,7 +625,7 @@ bool retry_client(Device gpu, runtime::Stream consumer) {
 }
 
 bool dynamic_legacy(Device gpu) {
-  ReusableMemoryPool pool(gpu);
+  ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   auto* weights = pool.allocate(4 << 20);
   const int start = allocations, released = frees;
   for (int dir : {0, 1, -1}) {
@@ -656,7 +656,7 @@ bool test_free(Device device, Retire retire, std::size_t bytes) {
         if constexpr (std::is_same_v<Pool, MultiStreamMemoryPool>)
           return Pool(device, {MemoryPoolPolicy::OnDemand});
         else
-          return Pool(device);
+          return Pool(device, MemoryPoolPolicy::OnDemand);
       }();
       ptr = retire(pool);
       fault = mode;
@@ -688,7 +688,7 @@ int main() {
   Device gpu{Device::Type::kNvidia, 0};
   if (int status = test::ProbeDevices(gpu.type())) return status;
   DeviceGuard guard(gpu.type(), 0, true);
-  ReusableMemoryPool pool(gpu);
+  ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   runtime::Stream consumer{};
   if (cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking) !=
       cudaSuccess)

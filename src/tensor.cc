@@ -9,6 +9,8 @@
 
 #include "device_scope.h"
 #include "extension_capabilities.h"
+#include "memory_policy.h"
+#include "native_memory.h"
 #include "reclamation.h"
 
 namespace infini::rt {
@@ -95,6 +97,15 @@ struct DeviceAllocation : detail::ReadyStorage {
   Device device;
 
   static void release(DeviceAllocation* allocation) noexcept {
+    // Confirmed slices must be available to all clients, not stranded
+    // in a queue-local exact-size cache until the next drain.
+    if (allocation->address &&
+        detail::Reclaimer::Scope::completed(allocation->context) &&
+        detail::ReleaseCompletedStorage(allocation->context,
+                                        allocation->address)) {
+      delete allocation;
+      return;
+    }
     allocation->destroy = reclaim;
     if (!allocation->address || !detail::Reclaimer::Scope::cache(allocation))
       reclaim(allocation);
@@ -177,7 +188,8 @@ Storage Storage::allocate(Device d, Size n) {
   // Each checkout gets a fresh control block. A weak reference to a retired
   // allocation can never lock a subsequent tenant of the same address.
   DeviceAllocation* recycled = nullptr;
-  if (n && d.type() != Device::Type::kCpu)
+  if (n && d.type() != Device::Type::kCpu &&
+      detail::DefaultMemoryOptions().policy == MemoryPoolPolicy::Direct)
     recycled = static_cast<DeviceAllocation*>(
         detail::Reclaimer::take(runtime::AllocationContext(d), n));
   std::shared_ptr<DeviceAllocation> allocation(

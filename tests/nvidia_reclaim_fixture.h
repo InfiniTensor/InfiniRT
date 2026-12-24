@@ -100,7 +100,7 @@ Error EventRecord(Event event, Stream stream) {
 }
 
 // An expired weak_ptr alone cannot detect a leaked backing allocation.
-Error Free(void* ptr) {
+Error NativeFree(void* ptr) {
   bool tracked = ptr == allocation.load();
   if (tracked) freeing = true;
   auto result = cudaFree(ptr);
@@ -117,7 +117,7 @@ Error Free(void* ptr) {
   return result;
 }
 
-Error FreeAsync(void* ptr, Stream stream) {
+Error NativeFreeAsync(void* ptr, Stream stream) {
   bool tracked = ptr == allocation.load();
   auto result = cudaFreeAsync(ptr, stream);
   if (tracked && result == cudaSuccess) ++frees;

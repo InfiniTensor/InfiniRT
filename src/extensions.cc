@@ -201,6 +201,31 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   return result;
 }
 
+std::size_t PreferredAllocationGranularity(
+    [[maybe_unused]] Device device) noexcept {
+#if defined(WITH_ASCEND) &&   \
+    (ACL_MAJOR_VERSION > 1 || \
+     (ACL_MAJOR_VERSION == 1 && ACL_MINOR_VERSION >= 17))
+  if (device.type() == Type::kAscend) {
+    static auto query =
+        reinterpret_cast<decltype(&aclrtMemGetAllocationGranularity)>(
+            dlsym(RTLD_DEFAULT, "aclrtMemGetAllocationGranularity"));
+    if (!query) return 0;
+    aclrtPhysicalMemProp prop{};
+    prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+    prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+    prop.memAttr = ACL_HBM_MEM_HUGE;
+    prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device.index();
+    std::size_t bytes = 0;
+    if (query(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &bytes) ==
+        ACL_SUCCESS)
+      return bytes;
+  }
+#endif
+  return 0;
+}
+
 GraphContext AllocationContext(Device device) noexcept {
   GraphContext result;
   result.device = device;

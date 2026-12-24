@@ -101,7 +101,7 @@ bool Reclaimer::Scope::cache(ReadyStorage* node) noexcept {
   auto* q = active_;
   // An opaque owner can indirectly drop storage on a peer device. Retire it
   // on its original device without linking a queue into a second index.
-  if (node->context.device != q->device_)
+  if (!completed(node->context))
     return defer(node, node->context.device, node->capacity);
   auto& index = storage_index(q->device_);
   std::lock_guard<std::mutex> lock(index.mutex);
