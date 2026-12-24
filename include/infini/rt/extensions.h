@@ -23,8 +23,10 @@ struct ExtensionCapabilities {
 };
 ExtensionCapabilities GetExtensionCapabilities();
 
-// Detach the idle runtime allocation client for this context before teardown.
-// Live allocations reject the request. Other Arena clients keep their leases.
+// Maintenance point before context teardown. Retry deferred Storage releases
+// in this context first (may synchronize the device), then detach the idle
+// raw client. Live pointers prevent detachment but do not undo successful
+// retries. Other Arena clients keep their leases.
 Error ReleaseMemoryPool();
 
 struct GraphContext {

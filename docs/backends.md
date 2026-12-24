@@ -18,6 +18,7 @@ backend.
 | Cambricon | `WITH_CAMBRICON` | Requires `NEUWARE_HOME`. |
 | Ascend | `WITH_ASCEND` | Requires Ascend toolkit. |
 | T-Head | `WITH_THEAD` | Requires T-Head toolkit. |
+| Kunlun | `WITH_KUNLUN` | Set `KUNLUN_HOME` to the XPU SDK root with XRE and XTDK headers. |
 
 Only one accelerator backend can be enabled at a time. CPU can be enabled
 together with the selected accelerator backend.
@@ -28,28 +29,36 @@ All enabled runtime backends provide the core device and memory entry points
 needed by the dispatching runtime API. Optional operations may return an error
 status on backends that do not support them.
 
-Current backend capabilities are:
+All listed backends support host allocation. **Native async allocation**
+describes the SDK's stream-ordered allocator. **Pool reuse** describes
+InfiniRT ordering subsequent uses of an existing slice with stream events.
+A pool can acquire a backing segment synchronously and still order reuse
+across streams. Check `capabilities(device)` and each operation's status.
 
-| Backend | Async memcpy | Host memory | Async memory | Memory info | Async memset | Events | Graph capture |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| CPU | No | Yes | No | Yes | No | Yes | No |
-| NVIDIA | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Iluvatar | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| MetaX | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Mars | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Moore | Yes | Yes | No | Yes | Yes | Yes | Yes |
-| Hygon | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Cambricon | Yes | Yes | Yes (device pool) | Yes | Yes | Yes | Yes |
-| Ascend | Yes | Yes | No | Yes | Yes | Yes | Yes* |
-| T-Head | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Kunlun | Yes | Yes | No | No | No | Yes (no timing) | No |
+| Backend | Native async allocation | Pool reuse | Default device memory | Memory info | Device fence | Async copy / fill | Events | Graph capture |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CPU | No | Synchronous | Host | Linux procfs | Yes | No / No | Inline | No |
+| NVIDIA | Device dependent | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| Iluvatar | Yes | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| MetaX | Device dependent | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| Mars | Yes | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| Moore | No | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| Hygon | Device dependent | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| Cambricon | Device dependent | With CNDrv | Arena with CNDrv | Yes | Yes | Yes / Yes | Yes | Yes |
+| Ascend | No | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes* |
+| T-Head | Yes | Yes | Arena | Yes | Yes | Yes / Yes | Yes | Yes |
+| Kunlun | No | Explicit streams | Direct | No | No | Yes / No | No timing | No |
 
-CPU memory information requires Linux procfs. CPU events complete inline.
-Kunlun falls back to synchronous allocation and fill, and its free operation
-waits on the supplied stream. It does not provide a device-wide fence.
+The defaults assume a compatible SDK and no environment overrides. When
+a required context query is unavailable, implicit allocations use Direct.
+On Iluvatar, Mars, Moore and T-Head, all clients on one device must use
+one compatible context. The runtime can size the Arena from `MemGetInfo`
+on those backends. See [allocation identity and policy](api/backend_extensions.md#allocation-identity-and-policy).
 
-Treat a non-`kSuccess` status as the portable way to detect unsupported
-operations.
+Kunlun implements `MallocAsync` and `MemsetAsync` synchronously.
+`FreeAsync` waits on the supplied stream. Join all users before calling
+`Free` or dropping the last ordinary Storage owner. For explicit stream
+pools, select OnDemand or supply an Arena capacity with zero reserve.
 
 \* Ascend Graph capture and replay require the runtime `aclmdlRI*` symbols
 (`aclmdlRICaptureBegin`, `aclmdlRICaptureGetInfo`, `aclmdlRICaptureEnd`,

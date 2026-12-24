@@ -53,6 +53,9 @@ struct Runtime<Device::Type::kKunlun>
   // `xpu_wait()` fences the default stream only (verified on the P800,
   // PR #57), so no whole-device contract can be honored here.
   static constexpr bool kDeviceSynchronizeSupported = false;
+  static constexpr bool kMemoryInfoSupported = false;
+  static constexpr bool kDeviceScopedAllocations = true;
+  static constexpr Error kUnsupportedMemoryPolicy = XPUERR_NOSUPPORT;
 
   static Error DeviceSynchronize() {
     // XRE has no whole-device synchronize: `xpu_wait()` waits ONLY on the

@@ -40,6 +40,26 @@ struct Runtime;
 /// Every Runtime must provide `static constexpr Device::Type kDeviceType`.
 template <typename Derived>
 struct RuntimeBase {
+  // Pooling by ordinal is opt-in. An unavailable context driver must
+  // never silently collapse separate user contexts into one arena.
+  static constexpr bool kDeviceScopedAllocations = false;
+  static constexpr bool kDeviceSynchronizeSupported = true;
+  static constexpr bool kMemoryInfoSupported = true;
+  static constexpr int kUnsupportedMemoryPolicy = 1;
+  // Status for an exhausted RT-managed budget. Actual SDK errors always
+  // pass through unchanged, including on backends with no OOM classifier.
+  static constexpr int kErrorMemoryAllocation = 2;
+  // Minimum base alignment guaranteed for every native device allocation.
+  static constexpr std::size_t kAllocationAlignment = 1;
+
+  // Optional whole-page backing. Ordinary allocations and explicit
+  // capacities keep their original size and native allocation policy.
+  static std::size_t LinearAllocationGranularity(int) noexcept { return 0; }
+  template <class Allocate>
+  static auto MallocLinear(void** ptr, std::size_t bytes, Allocate allocate) {
+    return allocate(ptr, bytes);
+  }
+
   static constexpr bool Validate() {
     static_assert(
         std::is_same_v<std::remove_cv_t<decltype(Derived::kDeviceType)>,

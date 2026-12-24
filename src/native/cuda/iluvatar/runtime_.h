@@ -29,6 +29,7 @@ struct Runtime<Device::Type::kIluvatar>
   using StreamCaptureMode = cudaStreamCaptureMode;
 
   static constexpr Device::Type kDeviceType = Device::Type::kIluvatar;
+  static constexpr bool kDeviceScopedAllocations = true;
 
   static constexpr Error kSuccess = cudaSuccess;
 

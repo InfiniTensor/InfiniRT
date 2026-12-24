@@ -35,6 +35,7 @@ struct Runtime<Device::Type::kHygon>
   static constexpr Device::Type kDeviceType = Device::Type::kHygon;
 
   static constexpr Error kSuccess = cudaSuccess;
+  static constexpr Error kErrorMemoryAllocation = cudaErrorMemoryAllocation;
 
   static constexpr Error kEventNotReady = cudaErrorNotReady;
 
@@ -200,7 +201,7 @@ struct Runtime<Device::Type::kHygon>
   static Error AllocationPendingError() { return cudaPeekAtLastError(); }
 
   static bool AllocationIsOOM(Error error) {
-    return error == cudaErrorMemoryAllocation;
+    return error == kErrorMemoryAllocation;
   }
 
   static Error PrepareAllocationRetry(Error error) {

@@ -14,6 +14,7 @@
 #include <future>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -29,6 +30,9 @@ bool correct_backend = false;
 bool inject = false, fail_get = false, fail_set = false;
 int frees = 0;
 int free_calls = 0;
+bool bounded = false;
+void* held_segment = nullptr;
+cudaError_t forced_error = cudaSuccess;
 enum class Fault { None, Pending, Before, After };
 Fault fault = Fault::None;
 bool fail_registration = false;
@@ -151,6 +155,8 @@ Error PeekAtLastError() {
 }
 
 Error NativeFreeAsync(void* ptr, Stream stream) {
+  if (bounded && (!ptr || ptr != std::exchange(held_segment, nullptr)))
+    std::abort();
   if (pause_free) pause_free->wait();
   ++free_calls;
   // The pool sees exactly the same error on either side of the native call.
@@ -162,6 +168,15 @@ Error NativeFreeAsync(void* ptr, Stream stream) {
 }
 
 Error NativeMallocAsync(void** ptr, std::size_t size, Stream stream) {
+  if (bounded) {
+    ++allocations;
+    *ptr = nullptr;
+    if (forced_error != cudaSuccess) return forced_error;
+    if (held_segment) return cudaErrorMemoryAllocation;
+    const auto status = cudaMallocAsync(ptr, size, stream);
+    if (status == cudaSuccess) held_segment = *ptr;
+    return status;
+  }
   if (pause_alloc) pause_alloc->wait();
   if (++allocations == 1 || std::exchange(fail_growth, false)) {
     *ptr = nullptr;
@@ -624,6 +639,61 @@ bool retry_client(Device gpu, runtime::Stream consumer) {
   return true;
 }
 
+// Run in a fresh process with the OnDemand policy. The SDK can hold
+// exactly one segment, so growth requires a real eviction and one retry.
+bool bounded_growth(Device gpu, runtime::Stream stream) {
+  bounded = true;
+  constexpr std::size_t initial = 512 << 10, grown = 768 << 10;
+  enum class Return { Sync, Async, Storage, Split };
+  for (auto path : {Return::Sync, Return::Async, Return::Storage,
+                    Return::Split}) {
+    const int start = allocations, retired = frees;
+    void* p = nullptr;
+    if (path == Return::Storage) {
+      auto storage = Storage::allocate(gpu, initial);
+      if (!storage.data()) return false;
+    } else {
+      if (runtime::Malloc(&p, initial) != runtime::kSuccess) return false;
+      if (path == Return::Async) {
+        if (runtime::MemsetAsync(p, 17, initial, stream) != runtime::kSuccess ||
+            runtime::FreeAsync(p, stream) != runtime::kSuccess)
+          return false;
+      } else if (runtime::Free(p) != runtime::kSuccess) {
+        return false;
+      }
+    }
+    if (allocations != start + 1 || frees != retired) return false;
+    if (path == Return::Split) {
+      void *left = nullptr, *right = nullptr;
+      if (runtime::Malloc(&left, initial / 2) != runtime::kSuccess ||
+          runtime::Malloc(&right, initial / 2) != runtime::kSuccess ||
+          runtime::Free(left) != runtime::kSuccess ||
+          runtime::Malloc(&p, grown) != cudaErrorMemoryAllocation || p ||
+          frees != retired || allocations != start + 3 ||
+          runtime::Memset(right, 37, initial / 2) != runtime::kSuccess ||
+          runtime::Free(right) != runtime::kSuccess)
+        return false;
+    }
+    const int before = allocations;
+    if (runtime::Malloc(&p, grown) != runtime::kSuccess || !p ||
+        allocations != before + 2 || frees != retired + 1 ||
+        runtime::Free(p) != runtime::kSuccess ||
+        runtime::ReleaseMemoryPool() != runtime::kSuccess || held_segment ||
+        frees != retired + 2)
+      return false;
+  }
+  for (auto error : {cudaErrorMemoryAllocation, cudaErrorUnknown}) {
+    forced_error = error;
+    void* p = nullptr;
+    const int before = allocations;
+    if (runtime::Malloc(&p, initial) != error || p ||
+        allocations != before + (error == cudaErrorMemoryAllocation ? 2 : 1) ||
+        runtime::ReleaseMemoryPool() != runtime::kSuccess)
+      return false;
+  }
+  return true;
+}
+
 bool dynamic_legacy(Device gpu) {
   ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   auto* weights = pool.allocate(4 << 20);
@@ -683,11 +753,19 @@ bool test_free(Device device, Retire retire, std::size_t bytes) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   using namespace infini::rt;
   Device gpu{Device::Type::kNvidia, 0};
   if (int status = test::ProbeDevices(gpu.type())) return status;
   DeviceGuard guard(gpu.type(), 0, true);
+  if (argc == 2 && std::string_view(argv[1]) == "--on-demand-grow") {
+    if (!runtime::GetExtensionCapabilities().async_allocation) return 77;
+    runtime::Stream stream{};
+    if (runtime::StreamCreate(&stream) != runtime::kSuccess) return 1;
+    const bool passed = bounded_growth(gpu, stream);
+    return runtime::StreamDestroy(stream) == runtime::kSuccess && passed ? 0
+                                                                        : 1;
+  }
   ReusableMemoryPool pool(gpu, MemoryPoolPolicy::OnDemand);
   runtime::Stream consumer{};
   if (cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking) !=

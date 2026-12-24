@@ -46,8 +46,16 @@ namespace r = infini::rt::runtime;
 #define OK(x) CHECK((x) == r::kSuccess)
 
 constexpr int num_threads = 4, repeats = 1024;
-std::atomic<int> done{0}, ready{0};
+std::atomic<int> done{0}, allocated{0}, ready{0};
 std::atomic<bool> failed{false};
+bool rendezvous(std::atomic<int>& arrived) {
+  ++arrived;
+  while (arrived.load() < num_threads) {
+    if (failed.load()) return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
 #define THREAD_OK(x)                                                           \
   do {                                                                         \
     auto code = (x);                                                           \
@@ -76,6 +84,10 @@ void run(int id, int cards) {
   std::array<unsigned char, 65536> out{};
   THREAD_OK(r::Malloc(&src, out.size()));
   THREAD_OK(r::Malloc(&dst, out.size()));
+  // DTK rejects the first native reservation on another device during
+  // capture (900), even with thread-local capture. Race cold allocations
+  // across all devices, then race capture across the same workers.
+  if (!rendezvous(allocated)) return;
   THREAD_OK(r::StreamBeginCapture(
       b, r::StreamCaptureMode::kStreamCaptureModeThreadLocal));
   THREAD_OK(r::MemcpyAsync(dst, src, out.size(), r::kMemcpyDeviceToDevice, b));
@@ -85,11 +97,7 @@ void run(int id, int cards) {
   THREAD_OK(r::GraphInstantiate(&exec, end.graph));
   // Synchronous D2H uses the legacy default stream and would invalidate
   // another thread's capture on a blocking stream (DTK status 906).
-  ++ready;
-  while (ready.load() < num_threads) {
-    if (failed.load()) return;
-    std::this_thread::yield();
-  }
+  if (!rendezvous(ready)) return;
   // Keep a separate D2D snapshot after each launch. Checking only dst
   // after synchronization would miss stale intermediate results.
   constexpr int batch = 32;

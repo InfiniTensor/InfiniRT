@@ -58,7 +58,35 @@ function(add_infini_rt_backend_graph_test backend device_type)
 endfunction()
 
 add_infini_rt_test(test_smoke test_smoke.cc)
+# Includes standalone device backends without a graph or a device fence.
+add_infini_rt_mixed_test(test_memory_defaults)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(test_memory_defaults PROPERTIES ENABLE_EXPORTS ON)
+endif()
 add_infini_rt_test(test_completion_batches test_completion_batches.cc)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (WITH_CPU OR WITH_NVIDIA))
+    # Interpose the SDK boundaries in the shared library.
+    add_executable(test_storage_retirement test_storage_retirement.cc)
+    target_link_libraries(test_storage_retirement PRIVATE infinirt)
+    set_target_properties(test_storage_retirement PROPERTIES ENABLE_EXPORTS ON)
+    if(WITH_CPU)
+        add_test(NAME test_storage_retirement_host
+                 COMMAND test_storage_retirement --host)
+    endif()
+    if(WITH_NVIDIA)
+        if(TARGET CUDA::cuda_driver)
+            target_link_libraries(test_storage_retirement PRIVATE CUDA::cuda_driver)
+            target_compile_definitions(test_storage_retirement PRIVATE INFINI_RT_TEST_CUDA_DRIVER=1)
+        endif()
+        foreach(policy direct arena on_demand)
+            add_test(NAME test_storage_retirement_${policy}
+                     COMMAND test_storage_retirement ${policy})
+            set_tests_properties(test_storage_retirement_${policy} PROPERTIES
+                TIMEOUT 60 SKIP_RETURN_CODE 77
+                ENVIRONMENT "INFINIRT_MEMORY_POLICY=${policy};INFINIRT_ARENA_BYTES=1048576")
+        endforeach()
+    endif()
+endif()
 if(WITH_CPU)
     add_infini_rt_mixed_test(test_managed)
 endif()
@@ -160,6 +188,9 @@ if(WITH_NVIDIA)
             target_compile_definitions(test_pool_retry PRIVATE INFINI_RT_TEST_CUDA_DRIVER=1)
         endif()
         set_tests_properties(test_pool_retry PROPERTIES TIMEOUT 60)
+        add_test(NAME test_on_demand_growth COMMAND test_pool_retry --on-demand-grow)
+        set_tests_properties(test_on_demand_growth PROPERTIES TIMEOUT 60
+            SKIP_RETURN_CODE 77 ENVIRONMENT "INFINIRT_MEMORY_POLICY=on_demand")
         set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
     endif()
     add_infini_rt_device_test(test_reusable_memory_pool_capture

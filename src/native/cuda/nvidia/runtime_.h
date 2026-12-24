@@ -31,6 +31,8 @@ struct Runtime<Device::Type::kNvidia>
   static constexpr Device::Type kDeviceType = Device::Type::kNvidia;
 
   static constexpr Error kSuccess = cudaSuccess;
+  static constexpr Error kErrorMemoryAllocation = cudaErrorMemoryAllocation;
+  static constexpr std::size_t kAllocationAlignment = 256;
 
   static constexpr Error kEventNotReady = cudaErrorNotReady;
 
@@ -58,7 +60,7 @@ struct Runtime<Device::Type::kNvidia>
   static Error AllocationPendingError() { return cudaPeekAtLastError(); }
 
   static bool AllocationIsOOM(Error status) {
-    return status == cudaErrorMemoryAllocation;
+    return status == kErrorMemoryAllocation;
   }
 
   static Error PrepareAllocationRetry(Error status) {

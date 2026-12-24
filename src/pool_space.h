@@ -15,6 +15,7 @@
 
 #include "direct_allocation.h"
 #include "free_extents.h"
+#include "segment_provider.h"
 
 namespace infini::rt::detail {
 
@@ -39,6 +40,7 @@ struct PoolSpace {
     std::mutex order;
     std::size_t handoffs = 0;
     std::unique_ptr<DirectAllocation> direct;
+    NativeSegment segment;
     ExtentLink<Block> local, global;
 
     // Only the head of a multi-fragment free run carries its aggregate
@@ -337,7 +339,13 @@ struct PoolSpace {
       return *first;
     }
     auto& region = first->region;
-    auto* dest = retain(region, stream);
+    // Splitting on the producer's own stream needs a second reference
+    // to the existing lane, with no new hash lookup or lane construction.
+    auto* dest = first->lane && first->primary == stream ? first->lane : nullptr;
+    if (dest)
+      ++dest->owners;
+    else
+      dest = retain(region, stream);
     if (extra) {
       auto* edge = high ? first : last;
       auto offset = high ? extra : edge->size - extra;

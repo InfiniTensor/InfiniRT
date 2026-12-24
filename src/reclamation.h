@@ -86,6 +86,10 @@ class Reclaimer {
 
   // Take only an allocation whose final logical owner has gone away.
   static ReadyStorage* take(const runtime::GraphContext&, std::size_t) noexcept;
+  // Only pre-dispatch failures are eligible. Retry one snapshot, leaving
+  // any new failures for a later maintenance boundary in the same context.
+  static void postpone(ReadyStorage*) noexcept;
+  static runtime::Error retry_storage();
 
   class Scope {
    public:

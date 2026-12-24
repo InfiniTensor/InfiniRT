@@ -1,4 +1,4 @@
-# Stream, event and graph backend capabilities
+# Memory, stream, event and graph backend capabilities
 
 Use `infini::rt::capabilities(device)` for the original device-level checks.
 After selecting a device, call `infini::rt::runtime::GetExtensionCapabilities()`
@@ -21,7 +21,7 @@ device-level `status` for errors when probing device attributes.
 | Stream completion, ID, capture state and thread error queries | Yes | Yes | Yes | Yes |
 | Active context and stream owner comparison | Both | Both with CNDrv | Active only | Both with driver |
 | Host allocation | Yes | Yes | Yes | Yes |
-| Stream-ordered allocation | Device pool | Device pool | Unsupported | Device pool |
+| Native stream-ordered allocation | Device pool | Device pool | Unsupported | Device pool |
 | Create event with native flags, timing and cross-stream wait | Yes | Yes | Yes | Yes |
 | External record/wait nodes with nonzero flags | Yes | Yes | Unsupported | Yes |
 | Capture, instantiate, replay and destroy | Yes | Yes | Yes | Yes |
@@ -30,9 +30,65 @@ device-level `status` for errors when probing device attributes.
 
 The table describes the tested configurations. It makes no claim about
 an untested SDK or a different board. In particular, the experimental CANN
-pool calls returned 207000 on 910B2C. InfiniRT does not emulate async memory
-with synchronous allocations. The other backends expose whole-graph updates,
-which have different semantics from updating a group of captured tasks.
+pool calls returned 207000 on 910B2C. Ascend can still use stream-ordered
+pool slices backed by synchronous SDK allocations. The other backends in
+the table expose whole-graph updates, which have different semantics from
+updating a group of captured tasks.
+
+## Allocation identity and policy
+
+The [backend table](../backends.md#runtime-api-support) distinguishes SDK
+allocation from pool reuse. The `async_allocation` flag reports the SDK
+capability. It does not predict whether a pooled `MallocAsync` will succeed.
+
+An accelerator Arena normally uses the device and current native context
+as its key. A driver with only a current-context query leaves stream
+ownership checks to the caller. On Iluvatar, Mars, Moore, T-Head and
+Kunlun, allocation identity is the device type and ordinal. Use one
+compatible context per device across every thread, plugin and borrowed
+stream sharing this runtime. This convention gives no additional guarantee
+about `CurrentGraphContext` or graph capture. A failed context query on a
+context-aware backend cannot switch an existing allocation to a device key.
+
+On accelerators, implicit raw, Storage, Legacy and multi-stream allocations
+share a policy.
+The default accelerator Arena needs a stable identity, a device-wide wait
+for synchronous raw frees and a memory query for automatic sizing.
+When a capability is absent the default is Direct. Explicitly selecting
+`INFINIRT_MEMORY_POLICY=arena` or `on_demand` requires a device-wide wait
+even with `INFINIRT_ARENA_BYTES` set. If the chosen allocator fails,
+the raw API preserves the SDK error and keeps the selected policy.
+
+An explicitly constructed stream pool can use a narrower wait when callers
+account for every user. On Kunlun, pass `MemoryPoolPolicy::OnDemand` or use
+`MemoryPoolOptions` with a positive `capacity_bytes` and zero `reserve_bytes`.
+See [choosing an allocation policy](managed.md#choosing-an-allocation-policy)
+for stream ownership and the shared budget.
+
+### Adding an accelerator backend
+
+After registering the device and generated headers, declare the memory
+contract in the backend's `Runtime` specialization.
+
+1. Prefer an active-context query and, where available, a stream-owner
+   query. Wire these into `MemorySupport`, `AllocationContext` and the
+   extension queries in `src/extensions.cc`. Set `kDeviceScopedAllocations`
+   only when allocations on the device can share one address space under
+   the single-context contract. A missing driver symbol alone is insufficient.
+2. Set `kDeviceSynchronizeSupported` or `kMemoryInfoSupported` to false
+   when the corresponding SDK operation is unavailable. A default-stream
+   wait cannot implement a device fence. Set `kUnsupportedMemoryPolicy`
+   to the SDK's unsupported status where available. Report native async
+   allocation separately through `GetExtensionCapabilities`.
+3. Keep physical allocation and release paired. Optional
+   `LinearAllocationGranularity` and `MallocLinear` hooks apply to automatic
+   reservations and must preserve compatibility with native free. Enable
+   allocation retries only when the backend can attribute an out-of-memory
+   error to the current request.
+4. Run `test_memory_defaults` in the new build. It exercises raw allocation,
+   Legacy, Storage, a second pool and shutdown with no policy settings.
+   Verify the SDK's stream ordering and failure behavior separately on
+   hardware, including unsupported operations and non-memory errors.
 
 ## Streams and events
 

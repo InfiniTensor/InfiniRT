@@ -28,10 +28,25 @@ aclrtContext current() {
 }
 
 void check_placement(Device device) {
+  const auto granularity = r::Runtime<Device::Type::kAscend>::
+      LinearAllocationGranularity(device.index());
   const auto page = r::PreferredAllocationGranularity(device);
-  if (!page || (page & (page - 1))) return;
   ReusableMemoryPool client(device);
   MultiStreamMemoryPool arena(device);
+  const auto initial = arena.stats();
+  if (granularity && initial.device_reserved_bytes >= granularity &&
+      !std::getenv("INFINIRT_ARENA_BYTES"))
+    CHECK(initial.device_reserved_bytes % granularity == 0);
+  // Verify that the charged reservation maps the last usable byte too.
+  auto* whole = client.allocate(initial.capacity_bytes);
+  unsigned char value = 0x5a, readback = 0;
+  auto* end = whole + initial.capacity_bytes - 1;
+  OK(r::Memcpy(end, &value, 1, r::kMemcpyHostToDevice));
+  OK(r::Memcpy(&readback, end, 1, r::kMemcpyDeviceToHost));
+  CHECK(readback == value);
+  client.deallocate(whole);
+  arena.trim();
+  if (!page || (page & (page - 1))) return;
   const auto n = page / 2;
   if (n < arena.alignment_bytes() || page > arena.stats().capacity_bytes / 2)
     return;

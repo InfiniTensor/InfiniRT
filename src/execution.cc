@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <optional>
 #include <thread>
 
 #include "capture_scope.h"
@@ -83,10 +84,7 @@ Capabilities capabilities(Device device) {
   out.device_available = true;
   out.device_synchronize = r::IsDeviceSynchronizeSupported();
   out.events = true;
-  out.memory_info = type != Type::kKunlun;
-#ifdef _WIN32
-  if (type == Type::kCpu) out.memory_info = false;
-#endif
+  out.memory_info = r::MemorySupport(type).memory_info;
   const auto features = r::QueryExtensionCapabilities(&out.status);
   out.async_allocation = features.async_allocation;
   out.stream_priority = features.stream_priority;
@@ -247,118 +245,112 @@ struct CompletionQueue::State {
   }
 
   enum class Collection { Opportunistic, Poll, Capacity, Drain };
+  struct CollectionPass {
+    bool force;
+    std::exception_ptr failure;
+    bool prefix_complete = false;
+  };
+
+  std::optional<r::Error> finish_checkpoint(Completion::State& checkpoint,
+                                             bool block, bool prefix_complete) {
+    using Evidence = Completion::State::Evidence;
+    auto evidence = Evidence::Event;
+    if (&checkpoint == unrecorded && prefix_complete) {
+      evidence = Evidence::CompletedStream;
+    } else if (&checkpoint == unrecorded) {
+      detail::SdkPhase permit;
+      if (permit.active) {
+        record_submission();
+      } else if (BatchMarker::completed(ctx.stream, block)) {
+        // A throwing callback never exported this checkpoint. The stream
+        // boundary covers its prefix, not the unrecorded event.
+        evidence = Evidence::CompletedStream;
+      } else {
+        return std::nullopt;
+      }
+    }
+    return checkpoint.finish(block, true, evidence);
+  }
+
+  void scan(CollectionPass& pass, bool block) {
+    for (auto it = tracked.begin(); it != tracked.end();) {
+      auto* checkpoint = it->completion.state_.get();
+      bool confirmed = false;
+      try {
+        // After a failed wait, only poll independent checkpoints.
+        auto result = finish_checkpoint(*checkpoint, block && !pass.failure,
+                                        pass.prefix_complete);
+        if (!result) {
+          // Seal a failed submission even behind a pending event. Otherwise
+          // a FIFO wait may block on a marker placed after later work.
+          if (!pass.force && !unrecorded && !pass.failure) break;
+          ++it;
+          continue;
+        }
+        if (checkpoint == unrecorded) unrecorded = nullptr;
+        confirmed = true;
+        Check(*result, "destroy completion event");
+      } catch (...) {
+        if (!pass.failure) pass.failure = std::current_exception();
+        if (!confirmed) {
+          ++it;
+          continue;
+        }
+      }
+      // Even a destroy error consumes a confirmed event.
+      --count;
+      if (it->retirement) --retirements;
+      bytes -= it->bytes;
+      it = tracked.erase(it);
+    }
+  }
+
+  // Graph events and ordinary batches can precede each other and even
+  // depend on each other's deleters. Poll until blocking waits are safe.
+  void resolve_order(CollectionPass& pass) {
+    auto delay = std::chrono::microseconds(1);
+    scan(pass, false);
+    while (!pass.failure && !tracked.empty() && count > 1 &&
+           (retirements || !queue.empty())) {
+      if (!queue.empty()) {
+        try {
+          queue.collect_known(false, true);
+        } catch (...) {
+          pass.failure = std::current_exception();
+          scan(pass, false);
+          throw;
+        }
+      }
+      if (count <= 1) break;
+      // Neither prefix has a marker. A failed sync leaves both owners
+      // and the retry marker intact.
+      if (unrecorded && tracked.size() == 1 && queue.only_open(ctx.stream)) {
+        pass.prefix_complete = BatchMarker::completed(ctx.stream, true);
+        queue.confirm_open();
+        break;
+      }
+      std::this_thread::sleep_for(delay);
+      delay = std::min(delay * 2, std::chrono::microseconds(1000));
+      scan(pass, false);
+    }
+  }
+
   void collect(Collection mode) {
     const bool final = mode == Collection::Drain;
     const bool wait = final || mode == Collection::Capacity;
-    const bool force = mode != Collection::Opportunistic || queue.deferred();
+    CollectionPass pass{mode != Collection::Opportunistic || queue.deferred(),
+                        nullptr};
     detail::Reclaimer::Scope retire(reclaimer.get());
-    std::exception_ptr failure;
-    bool batch_failed = false;
-    bool prefix_complete = false;
-    auto scan = [&](bool block) {
-      for (auto it = tracked.begin(); it != tracked.end();) {
-        bool confirmed = false;
-        try {
-          auto* checkpoint = it->completion.state_.get();
-          using Evidence = Completion::State::Evidence;
-          auto evidence = Evidence::Event;
-          if (checkpoint == unrecorded && prefix_complete) {
-            evidence = Evidence::CompletedStream;
-          } else if (checkpoint == unrecorded) {
-            detail::SdkPhase permit;
-            if (permit.active) {
-              record_submission();
-            } else if (BatchMarker::completed(ctx.stream, block && !failure)) {
-              // A throwing callback never exported this checkpoint. The
-              // stream boundary covers its prefix, not the unrecorded event.
-              evidence = Evidence::CompletedStream;
-            } else {
-              ++it;
-              continue;
-            }
-          }
-          // A later item may need the caller to retry the failed wait.
-          // Still poll independent checkpoints after the first error.
-          auto result = checkpoint->finish(block && !failure, true, evidence);
-          if (!result) {
-            // A failed submission must be sealed before any new work,
-            // even behind a pending event. Otherwise FIFO waits can
-            // block on a marker recorded after a later submission.
-            if (!force && !wait && !unrecorded && !failure) break;
-            ++it;
-            continue;
-          }
-          // A destroy error still consumes the confirmed event.
-          if (checkpoint == unrecorded) unrecorded = nullptr;
-          confirmed = true;
-          Check(*result, "destroy completion event");
-        } catch (...) {
-          if (!failure) failure = std::current_exception();
-          if (!confirmed) {
-            ++it;
-            continue;
-          }
-        }
-        --count;
-        if (it->retirement) --retirements;
-        bytes -= it->bytes;
-        it = tracked.erase(it);
-      }
-    };
-    // A graph's event may precede any previously registered batch. Even
-    // if nothing is ready at entry, a later batch may need that graph's
-    // deleter to run before it can finish. Poll only while order is unknown.
-    // Once a single item or ordinary FIFO remains, use native blocking waits.
-    if (wait) {
-      auto delay = std::chrono::microseconds(1);
-      scan(false);
-      while (!failure && !tracked.empty() && count > 1 &&
-             (retirements || !queue.empty())) {
-        if (!queue.empty()) {
-          try {
-            queue.collect_known(false, true);
-          } catch (...) {
-            failure = std::current_exception();
-            batch_failed = true;
-            scan(false);
-            break;
-          }
-        }
-        if (count <= 1) break;
-        // Neither prefix has an event to poll. Once all independently
-        // observable work is gone, prove both prefixes on their stream.
-        // A failed sync leaves both owners and the retry marker intact.
-        if (unrecorded && tracked.size() == 1 && queue.only_open(ctx.stream)) {
-          prefix_complete = BatchMarker::completed(ctx.stream, true);
-          queue.confirm_open();
-          break;
-        }
-        std::this_thread::sleep_for(delay);
-        delay = std::min(delay * 2, std::chrono::microseconds(1000));
-        scan(false);
-      }
-    }
+    if (wait) resolve_order(pass);
     try {
-      // An unconfirmed checkpoint may need a ready batch's deleter, or
-      // vice versa. Harvest independent batches without blocking on error.
-      if (!batch_failed)
-        queue.collect_known(wait && !failure, force || failure);
+      queue.collect_known(wait && !pass.failure, pass.force || pass.failure);
     } catch (...) {
-      // Independent completions have their own events, including graphs
-      // whose last external handle has already been dropped.
-      if (!failure) failure = std::current_exception();
+      if (!pass.failure) pass.failure = std::current_exception();
     }
-    if (!wait || !failure) scan(wait);
-    // Capacity collection only recycles events. A drain closes them once
-    // all observable logical owners, including graph owners, have retired.
-    if (final && !failure) {
-      try {
-        queue.close_events();
-      } catch (...) {
-        failure = std::current_exception();
-      }
-    }
-    if (failure) std::rethrow_exception(failure);
+    if (!wait || !pass.failure) scan(pass, wait);
+    if (pass.failure) std::rethrow_exception(pass.failure);
+    // Capacity collection recycles events. Only a drain closes them.
+    if (final) queue.close_events();
   }
 
   void maintain(bool wait) {
@@ -443,6 +435,12 @@ Completion CompletionQueue::submit_async(Resources incoming,
 Completion CompletionQueue::submit_impl(Resources incoming,
                                         const std::function<void()>& work,
                                         bool track) {
+  if (detail::recording) {
+    // The by-value argument may be the last owner, including an opaque
+    // external deleter. Hand it to the recorder before rejecting the call.
+    detail::recording->rejected.push_back(std::move(incoming));
+    throw std::logic_error("queue operation during graph capture");
+  }
   auto& s = state();
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   Resources pending = std::move(incoming);
@@ -575,6 +573,7 @@ struct detail::GraphState : detail::HandleNode {
   // While recording, own graphs retired by the callback without allocating
   // in a destructor. On an unconfirmed end the whole chain stays quarantined.
   std::unique_ptr<GraphState> retired;
+  CaptureRetirements retirements;
   static void dispose(std::unique_ptr<GraphState> state) noexcept {
     detail::DeviceScope guard(state->ctx.device.type(),
                               state->ctx.device.index());
@@ -645,7 +644,8 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
   std::exception_ptr error;
   r::CaptureResult end{};
   {
-    detail::CaptureScope capture(*state);
+    state->retirements.graph = state.get();
+    detail::CaptureScope capture(state->retirements);
     Check(r::StreamBeginCapture(
               c.stream, r::StreamCaptureMode::kStreamCaptureModeThreadLocal),
           "begin capture");
@@ -662,6 +662,10 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
     (void)state.release();
     throw std::runtime_error(
         "unconfirmed capture end, stream and resources quarantined");
+  }
+  {
+    detail::DeviceScope restore(c.device.type(), c.device.index());
+    state->retirements.release();
   }
   state->release_retired();
   if (error) std::rethrow_exception(error);
@@ -781,9 +785,9 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
 
 CapturedGraph::~CapturedGraph() noexcept {
   if (!state_) return;
-  if (auto* recording = detail::recording_graph) {
-    state_->retired = std::move(recording->retired);
-    recording->retired = std::move(state_);
+  if (auto* recording = detail::recording) {
+    state_->retired = std::move(recording->graph->retired);
+    recording->graph->retired = std::move(state_);
     return;
   }
   State::dispose(std::move(state_));

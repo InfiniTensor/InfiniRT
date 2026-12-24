@@ -16,10 +16,18 @@
 #include "reclamation.h"
 
 namespace infini::rt::detail {
-const MemoryPoolOptions& DefaultMemoryOptions() {
-  static const auto options = [] {
-    MemoryPoolOptions o;
+namespace {
+struct MemoryConfiguration {
+  MemoryPoolOptions options;
+  bool explicit_policy = false;
+};
+
+const MemoryConfiguration& configuration() {
+  static const auto config = [] {
+    MemoryConfiguration result;
+    auto& o = result.options;
     if (auto* value = std::getenv("INFINIRT_MEMORY_POLICY")) {
+      result.explicit_policy = true;
       const std::string_view name(value);
       if (name == "direct")
         o.policy = MemoryPoolPolicy::Direct;
@@ -35,7 +43,26 @@ const MemoryPoolOptions& DefaultMemoryOptions() {
       if (parsed.ec != std::errc{} || parsed.ptr != end || !o.capacity_bytes)
         throw std::invalid_argument("invalid INFINIRT_ARENA_BYTES");
     }
-    return o;
+    return result;
+  }();
+  return config;
+}
+}  // namespace
+
+const MemoryPoolOptions& ConfiguredMemoryOptions() {
+  return configuration().options;
+}
+
+const MemoryPoolOptions& DefaultMemoryOptions(Device::Type type) {
+  if (type == Device::Type::kCpu) return ConfiguredMemoryOptions();
+  if (type != runtime::generated_detail::kDefaultDeviceType)
+    throw std::invalid_argument("unavailable allocation backend");
+  // Only the accelerator contract is cached, never a device ordinal,
+  // context, available byte count or per-device async capability.
+  static const auto options = [type] {
+    const auto& config = configuration();
+    return ResolveMemoryOptions(config.options, config.explicit_policy,
+                                runtime::MemorySupport(type));
   }();
   return options;
 }
@@ -70,8 +97,12 @@ struct RuntimeMemory {
     Check(runtime::GetDevice(&index), "get allocation device");
     return {runtime_device_type(), index};
   }
-  static Key key(Device d) {
-    return {d.type(), d.index(), runtime::AllocationContext(d).context};
+  static Key key(Device d, bool may_bind = false) {
+    const auto ctx = runtime::AllocationContext(d);
+    // A first allocation may still need to bind the calling thread.
+    if (!may_bind && ctx.native_status)
+      Check(static_cast<Error>(ctx.native_status), "get allocation context");
+    return {d.type(), d.index(), ctx.context};
   }
 
   static std::shared_ptr<RuntimeMemory> client(bool create) {
@@ -87,7 +118,7 @@ struct RuntimeMemory {
                std::get<1>(it->first) == device.index();
     }
     if (lookup) {
-      const auto id = key(device);
+      const auto id = key(device, create);
       std::lock_guard<std::mutex> lock(index.mutex);
       auto it = index.clients.find(id);
       if (it != index.clients.end()) return it->second;
@@ -126,7 +157,7 @@ struct RuntimeMemory {
     Stream service = pool.service_stream_();
     if (stream) pool.validate_client_stream_(*stream);
     bool ready = false;
-    auto* ptr = pool.borrow_(size, service, false, &ready);
+    auto* ptr = pool.borrow_(size, service, std::nullopt, &ready);
     try {
       if (!ready) {
         if (stream)
@@ -182,7 +213,8 @@ bool ReleaseCompletedStorage(const runtime::GraphContext& context,
                              void* ptr) noexcept {
   if (RuntimeMemory::stopped || !context.valid() ||
       context.device.type() == Device::Type::kCpu ||
-      DefaultMemoryOptions().policy == MemoryPoolPolicy::Direct)
+      DefaultMemoryOptions(context.device.type()).policy ==
+          MemoryPoolPolicy::Direct)
     return false;
   std::shared_ptr<RuntimeMemory> client;
   {
@@ -203,33 +235,24 @@ bool ReleaseCompletedStorage(const runtime::GraphContext& context,
 
 namespace infini::rt::runtime {
 namespace {
-Error exhausted() {
-#if defined(WITH_METAX)
-  return mcErrorMemoryAllocation;
-#elif defined(WITH_ASCEND)
-  return ACL_ERROR_RT_DEVICE_OOM;
-#elif defined(WITH_CAMBRICON)
-  return cnrtErrorNoMem;
-#elif defined(WITH_NVIDIA) || defined(WITH_HYGON)
-  return cudaErrorMemoryAllocation;
-#else
-  return static_cast<Error>(2);
-#endif
-}
 template <class F>
 Error checked(F f) noexcept {
   try {
     if (detail::managed_capture_active()) return static_cast<Error>(1);
     return f();
+  } catch (const detail::NativeError& e) {
+    return e.status;
   } catch (const std::bad_alloc&) {
-    return exhausted();
+    using Native = generated_detail::DefaultErrorRuntime;
+    return static_cast<Error>(Native::kErrorMemoryAllocation);
   } catch (...) {
     return static_cast<Error>(1);
   }
 }
 bool direct() {
-  return runtime_device_type() == Device::Type::kCpu ||
-         detail::DefaultMemoryOptions().policy == MemoryPoolPolicy::Direct;
+  const auto type = runtime_device_type();
+  return type == Device::Type::kCpu ||
+         detail::DefaultMemoryOptions(type).policy == MemoryPoolPolicy::Direct;
 }
 Error allocate(void** ptr, std::size_t n, const Stream* stream) {
   if (!ptr) return static_cast<Error>(1);
@@ -241,11 +264,13 @@ Error allocate(void** ptr, std::size_t n, const Stream* stream) {
     return kSuccess;
   });
 }
-Error release(void* ptr, const Stream* stream) {
+Error release(void* ptr, const Stream* stream, bool* native_attempted = nullptr) {
   if (!ptr) return kSuccess;
   return checked([&] {
-    if (direct())
+    if (direct()) {
+      if (native_attempted) *native_attempted = true;
       return stream ? NativeFreeAsync(ptr, *stream) : NativeFree(ptr);
+    }
     return detail::RuntimeMemory::client(false)->release(ptr, stream);
   });
 }
@@ -255,9 +280,17 @@ Error MallocAsync(void** ptr, std::size_t n, Stream s) {
   return allocate(ptr, n, &s);
 }
 Error Free(void* ptr) { return release(ptr, nullptr); }
+Error ReleaseStorage(void* ptr, bool& native_attempted) noexcept {
+  return release(ptr, nullptr, &native_attempted);
+}
 Error FreeAsync(void* ptr, Stream s) { return release(ptr, &s); }
 Error ReleaseMemoryPool() {
   return checked([] {
+    // Only this explicit maintenance boundary may retry an orphan's
+    // device-wide fence. A queue drain or allocation could be needed
+    // to unblock another stream. Retire orphans before checking live users.
+    auto status = detail::Reclaimer::retry_storage();
+    if (status != kSuccess) return status;
     if (!direct()) return detail::RuntimeMemory::close();
     return kSuccess;
   });

@@ -2,6 +2,18 @@
 #include <infini/rt/extensions.h>
 
 namespace infini::rt::runtime {
+// Stable backend contracts, independent of optional device attributes.
+// A device-scoped backend requires one compatible context per device.
+struct MemoryCapabilities {
+  bool device_identity = false;
+  bool current_context = false;
+  bool memory_info = false;
+  bool device_synchronize = false;
+  Error unsupported = static_cast<Error>(1);
+  bool has_identity() const { return current_context || device_identity; }
+};
+const MemoryCapabilities& MemorySupport(Device::Type type) noexcept;
+
 // Preserve the first device probe error for capabilities(Device).
 ExtensionCapabilities QueryExtensionCapabilities(Error* status);
 // Optional placement hint for large adjacent slices, in bytes.

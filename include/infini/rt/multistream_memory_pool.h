@@ -35,7 +35,8 @@ struct MemoryPoolOptions {
   StreamReuse reuse = StreamReuse::Automatic;
   // Aggregate Arena ceiling for this device in this runtime. Zero inherits
   // the current ceiling. An explicit ceiling lasts until the last backing
-  // retires. Direct, legacy and third-party SDK allocations remain external.
+  // retires. Legacy Arena clients share the charge. Direct, OnDemand and
+  // third-party SDK allocations remain external.
   std::size_t device_budget_bytes = 0;
   // Power of two. Unset inherits the shared Arena or defaults to 256 bytes.
   // Direct preserves SDK alignment unless explicitly requested.
@@ -141,7 +142,8 @@ class MultiStreamMemoryPool {
   runtime::Stream service_stream_() const;
   void validate_client_stream_(runtime::Stream) const;
   void order_(runtime::Stream, bool);
-  std::byte* borrow_(std::size_t, runtime::Stream, bool capture,
+  std::byte* borrow_(std::size_t, runtime::Stream,
+                     std::optional<bool> legacy_capture,
                      bool* ready = nullptr);
   void return_slice_(void*, bool ready = false) noexcept;
   void close_client_() noexcept;

@@ -157,6 +157,63 @@ void shared_arena(Device device, r::Stream a, r::Stream b) {
   if (a != b) first.retire_stream(b);
 }
 
+void empty_storage(Device device, r::Stream a, r::Stream b) {
+  MultiStreamMemoryPool foreign(device, {MemoryPoolPolicy::OnDemand});
+  for (auto policy : {MemoryPoolPolicy::Arena, MemoryPoolPolicy::OnDemand,
+                      MemoryPoolPolicy::Direct}) {
+    MultiStreamMemoryPool pool(device, {policy, 4096});
+    auto allocator = pool.allocator(a);
+    auto empty = allocator->allocate(device, 0);
+    check(empty.valid() && !empty.data() && !empty.capacity() &&
+          !empty.retained_bytes() && !pool.stats().active_allocations);
+    pool.record_use(empty, b);
+    pool.acquire(empty.region(0, 0), a);
+    // A genuine empty lease has no stream dependency, even on accelerators.
+    pool.acquire(empty, nullptr);
+    rejected([&] { foreign.record_use(empty, b); });
+    rejected([&] { pool.acquire(Storage::allocate(device, 0), a); });
+
+    auto parent = allocator->allocate(device, 256);
+    auto tail = parent.region(256, 0);
+    check(tail.id() == parent.id() && tail.retained_bytes() == 256);
+    parent = empty;
+    pool.record_use(tail, b);
+    pool.acquire(tail, a);
+    if (a) rejected([&] { pool.acquire(tail, nullptr); });
+    pool.trim();
+    check(pool.stats().active_allocations == 1);
+    tail = empty;
+    check(!pool.stats().active_allocations);
+  }
+}
+
+void trim_segments(Device device, r::Stream a, r::Stream b) {
+  MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::OnDemand});
+  auto* first = pool.allocate(4096, a);
+  pool.release(first);
+  auto* left = pool.allocate(1024, a);
+  auto* middle = pool.allocate(2048, a);
+  auto* right = pool.allocate(1024, a);
+  check(first == left && middle == left + 1024 && right == middle + 2048);
+  pool.acquire(right, b);
+  pool.release(left);
+  pool.release(right);
+  pool.trim();
+  auto s = pool.stats();
+  check(s.active_bytes == 2048 && s.ready_bytes == 2048 &&
+        !s.pending_bytes && s.fragments == 3);
+  // Both tails remain usable around the live middle after trim.
+  auto* x = pool.allocate(1024, a);
+  auto* y = pool.allocate(1024, a);
+  check((x == left && y == right) || (x == right && y == left));
+  pool.release(x);
+  pool.release(y);
+  pool.release(middle);
+  pool.trim();
+  s = pool.stats();
+  check(!s.fragments && !s.free_bytes && !s.active_allocations);
+}
+
 void parallel_arenas() {
   constexpr int count = 8;
   std::array<std::thread, count> threads;
@@ -395,6 +452,8 @@ void historical_stream(Device device) {
 
 int main(int argc, char** argv) {
   if (test::RunHostTests(argc, argv)) {
+    empty_storage(Device{}, nullptr, nullptr);
+    trim_segments(Device{}, nullptr, nullptr);
     parallel_arenas();
     shared_arena(Device{}, nullptr, nullptr);
     cpu_deleter_reentry();
@@ -422,6 +481,8 @@ int main(int argc, char** argv) {
       check(r::StreamCreate(&b) == r::kSuccess);
       implicit_arena(device, a);
       shared_arena(device, a, b);
+      empty_storage(device, a, b);
+      trim_segments(device, a, b);
       check(r::StreamDestroy(b) == r::kSuccess);
       check(r::StreamDestroy(a) == r::kSuccess);
     }

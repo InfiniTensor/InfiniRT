@@ -19,6 +19,7 @@ template <>
 struct Runtime<Device::Type::kCambricon>
     : GraphRuntime<Runtime<Device::Type::kCambricon>> {
   using Error = cnrtRet_t;
+  static constexpr Error kErrorMemoryAllocation = cnrtErrorNoMem;
 
   using Stream = cnrtQueue_t;
 
@@ -61,7 +62,9 @@ struct Runtime<Device::Type::kCambricon>
 
   static Error AllocationPendingError() { return PeekAtLastError(); }
 
-  static bool AllocationIsOOM(Error error) { return error == cnrtErrorNoMem; }
+  static bool AllocationIsOOM(Error error) {
+    return error == kErrorMemoryAllocation;
+  }
 
   static Error PrepareAllocationRetry(Error error) {
     if (!AllocationIsOOM(error)) return error;

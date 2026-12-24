@@ -93,6 +93,29 @@ class DeviceSynchronizeSupportTest(unittest.TestCase):
         self.assertFalse((output / "infini/rt/nvidia/runtime_.h").exists())
         self.assertFalse((output / gen._DETAIL_PREFIX / "native/cuda/nvidia/runtime_.h").exists())
 
+    def test_reconfigured_tree_matches_clean_generation(self):
+        root = pathlib.Path(gen.__file__).resolve().parent.parent
+
+        def generate(output, devices):
+            args = ["generate", "--output-dir", str(output), "--source-output",
+                    str(self.source_root / "runtime.cc"), "--runtime-header",
+                    str(root / "src/runtime.h"), "--devices", *devices]
+            with mock.patch.object(sys, "argv", args):
+                gen.main()
+            return {p.relative_to(output): p.read_bytes()
+                    for p in output.rglob("*") if p.is_file()}
+
+        reused = self.source_root / "reused"
+        generate(reused, ["cpu", "nvidia"])
+        marker = reused / gen._DETAIL_PREFIX / "native/cuda/unrelated.h"
+        marker.touch()
+        for device in ("mars", "cpu", "nvidia", "cpu"):
+            devices = ["cpu"] if device == "cpu" else ["cpu", device]
+            actual = generate(reused, devices)
+            self.assertEqual(actual.pop(marker.relative_to(reused)), b"")
+            with tempfile.TemporaryDirectory() as clean:
+                self.assertEqual(actual, generate(pathlib.Path(clean), devices))
+
     def _dispatch_for_scenarios(self, scenarios):
         """scenarios: (device, declares_sync, has_marker) tuples."""
         with mock.patch.dict(gen._DEVICE_HEADERS, _FICTIONAL_DEVICE_HEADERS):

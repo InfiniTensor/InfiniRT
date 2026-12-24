@@ -7,7 +7,9 @@
 #include <stdexcept>
 #include <utility>
 
+#include "capture_scope.h"
 #include "device_scope.h"
+#include "event_ops.h"
 #include "extension_capabilities.h"
 
 namespace infini::rt::detail {
@@ -20,6 +22,12 @@ namespace {
 std::atomic<unsigned> freeing{0}, closing{0};
 std::mutex admission;
 std::condition_variable idle;
+
+// Failed releases are rare. Keep the normal path to one atomic load and
+// use existing node links so even a destructor under host OOM can publish.
+std::mutex retry_mutex;
+std::atomic<bool> has_retries{false};
+ReclaimNode* retries = nullptr;
 
 // Keep unrelated device ordinals off the same lock on a multi-card host.
 // Give independent locks separate cache lines on common hosts. Sixteen
@@ -86,6 +94,7 @@ Reclaimer::Scope::~Scope() { active_ = previous_; }
 
 bool Reclaimer::Scope::defer(ReclaimNode* node, Device device,
                              std::size_t bytes) noexcept {
+  if (CaptureScope::defer(node)) return true;
   if (!active_ || device.type() == Device::Type::kCpu) return false;
   std::lock_guard<std::mutex> lock(active_->mutex_);
   node->next = std::exchange(active_->pending_, node);
@@ -93,6 +102,44 @@ bool Reclaimer::Scope::defer(ReclaimNode* node, Device device,
   active_->pending_bytes_ += bytes;
   ++active_->pending_count_;
   return true;
+}
+
+void Reclaimer::postpone(ReadyStorage* node) noexcept {
+  std::lock_guard<std::mutex> lock(retry_mutex);
+  node->next = std::exchange(retries, node);
+  has_retries = true;
+}
+
+runtime::Error Reclaimer::retry_storage() {
+  if (!has_retries.load() || managed_capture_active()) return runtime::kSuccess;
+  int index = -1;
+  Check(runtime::GetDevice(&index), "get storage retry device");
+  auto current = runtime::AllocationContext(Device(runtime_device_type(), index));
+  ReclaimNode* batch = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(retry_mutex);
+    auto** link = &retries;
+    while (*link) {
+      auto* item = static_cast<ReadyStorage*>(*link);
+      const auto& owner = item->context;
+      if (owner.device != current.device ||
+          (owner.valid() && !owner.matches(current))) {
+        link = &item->next;
+        continue;
+      }
+      *link = item->next;
+      item->next = std::exchange(batch, item);
+    }
+    has_retries = retries != nullptr;
+  }
+  if (!batch) return runtime::kSuccess;
+  PhysicalPhase phase;
+  while (batch) {
+    auto* item = batch;
+    batch = item->next;
+    item->destroy(item);
+  }
+  return phase.result().status;
 }
 
 bool Reclaimer::Scope::cache(ReadyStorage* node) noexcept {

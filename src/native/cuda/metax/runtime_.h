@@ -29,6 +29,7 @@ struct Runtime<Device::Type::kMetax>
   static constexpr Device::Type kDeviceType = Device::Type::kMetax;
 
   static constexpr Error kSuccess = mcSuccess;
+  static constexpr Error kErrorMemoryAllocation = mcErrorMemoryAllocation;
 
   static constexpr Error kEventNotReady = mcErrorNotReady;
 

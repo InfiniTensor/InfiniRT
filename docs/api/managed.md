@@ -164,7 +164,12 @@ explicit settings fail without making another reservation.
 The runtime reads `INFINIRT_MEMORY_POLICY` once on first use. The choices
 are `arena` (default), `direct` and `on_demand`. Set `INFINIRT_ARENA_BYTES`
 to a positive decimal capacity in bytes to override automatic sizing for
-implicit Arena clients. Explicit pool policies take precedence. For example,
+implicit Arena clients. The default requires safe allocation identity,
+capacity information (or an explicit size) and device synchronization for
+raw pointers. If a prerequisite is missing, implicit clients use Direct.
+An explicit environment policy instead reports the missing capability.
+Explicit stream pools can operate without a device-wide fence, because
+they track each use. Explicit pool policies take precedence. For example,
 `ReusableMemoryPool(device, MemoryPoolPolicy::Direct)` selects native backing
 for that client. Raw allocation lifetimes and the context shutdown procedure
 are described in [Memory functions](runtime.md#memory-functions).
@@ -249,8 +254,23 @@ to 64 MiB. The reservation stays until the last owner is reclaimed.
 Each device and native context has one arena in the loaded runtime.
 Default handles join its configuration, including an explicit capacity.
 Incompatible explicit settings fail before any additional reservation.
-On backends without context queries, supply a capacity and ensure that
-all participants use one compatible context on that device.
+On backends with a device-scoped allocation contract, all participants
+must use one compatible context per device. When a native context driver
+is required, failure to identify a context never permits address sharing
+by ordinal alone.
+
+For automatic sizing, an SDK can recommend a whole-page reservation.
+InfiniRT rounds the physical size down within both budgets. On Ascend,
+the allocator can use large HBM pages for the initial mapping. Unsupported
+page queries and unavailable large pages retain the ordinary allocation
+path. Explicit capacities, user slices and Direct do not require large pages.
+
+When the last Storage owner disappears during managed capture, cleanup
+is deferred until recording has ended. If detachment cannot be confirmed,
+the recording retains these resources. If device selection or a fence
+fails before a physical free, call `runtime::ReleaseMemoryPool()` at a
+safe device-wide maintenance point in the original context to retry.
+An uncertain native free is never issued twice.
 
 Set `device_budget_bytes` on the first arena to bound all Arena reservations
 on this device in this process and library. Later handles can inherit it

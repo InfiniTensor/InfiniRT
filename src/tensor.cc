@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "capture_scope.h"
 #include "device_scope.h"
 #include "extension_capabilities.h"
 #include "memory_policy.h"
@@ -93,42 +94,62 @@ Layout layout(const TensorView& v) {
           {v.strides().begin(), v.strides().end()}};
 }
 struct DeviceAllocation : detail::ReadyStorage {
-  explicit DeviceAllocation(Device d) : device(d) {}
-  Device device;
+  explicit DeviceAllocation(Device d) {
+    context.device = d;
+    destroy = reclaim;
+  }
 
   static void release(DeviceAllocation* allocation) noexcept {
+    if (!allocation->address) {
+      delete allocation;
+      return;
+    }
+    if (detail::CaptureScope::defer(allocation)) return;
     // Confirmed slices must be available to all clients, not stranded
     // in a queue-local exact-size cache until the next drain.
-    if (allocation->address &&
-        detail::Reclaimer::Scope::completed(allocation->context) &&
+    if (detail::Reclaimer::Scope::completed(allocation->context) &&
         detail::ReleaseCompletedStorage(allocation->context,
                                         allocation->address)) {
       delete allocation;
       return;
     }
-    allocation->destroy = reclaim;
-    if (!allocation->address || !detail::Reclaimer::Scope::cache(allocation))
-      reclaim(allocation);
+    if (!detail::Reclaimer::Scope::cache(allocation)) reclaim(allocation);
   }
   static void reclaim(detail::ReclaimNode* node) noexcept {
-    std::unique_ptr<DeviceAllocation> allocation(
-        static_cast<DeviceAllocation*>(node));
-    if (!allocation->address) return;
-    auto d = allocation->device;
+    auto* allocation = static_cast<DeviceAllocation*>(node);
+    if (detail::CaptureScope::defer(allocation)) return;
+    const auto& owner = allocation->context;
+    auto d = owner.device;
     std::optional<detail::PhysicalPhase> phase;
     if (d.type() != Device::Type::kCpu) phase.emplace();
+    bool attempted = false;
+    auto status = static_cast<runtime::Error>(1);
     try {
-      detail::PoolCleanupScope guard(d, allocation->context);
-      const auto status = runtime::Free(allocation->address);
-      if (status != runtime::kSuccess) {
-        detail::PhysicalPhase::report(status, allocation->capacity);
-        std::fputs("InfiniRT storage cleanup failed\n", stderr);
-      }
+      detail::PoolCleanupScope guard(d, owner);
+      if (owner.valid() ? owner.matches(runtime::AllocationContext(d))
+                        : !runtime::MemorySupport(d.type()).current_context)
+        status = runtime::ReleaseStorage(allocation->address, attempted);
     } catch (...) {
-      detail::PhysicalPhase::report(static_cast<runtime::Error>(1),
-                                    allocation->capacity);
-      std::fputs("InfiniRT storage cleanup context unavailable\n", stderr);
+      // Failure to select the allocation context precedes dispatch.
     }
+    if (status != runtime::kSuccess) {
+      detail::PhysicalPhase::report(status, allocation->capacity);
+      if (!attempted) {
+        std::fprintf(stderr,
+                     "InfiniRT storage cleanup deferred for retry, error=%lld, "
+                     "bytes=%zu\n",
+                     static_cast<long long>(status), allocation->capacity);
+        detail::Reclaimer::postpone(allocation);
+        return;
+      }
+      // The SDK may have consumed the address. Drop the record without
+      // ever publishing it for reuse or retry.
+      std::fprintf(stderr,
+                   "InfiniRT storage free outcome unknown, error=%lld, "
+                   "bytes=%zu\n",
+                   static_cast<long long>(status), allocation->capacity);
+    }
+    delete allocation;
   }
 };
 std::atomic<uint64_t> next_id{1};
@@ -184,12 +205,14 @@ Storage Storage::import(Device d, void* p, Size n, std::shared_ptr<void> owner,
   return Storage(d, p, n, std::move(owner), kind, a);
 }
 Storage Storage::allocate(Device d, Size n) {
+  if (n && detail::managed_capture_active())
+    throw std::logic_error("storage allocation during graph capture");
   detail::DeviceScope guard(d.type(), d.index(), true);
   // Each checkout gets a fresh control block. A weak reference to a retired
   // allocation can never lock a subsequent tenant of the same address.
   DeviceAllocation* recycled = nullptr;
   if (n && d.type() != Device::Type::kCpu &&
-      detail::DefaultMemoryOptions().policy == MemoryPoolPolicy::Direct)
+      detail::DefaultMemoryOptions(d.type()).policy == MemoryPoolPolicy::Direct)
     recycled = static_cast<DeviceAllocation*>(
         detail::Reclaimer::take(runtime::AllocationContext(d), n));
   std::shared_ptr<DeviceAllocation> allocation(

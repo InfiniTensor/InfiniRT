@@ -95,6 +95,7 @@ class ArenaReservation {
   static std::shared_ptr<Cache> acquire(std::unique_ptr<Cache> candidate,
                                         const MemoryPoolOptions& o) {
     auto d = candidate->device_;
+    RequirePoolIdentity(d.type(), o.policy);
     if (o.policy != MemoryPoolPolicy::Arena) {
       if (o.device_budget_bytes)
         throw std::invalid_argument("device budgets require Arena");
@@ -142,9 +143,12 @@ class ArenaReservation {
     try {
       if (pending && !Cache::cleanup(pending))
         throw std::runtime_error("previous arena still owns device memory");
-      if (!ctx.valid() && d.type() != Device::Type::kCpu && !o.capacity_bytes)
-        throw std::invalid_argument(
-            "explicit device capacity required without context queries");
+      const auto& caps = runtime::MemorySupport(d.type());
+      if (!caps.memory_info && d.type() != Device::Type::kCpu &&
+          NeedsMemoryInfo(o))
+        throw NativeError(caps.unsupported,
+                          "Arena requires MemGetInfo or explicit capacity "
+                          "without a reserve");
       const auto& layout = candidate->layout;
       auto bytes = ReservationSize(d, o, layout);
       const auto granularity = o.capacity_bytes ? 0 : LinearGranularity(d);

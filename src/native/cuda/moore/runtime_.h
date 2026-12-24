@@ -28,6 +28,7 @@ struct Runtime<Device::Type::kMoore>
   using StreamCaptureMode = musaStreamCaptureMode;
 
   static constexpr Device::Type kDeviceType = Device::Type::kMoore;
+  static constexpr bool kDeviceScopedAllocations = true;
 
   static constexpr Error kSuccess = musaSuccess;
 

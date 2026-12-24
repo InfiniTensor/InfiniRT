@@ -27,6 +27,7 @@ struct Runtime<Device::Type::kMars>
   using StreamCaptureMode = hcStreamCaptureMode;
 
   static constexpr Device::Type kDeviceType = Device::Type::kMars;
+  static constexpr bool kDeviceScopedAllocations = true;
 
   static constexpr Error kSuccess = hcSuccess;
 

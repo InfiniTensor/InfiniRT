@@ -131,7 +131,11 @@ _DETAIL_INCLUDE_PATTERN = re.compile(
 
 def _detail_header_dependencies(source_root, relative_path):
     source_path = source_root / relative_path
-    text = source_path.read_text()
+    # An optional backend may be absent from a source distribution. Only
+    # selected headers are required when writing the generated tree.
+    if not source_path.is_file():
+        return set()
+    text = source_path.read_text(encoding="utf-8")
 
     return {
         target
@@ -143,14 +147,14 @@ def _detail_header_dependencies(source_root, relative_path):
 def _write_detail_header(include_root, source_root, relative_path):
     source_path = source_root / relative_path
     output_path = include_root / _DETAIL_PREFIX / relative_path
-    text = source_path.read_text()
+    text = source_path.read_text(encoding="utf-8")
     text = _DETAIL_INCLUDE_PATTERN.sub(_rewrite_detail_include, text)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(text)
+    output_path.write_text(text, encoding="utf-8")
 
 
-def _write_detail_headers(include_root, source_root, devices):
+def _detail_headers(source_root, devices):
     detail_headers = {
         "common/constexpr_map.h",
         "common/traits.h",
@@ -175,8 +179,7 @@ def _write_detail_headers(include_root, source_root, devices):
                 detail_headers.add(dependency)
                 pending_headers.append(dependency)
 
-    for relative_path in sorted(detail_headers):
-        _write_detail_header(include_root, source_root, relative_path)
+    return detail_headers
 
 
 def _write_generated_header(include_root, source_root, devices):
@@ -591,7 +594,9 @@ def _devices_for_function(function, devices, source_root):
     return tuple(
         device
         for device in devices
-        if pattern.search(_runtime_header_for_device(source_root, device).read_text())
+        if pattern.search(
+            _runtime_header_for_device(source_root, device).read_text(encoding="utf-8")
+        )
     )
 
 
@@ -628,7 +633,7 @@ def _write_runtime_dispatch(source_path, source_root, devices):
             for device in _devices_for_function(event_query, devices, source_root)
             if re.search(
                 r"\bkEventNotReady\b",
-                _runtime_header_for_device(source_root, device).read_text(),
+                _runtime_header_for_device(source_root, device).read_text(encoding="utf-8"),
             )
         )
         event_not_ready_dispatch = f"""
@@ -820,12 +825,20 @@ def main():
         for wrapper, name, target in entries:
             if (wrapper, name, target) in active:
                 continue
-            for path in (include_root / "infini/rt" / wrapper / name,
-                         include_root / _DETAIL_PREFIX / target):
-                if path.is_file():
-                    path.unlink()
+            path = include_root / "infini/rt" / wrapper / name
+            if path.is_file():
+                path.unlink()
 
-    _write_detail_headers(include_root, source_root, devices)
+    # Shared dependencies (e.g. native/cuda/runtime_.h) have no wrapper.
+    # Compute both closures so switching between CUDA-like backends also
+    # preserves dependencies that are still in use.
+    required = _detail_headers(source_root, devices)
+    for relative_path in _detail_headers(source_root, _DEVICE_HEADERS) - required:
+        path = include_root / _DETAIL_PREFIX / relative_path
+        if path.is_file():
+            path.unlink()
+    for relative_path in sorted(required):
+        _write_detail_header(include_root, source_root, relative_path)
     for device in devices:
         for wrapper_device, header_name, target in _DEVICE_HEADERS[device]:
             _write_wrapper(include_root, wrapper_device, header_name, target)

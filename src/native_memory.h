@@ -12,4 +12,6 @@ Error NativeMalloc(void**, std::size_t);
 Error NativeMallocAsync(void**, std::size_t, Stream);
 Error NativeFree(void*);
 Error NativeFreeAsync(void*, Stream);
+// An attempted native free can consume the address even on error.
+Error ReleaseStorage(void*, bool& native_attempted) noexcept;
 }  // namespace infini::rt::runtime

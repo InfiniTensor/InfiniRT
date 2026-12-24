@@ -4,10 +4,16 @@
 #include <stdexcept>
 #include <string>
 namespace infini::rt::detail {
+struct NativeError : std::runtime_error {
+  const runtime::Error status;
+  NativeError(runtime::Error error, const char* operation)
+      : std::runtime_error(std::string(operation) + ": error=" +
+                           std::to_string(static_cast<long long>(error))),
+        status(error) {}
+};
+
 inline void Check(runtime::Error status, const char* operation) {
-  if (status != runtime::kSuccess)
-    throw std::runtime_error(std::string(operation) + ": error=" +
-                             std::to_string(static_cast<long long>(status)));
+  if (status != runtime::kSuccess) throw NativeError(status, operation);
 }
 
 struct EventOps {

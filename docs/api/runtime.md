@@ -102,7 +102,9 @@ runtime::Error MemsetAsync(void* ptr, int value, std::size_t count,
 ```
 
 Device allocations use the [shared Arena](managed.md#choosing-an-allocation-policy)
-by default. `MemGetInfo` reports SDK free memory, which excludes the entire
+by default when the backend can identify the allocation domain, report
+memory capacity and fence all users. See [backend requirements](../backends.md)
+for the native fallback. `MemGetInfo` reports SDK free memory, which excludes the entire
 reservation. Use `MultiStreamMemoryPool(device).stats()` to inspect free
 space inside an existing Arena. Return pointers through the API that
 allocated them, on the same device and native context. Never pass a slice
@@ -116,11 +118,18 @@ returning the slice. These operations work on pooled backends with stream
 ordering even when the SDK has no native asynchronous allocator. Native
 capability flags still describe the SDK. Keep raw allocation and release
 outside graph capture. Use prewarmed Legacy pin leases for captured addresses.
+Finish the first allocation on every participating device before any worker
+starts capture. A cold Arena needs a native reservation, which some SDKs
+(including DTK) reject even during thread-local capture on another device.
 
 The runtime keeps a client between raw calls so that returning the last
 pointer does not trigger another reservation on the next allocation.
-Release all pointers, finish queued work and call `ReleaseMemoryPool()`
-before tearing down a user context. It rejects a busy client. Other pool
+Finish queued work, release all pointers and call `ReleaseMemoryPool()`
+before tearing down a user context. This explicit maintenance point first
+retries Storage cleanup that failed before a native free was attempted.
+It can synchronize the device. A busy client prevents detachment but does
+not undo successful retries. Neither an ordinary allocation nor draining
+an unrelated queue retries these records. Other pool
 handles and graph leases retain the reservation until their last release.
 Release those owners before destroying their context as well.
 

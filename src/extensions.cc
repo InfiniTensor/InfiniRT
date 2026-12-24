@@ -65,6 +65,35 @@ auto stream_context() {
 #endif
 }  // namespace
 
+const MemoryCapabilities& MemorySupport(Type type) noexcept {
+  if (type == Type::kCpu) {
+#ifdef _WIN32
+    static const MemoryCapabilities host{true, false, false, true};
+#else
+    static const MemoryCapabilities host{true, false, true, true};
+#endif
+    return host;
+  }
+  static const MemoryCapabilities unknown;
+  if (type != generated_detail::kDefaultDeviceType) return unknown;
+  // A build has at most one accelerator. Probe symbol availability once,
+  // without selecting a device or querying per-device SDK attributes.
+  static const auto accelerator = [] {
+    MemoryCapabilities caps;
+    caps.device_identity = Native::kDeviceScopedAllocations;
+    caps.memory_info = Native::kMemoryInfoSupported;
+    caps.device_synchronize = Native::kDeviceSynchronizeSupported;
+    caps.unsupported = static_cast<Error>(Native::kUnsupportedMemoryPolicy);
+#ifdef INFINI_RT_NATIVE_EXTENSIONS
+    caps.current_context = Native::SupportsCurrentContext();
+#elif defined(WITH_NVIDIA)
+    caps.current_context = current_context() != nullptr;
+#endif
+    return caps;
+  }();
+  return accelerator;
+}
+
 ExtensionCapabilities GetExtensionCapabilities() {
   Error status;
   return QueryExtensionCapabilities(&status);
@@ -85,7 +114,7 @@ ExtensionCapabilities QueryExtensionCapabilities(Error* status) {
   out.host_allocation = Native::SupportsHostAllocation();
   out.async_allocation = Native::SupportsAsyncAllocation(status);
   out.capture_query = Native::SupportsCaptureQuery();
-  out.current_context = Native::SupportsCurrentContext();
+  out.current_context = MemorySupport(runtime_device_type()).current_context;
   out.stream_context = Native::SupportsStreamContext();
   out.stream_id = Native::SupportsStreamId();
   out.stream_query = Native::SupportsStreamQuery();
@@ -101,7 +130,7 @@ ExtensionCapabilities QueryExtensionCapabilities(Error* status) {
   out.capture_query = out.stream_query = out.host_allocation = out.last_error =
       true;
   out.event_create_flags = true;
-  out.current_context = current_context() != nullptr;
+  out.current_context = MemorySupport(runtime_device_type()).current_context;
   out.stream_context = out.current_context && stream_context();
   int pools = 0, index = 0;
   *status = cudaGetDevice(&index);
@@ -229,34 +258,33 @@ std::size_t PreferredAllocationGranularity(
 GraphContext AllocationContext(Device device) noexcept {
   GraphContext result;
   result.device = device;
-#ifdef WITH_NVIDIA
-  if (device.type() == Type::kNvidia) {
-    CUcontext current = nullptr;
-    if (auto get = current_context();
-        get && get(&current) == CUDA_SUCCESS && current) {
-      result.scope = GraphContext::Scope::Native;
-      result.context = current;
-    }
+  const auto& caps = MemorySupport(device.type());
+  if (caps.device_identity) {
+    result.scope = GraphContext::Scope::Device;
+    return result;
   }
-#elif defined(WITH_HYGON)
-  if (device.type() == Type::kHygon &&
-      Native::ActiveContext(&result.context) == kSuccess && result.context)
-    result.scope = GraphContext::Scope::Native;
+  if (!caps.current_context) return result;
+#ifdef WITH_NVIDIA
+  CUcontext current = nullptr;
+  result.native_status = current_context()(&current);
+  result.context = current;
+#elif defined(WITH_HYGON) || defined(WITH_CAMBRICON)
+  result.native_status = Native::ActiveContext(&result.context);
 #elif defined(WITH_ASCEND)
-  if (device.type() == Type::kAscend &&
-      aclrtGetCurrentContext(&result.context) == ACL_SUCCESS && result.context)
-    result.scope = GraphContext::Scope::Current;
+  result.native_status = aclrtGetCurrentContext(&result.context);
 #elif defined(WITH_METAX)
   mcCtx_t current = nullptr;
-  if (device.type() == Type::kMetax && mcCtxGetCurrent(&current) == mcSuccess &&
-      current) {
-    result.context = current;
-    result.scope = GraphContext::Scope::Current;
+  result.native_status = mcCtxGetCurrent(&current);
+  result.context = current;
+#endif
+  if (result.native_status || !result.context) {
+    result.context = nullptr;
+    return result;
   }
-#elif defined(WITH_CAMBRICON)
-  if (device.type() == Type::kCambricon &&
-      Native::ActiveContext(&result.context) == kSuccess && result.context)
-    result.scope = GraphContext::Scope::Current;
+#if defined(WITH_NVIDIA) || defined(WITH_HYGON)
+  result.scope = GraphContext::Scope::Native;
+#else
+  result.scope = GraphContext::Scope::Current;
 #endif
   return result;
 }

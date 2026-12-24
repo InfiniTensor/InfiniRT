@@ -1,28 +1,13 @@
 #ifndef INFINI_RT_REUSABLE_MEMORY_POOL_H_
 #define INFINI_RT_REUSABLE_MEMORY_POOL_H_
 
-#include <infini/rt.h>
+#include <infini/rt/memory_pool_types.h>
 
 #include <cstddef>
 #include <functional>
 #include <memory>
-#include <optional>
 
 namespace infini::rt {
-
-// Arena shares a fixed reservation. Direct bypasses caching. OnDemand
-// grows native segments as needed.
-enum class MemoryPoolPolicy { Arena, Direct, OnDemand };
-class MultiStreamMemoryPool;
-
-// Cumulative native free calls whose outcome could not be determined.
-// These blocks may already have been freed. Their addresses are never
-// retried or reused by the pool without a fresh native allocation.
-struct PoolFreeDiagnostics {
-  std::size_t ambiguous_blocks = 0;
-  std::size_t ambiguous_bytes = 0;
-  runtime::Error last_error = runtime::kSuccess;
-};
 
 // Block reuse and capture retention, independent of models/requests. The pool
 // owns one ordinary execution stream; consumers borrow stream(), never destroy
@@ -98,17 +83,8 @@ class ReusableMemoryPool {
   void trim();
 
  private:
-  friend class MultiStreamMemoryPool;
-  // Multi-stream callers need new blocks to be ready on the calling stream.
-  enum class Growth { PoolStream, Adaptive };
-  ReusableMemoryPool(Device device, Growth growth,
-                     std::optional<std::size_t> alignment,
-                     MemoryPoolPolicy policy = MemoryPoolPolicy::OnDemand);
   std::byte* allocate_with_retry_(std::size_t, runtime::Stream,
-                                  const MemoryPressureHandler&, bool exact,
-                                  std::size_t* segment = nullptr);
-  // Only for the final cache owner, after all concurrent accesses end.
-  std::size_t retained_bytes_() const noexcept;
+                                  const MemoryPressureHandler&, bool exact);
   std::shared_ptr<State> state_;
 };
 

@@ -30,6 +30,7 @@ struct Runtime<Device::Type::kThead>
   using StreamCaptureMode = cudaStreamCaptureMode;
 
   static constexpr Device::Type kDeviceType = Device::Type::kThead;
+  static constexpr bool kDeviceScopedAllocations = true;
 
   static constexpr Error kSuccess = cudaSuccess;
 

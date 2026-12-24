@@ -65,6 +65,7 @@ struct Runtime<Device::Type::kAscend>
   static constexpr Device::Type kDeviceType = Device::Type::kAscend;
 
   static constexpr Error kSuccess = ACL_SUCCESS;
+  static constexpr Error kErrorMemoryAllocation = ACL_ERROR_RT_DEVICE_OOM;
 
   static Error SetDevice(int device) {
     const auto status = EnsureInitialized();
@@ -105,7 +106,7 @@ struct Runtime<Device::Type::kAscend>
   }
 
   static bool AllocationIsOOM(Error error) {
-    return error == ACL_ERROR_RT_DEVICE_OOM;
+    return error == kErrorMemoryAllocation;
   }
 
   static Error PrepareAllocationRetry(Error error) {
@@ -125,6 +126,51 @@ struct Runtime<Device::Type::kAscend>
   static constexpr auto Malloc = [](void** ptr, std::size_t size) {
     return aclrtMalloc(ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
   };
+
+#if ACL_MAJOR_VERSION > 1 || (ACL_MAJOR_VERSION == 1 && ACL_MINOR_VERSION >= 14)
+  // Whole large pages avoid populating thousands of small mappings at startup.
+  // This optional policy applies only to automatic, page-aligned reservations.
+  static std::size_t LinearAllocationGranularity(int device) noexcept {
+    static const auto query =
+        reinterpret_cast<decltype(&aclrtMemGetAllocationGranularity)>(
+            dlsym(RTLD_DEFAULT, "aclrtMemGetAllocationGranularity"));
+    if (!query || AllocationPendingError() != kSuccess) return 0;
+    aclrtPhysicalMemProp prop{};
+    prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+    prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+    prop.memAttr = ACL_HBM_MEM_HUGE1G;
+    prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device;
+    std::size_t bytes = 0;
+    auto status = query(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &bytes);
+    if (status != kSuccess) {
+      ClearAllocationError(status);
+      return 0;
+    }
+    return bytes;
+  }
+
+  template <class Allocate>
+  static Error MallocLinear(void** ptr, std::size_t size, Allocate fallback) {
+    if (AllocationPendingError() != kSuccess) return fallback(ptr, size);
+    std::size_t free = 0, total = 0;
+    auto status = aclrtGetMemInfo(ACL_HBM_MEM_HUGE1G, &free, &total);
+    if (status == kSuccess) {
+      // The driver can promote smaller pages, so the currently populated
+      // free page list can be smaller than a valid reservation.
+      if (total < size) return fallback(ptr, size);
+      status = aclrtMalloc(ptr, size, ACL_MEM_MALLOC_HUGE1G_ONLY);
+      // Capacity may have changed between the query and allocation. Never
+      // retry an allocation that returned ownership or an unrelated error.
+      if (status == kSuccess || *ptr ||
+          (!AllocationIsOOM(status) && status != ACL_ERROR_RT_MEMORY_ALLOCATION &&
+           status != ACL_ERROR_RT_FEATURE_NOT_SUPPORT))
+        return status;
+    }
+    const auto pending = ClearAllocationError(status);
+    return pending == kSuccess ? fallback(ptr, size) : pending;
+  }
+#endif
 
   static bool SupportsHostAllocation() { return true; }
 
