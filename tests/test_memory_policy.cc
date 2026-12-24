@@ -18,9 +18,11 @@ namespace {
     if (!(ok)) throw std::runtime_error(#ok); \
   } while (false)
 
-void fragmentation() {
+void fragmentation(MemoryPoolPolicy policy) {
   constexpr std::size_t capacity = 2 << 20;
-  MultiStreamMemoryPool pool({}, {MemoryPoolPolicy::Arena, capacity});
+  MultiStreamMemoryPool pool({}, {policy, capacity});
+  auto initial = pool.allocate(capacity, nullptr);
+  pool.release(initial);
   std::mt19937 rng(42);
   struct Span {
     std::shared_ptr<std::byte> ptr;
@@ -110,6 +112,15 @@ void local_first(Device device, r::Stream a, r::Stream b, r::Stream c) {
     auto* live = pool.allocate(8192, a);
     pool.release(only);
     auto* other = pool.allocate(4096, b);
+    if (device.type() != Device::Type::kNvidia &&
+        device.type() != Device::Type::kAscend &&
+        device.type() != Device::Type::kHygon &&
+        device.type() != Device::Type::kCambricon) {
+      check(other == only);
+      pool.release(other);
+      pool.release(live);
+      return;
+    }
     check(other != only);
     pool.release(live);
     auto* another = pool.allocate(4096, c);
@@ -132,31 +143,119 @@ void local_first(Device device, r::Stream a, r::Stream b, r::Stream c) {
   }
 }
 
+void legacy_slices(Device device, r::Stream consumer) {
+  constexpr std::size_t mib = 1 << 20;
+  {
+    ReusableMemoryPool pool(device);
+    auto* base = pool.allocate(2 * mib);
+    pool.deallocate(base);
+    auto* left = pool.allocate(1);
+    auto* middle = pool.allocate(512);
+    auto* right = pool.allocate(2 * mib - 768);
+    check(left == base && middle == base + 256 && right == base + 768);
+    check(pool.retain_allocation(left) == 256);
+    pool.deallocate(left);
+    pool.begin_pin_mode();
+    check(pool.retain_for_capture(middle));
+    auto lease = pool.commit_pin_mode();
+    pool.deallocate(middle);
+    pool.deallocate(left);
+    pool.deallocate(right);
+    pool.trim();
+    check(pool.pinned_bytes() == 512);
+    lease.reset();
+    check(pool.allocate(2 * mib) == base);
+    pool.deallocate(base);
+  }
+  MemoryPoolOptions opts{MemoryPoolPolicy::Arena, 10 * mib};
+  opts.small_region_bytes = 256 * 1024;
+  MultiStreamMemoryPool arena(device, opts);
+  ReusableMemoryPool client(device);
+  auto* weight = client.allocate(4 * mib);
+  std::vector<std::byte*> saved;
+  for (int i = 0; i < 64; ++i) {
+    client.deallocate(client.allocate(2 * mib));
+    saved.push_back(client.allocate(1));
+    auto s = arena.stats();
+    check(s.active_bytes == 4 * mib + saved.size() * 256 &&
+          s.requested_bytes == 4 * mib + saved.size() &&
+          s.free_bytes == opts.capacity_bytes - s.active_bytes);
+  }
+  auto* other = arena.allocate(6 * mib - opts.small_region_bytes, consumer);
+  arena.release(other);
+  for (auto* ptr : saved) client.deallocate(ptr);
+  client.deallocate(weight);
+  check(arena.stats().free_bytes == opts.capacity_bytes);
+  arena.trim();
+  check(arena.stats().fragments == 2);
+}
+
 void exercise(Device device, r::Stream a, r::Stream b) {
+  legacy_slices(device, b);
+  {
+    MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};
+    options.reuse = StreamReuse::AllowHandoff;
+    MultiStreamMemoryPool pool(device, options);
+    auto* weights = pool.allocate(4 << 20, a);
+    for (int i = 1; i <= 384; ++i) {
+      auto size = (1 << 20) + i * 256;
+      auto* p = pool.allocate(size, a);
+      check(pool.stats().active_bytes == (4 << 20) + size);
+      pool.release(p);
+    }
+    auto snapshot = pool.stats();
+    check(snapshot.fragments <= 3 && snapshot.free_bytes < (4 << 20));
+    auto* small = pool.allocate(256, b);
+    pool.trim();
+    check(pool.stats().active_bytes == (4 << 20) + 256);
+    pool.release(small);
+    pool.release(weights);
+    pool.trim();
+    check(!pool.stats().fragments);
+  }
   contiguous(device, a, b);
+  {
+    constexpr std::size_t mib = 1 << 20;
+    MultiStreamMemoryPool pool(device, {MemoryPoolPolicy::Arena, 10 * mib});
+    auto* base = pool.allocate(2 * mib, a);
+    for (int i = 0; i < 1024; ++i) {
+      check(pool.stats().active_bytes == 2 * mib &&
+            pool.stats().free_bytes == 8 * mib);
+      pool.release(base);
+      check(pool.stats().largest_free == 10 * mib &&
+            pool.stats().active_bytes == 0);
+      check(pool.allocate(2 * mib, a) == base);
+    }
+    pool.release(base);
+    check(pool.allocate(10 * mib, a) == base);
+    pool.release(base);
+    check(pool.stats().fragments == 1);
+  }
   constexpr std::size_t cap = 1 << 20, bytes = 33 << 10;
   MemoryPoolOptions opts;
   opts.capacity_bytes = cap;
-  MultiStreamMemoryPool pool(device, opts);
-  auto weights = pool.allocator(a, AllocationLifetime::Persistent);
   {
-    ExecutionContext ctx{device, a, 1, weights.get()};
-    auto weight = ctx.workspace(bytes);
-    auto* p = pool.allocate(bytes, a);
-    check(weight.data() == p + cap - bytes &&
-          pool.stats().active_bytes == 2 * bytes);
-    pool.release(p);
-    auto* full = pool.allocate(cap - bytes, b);
-    check(full == p);
-    try {
-      pool.allocate(1, a);
-      check(false);
-    } catch (const std::bad_alloc&) {
+    MultiStreamMemoryPool pool(device, opts);
+    auto weights = pool.allocator(a, AllocationLifetime::Persistent);
+    {
+      ExecutionContext ctx{device, a, 1, weights.get()};
+      auto weight = ctx.workspace(bytes);
+      auto* p = pool.allocate(bytes, a);
+      check(weight.data() == p + cap - bytes &&
+            pool.stats().active_bytes == 2 * bytes);
+      pool.release(p);
+      auto* full = pool.allocate(cap - bytes, b);
+      check(full == p);
+      try {
+        pool.allocate(1, a);
+        check(false);
+      } catch (const std::bad_alloc&) {
+      }
+      pool.release(full);
     }
-    pool.release(full);
+    pool.trim();
+    check(pool.stats().fragments == 1 && pool.stats().largest_free == cap);
   }
-  pool.trim();
-  check(pool.stats().fragments == 1 && pool.stats().largest_free == cap);
   for (auto policy : {MemoryPoolPolicy::Arena, MemoryPoolPolicy::Direct}) {
     MultiStreamMemoryPool transfers(device, {policy, cap});
     check(!transfers.allocate(0, a));
@@ -206,7 +305,8 @@ void exercise(Device device, r::Stream a, r::Stream b) {
 int main(int argc, char** argv) {
   if (test::RunHostTests(argc, argv)) {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
-    fragmentation();
+    fragmentation(MemoryPoolPolicy::Arena);
+    fragmentation(MemoryPoolPolicy::OnDemand);
     exercise({}, nullptr, nullptr);
     return 0;
   }

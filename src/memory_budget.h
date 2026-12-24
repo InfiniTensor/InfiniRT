@@ -18,6 +18,7 @@ class ArenaReservation {
   struct Entry {
     std::weak_ptr<Cache> pool;
     MemoryPoolOptions options;
+    Cache* pending = nullptr;  // Last owner failed to retire the backing.
   };
   struct Budget {
     std::mutex mutex;
@@ -51,6 +52,7 @@ class ArenaReservation {
 
   std::shared_ptr<Budget> budget_;
   std::size_t bytes_ = 0;
+  void* key_ = nullptr;
 
  public:
   ArenaReservation() = default;
@@ -58,8 +60,28 @@ class ArenaReservation {
   ~ArenaReservation() {
     if (!bytes_) return;
     std::lock_guard<std::mutex> lock(budget_->mutex);
+    budget_->contexts.erase(key_);
     budget_->reserved -= bytes_;
     if (!budget_->reserved) budget_->limit = SIZE_MAX;
+  }
+
+  void retain(Cache* state) noexcept {
+    if (!bytes_) return;
+    std::lock_guard<std::mutex> lock(budget_->mutex);
+    budget_->contexts.at(key_).pending = state;
+  }
+
+  static std::shared_ptr<Cache> existing(Device d, void* key, bool identified) {
+    auto budget = budget_for(d);
+    std::lock_guard<std::mutex> lock(budget->mutex);
+    if (!identified &&
+        (!budget->contexts.empty() || budget->builder != std::thread::id{}))
+      throw std::runtime_error("cannot identify shared arena context");
+    auto it = budget->contexts.find(key);
+    if (it == budget->contexts.end()) return {};
+    auto pool = it->second.pool.lock();
+    if (!pool) throw std::logic_error("arena not available during transition");
+    return pool;
   }
 
   void snapshot(MemoryPoolStats& stats) const {
@@ -73,24 +95,15 @@ class ArenaReservation {
                                         const MemoryPoolOptions& o) {
     auto d = candidate->device_;
     if (o.policy != MemoryPoolPolicy::Arena) {
-      if (o.device_budget_bytes || o.sharing == ArenaSharing::Shared)
-        throw std::invalid_argument("device budgets and sharing require Arena");
+      if (o.device_budget_bytes)
+        throw std::invalid_argument("device budgets require Arena");
       candidate->initialize(o, 0);
       return {candidate.release(), Cache::dispose};
     }
-    if (o.sharing != ArenaSharing::Private &&
-        o.sharing != ArenaSharing::Shared &&
-        o.sharing != ArenaSharing::Automatic)
-      throw std::invalid_argument("invalid arena sharing mode");
-    const bool shared =
-        o.sharing == ArenaSharing::Shared ||
-        (o.sharing == ArenaSharing::Automatic && !o.capacity_bytes);
     auto ctx = candidate->context;
-    if (shared && d.type() != Device::Type::kCpu &&
+    if ((candidate->caps.current_context || candidate->caps.stream_context) &&
         (!ctx.valid() || !ctx.context))
-      throw std::invalid_argument(
-          "shared arena needs a verified context, use an explicit private "
-          "capacity");
+      throw std::invalid_argument("cannot verify arena context");
     auto budget = budget_for(d);
     std::unique_lock<std::mutex> lock(budget->mutex);
     const auto me = std::this_thread::get_id();
@@ -98,31 +111,24 @@ class ArenaReservation {
       throw std::logic_error("recursive arena construction");
     budget->changed.wait(lock,
                          [&] { return budget->builder == std::thread::id{}; });
-    if (o.device_budget_bytes && budget->limit != SIZE_MAX &&
-        o.device_budget_bytes != budget->limit)
-      throw std::invalid_argument("conflicting device budget");
-    if (shared) {
-      for (auto it = budget->contexts.begin(); it != budget->contexts.end();)
-        if (it->second.pool.expired())
-          it = budget->contexts.erase(it);
-        else
-          ++it;
-      auto& entry = budget->contexts[ctx.context];
-      if (auto existing = entry.pool.lock()) {
+    auto entry = budget->contexts.find(ctx.context);
+    Cache* pending = nullptr;
+    if (entry != budget->contexts.end()) {
+      if (auto existing = entry->second.pool.lock()) {
         const bool match =
-            compatible(entry.options, o) &&
+            (compatible(o, MemoryPoolOptions{}) ||
+             compatible(entry->second.options, o)) &&
             (!o.device_budget_bytes || o.device_budget_bytes == budget->limit);
         lock.unlock();
         if (!match)
           throw std::invalid_argument("conflicting shared arena configuration");
         return existing;
       }
+      // A queued deleter may still own this address. Never allocate a
+      // replacement until its final fence and native free have succeeded.
+      pending = entry->second.pending;
+      if (!pending) throw std::logic_error("arena retirement in progress");
     }
-
-    // Serialize budget decisions, never SDK calls under the directory lock.
-    const auto limit =
-        o.device_budget_bytes ? o.device_budget_bytes : budget->limit;
-    if (limit <= budget->reserved) throw std::bad_alloc();
     budget->builder = me;
     lock.unlock();
     auto finish = [&] {
@@ -131,26 +137,42 @@ class ArenaReservation {
       budget->changed.notify_all();
     };
     try {
+      if (pending && !Cache::cleanup(pending))
+        throw std::runtime_error("previous arena still owns device memory");
+      if (!ctx.valid() && d.type() != Device::Type::kCpu && !o.capacity_bytes)
+        throw std::invalid_argument(
+            "explicit device capacity required without context queries");
       auto bytes = ReservationSize(d, o);
       lock.lock();
+      if (o.device_budget_bytes && budget->limit != SIZE_MAX &&
+          o.device_budget_bytes != budget->limit)
+        throw std::invalid_argument("conflicting device budget");
+      const auto limit =
+          o.device_budget_bytes ? o.device_budget_bytes : budget->limit;
+      if (limit <= budget->reserved) throw std::bad_alloc();
       const auto available = limit - budget->reserved;
       if (!o.capacity_bytes && bytes > available)
         bytes = available - available % 256;
       if (!bytes || bytes > available) throw std::bad_alloc();
-      lock.unlock();
-      candidate->initialize(o, bytes);
-      std::shared_ptr<Cache> result(candidate.release(), Cache::dispose);
-      lock.lock();
-      auto& charge = result->reservation;
+      // Charge before the first SDK allocation. Construction rollback and
+      // normal retirement go through the same owner and confirmation path.
+      auto& slot = budget->contexts.try_emplace(ctx.context).first->second;
+      auto& charge = candidate->reservation;
       charge.budget_ = budget;
+      charge.key_ = ctx.context;
       charge.bytes_ = bytes;
       budget->reserved += bytes;
+      lock.unlock();
+      std::shared_ptr<Cache> result(candidate.release(), Cache::dispose);
+      result->initialize(o, bytes);
+      lock.lock();
+      // Only a published reservation may set policy for other contexts.
+      // The device builder serializes admission while initialize runs.
       budget->limit = limit;
-      // Freeze the unclaimed headroom until these arenas have retired.
       if (d.type() != Device::Type::kCpu && !o.capacity_bytes &&
           limit == SIZE_MAX)
-        budget->limit = std::min(budget->limit, budget->reserved);
-      if (shared) budget->contexts.at(ctx.context) = {result, o};
+        budget->limit = budget->reserved;
+      slot = {result, o};
       finish();
       return result;
     } catch (...) {

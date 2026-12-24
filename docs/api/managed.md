@@ -156,15 +156,39 @@ can reclaim completed allocations on a recognized out-of-memory error.
 Independent frameworks linked to one InfiniRT shared library can construct
 `MultiStreamMemoryPool(device)` to join the same arena. They must use the
 same native context and compatible layout, reserve and reuse options.
-Ordinary SDK calls, `ReusableMemoryPool` and unmodified framework allocators
-do not implicitly join. To route tensors and scratch space through this
-pool, supply its allocator or use its owned slices.
+Construct the arena before creating framework runtimes. New
+`ReusableMemoryPool` instances borrow slices from that arena. The final
+logical release returns the slice to the shared index immediately, with its
+stream dependency. A graph lease keeps its exact range until the last pin
+and logical owner are gone. When a client retires, the arena retains its
+stream across a failed fence or an outstanding transfer. Arena trim and
+final cleanup retry the fence before destroying that stream. A failed
+context lookup cannot bypass an existing reservation on the device.
+
+Legacy instances created earlier use their own native segments. Raw SDK
+calls and external allocators remain outside the arena. Ordinary requests
+receive only their size rounded up to 256 bytes. A larger free range is
+split and its remainder stays available. Adjacent free slices coalesce
+within the same segment. Only whole, idle segments can be freed to the SDK.
+`allocate_exact` keeps a separate exact-length index on native backing.
+Retain a pointer before its final logical release. Use pin mode and keep
+the resulting lease alive through the last replay. Prewarm simultaneously
+needed buffers together before starting graph capture.
+
+On successive growth, native segments can double in capacity. Legacy can
+replace an idle segment even while other segments hold weights. OnDemand
+retains smaller segments for independent streams until trim or pressure.
+Only a recognized allocation failure permits one retry at the requested
+aligned size. Backends without reliable error attribution check available
+memory before speculative growth. With insufficient or unknown headroom,
+OnDemand can drain idle segments first. These decisions never change the
+reserved capacity of a shared arena.
 
 | Policy | Backing storage | Release and exhaustion |
 | --- | --- | --- |
 | `Arena` (default) | One reservation at construction, split into variable lengths rounded to 256 bytes | Return a slice to the pool. No implicit growth, host wait or fallback to the SDK on a miss. |
 | `Direct` | One native malloc for each nonempty request, with no reuse index | Join outstanding streams before native free. Queue observation can defer physical cleanup. |
-| `OnDemand` | Cache exact aligned sizes, use native async growth where available | Trim unused blocks under pressure or on explicit request. |
+| `OnDemand` | Split and coalesce native segments, use async growth where available | Trim unused blocks under pressure or on explicit request. |
 
 ```cpp
 MemoryPoolOptions options;
@@ -189,19 +213,22 @@ down to 256 bytes. This uses a snapshot at construction. A nonzero
 `reserve_bytes` at zero on devices without a memory query. CPU pools default
 to 64 MiB. The reservation stays until the last owner is reclaimed.
 
-`ArenaSharing::Automatic` shares automatic capacities. An explicit capacity
-defaults to a private pool. Choose `Shared` to share identical explicit
-configurations or `Private` to isolate them. Incompatible shared options
-fail at construction. On devices without a verifiable context, use an
-explicit private pool. Pointers never migrate between native contexts.
+Each device and native context has one arena in the loaded runtime.
+Default handles join its configuration, including an explicit capacity.
+Incompatible explicit settings fail before any additional reservation.
+On backends without context queries, supply a capacity and ensure that
+all participants use one compatible context on that device.
 
 Set `device_budget_bytes` on the first arena to bound all Arena reservations
 on this device in this process and library. Later handles can inherit it
 with zero. A conflicting limit fails. Without an explicit limit, the first
 percentage reservation freezes the device ceiling at the resulting total
 to avoid consuming the remaining headroom repeatedly. For multiple contexts,
-set explicit capacities within one ceiling. The budget includes private
-backings and remains charged through deferred cleanup. Check the ceiling
+set explicit capacities within one ceiling. The budget stays charged through
+deferred cleanup and release confirmation. After a failed fence, the next
+construction in that context retries cleanup. Once an async free has been
+submitted, only the fence may be retried. An ambiguous free quarantines
+the reservation and prevents replacement in that context. Check the ceiling
 and `device_reserved_bytes` in `stats()`. This is not a system quota.
 Provision separate headroom for other processes, Direct and OnDemand,
 unmanaged allocations and operator libraries.
@@ -229,7 +256,8 @@ a bounded number of index operations. Pointer and stream hash lookups are
 amortized. This excludes host allocation, contention and device work.
 
 A request spanning k distinct histories additionally visits those k slices
-and orders their outstanding uses before committing. If a wait fails, all
+and orders their outstanding uses before committing. Each distinct
+foreign stream requires at most one wait across the entire request. If a wait fails, all
 selected fragments return to the index with their old histories. Unrelated
 runs are not scanned. Live allocations and the small-region boundary can
 still prevent a contiguous fit. `trim()` waits for retired uses and compacts
@@ -301,8 +329,10 @@ is reusable only after the previous wait has been submitted successfully.
 After the local index, an arena normally tries untouched or completed space
 before migrating another stream's block. Choose `StreamReuse::AllowHandoff`
 to prefer migration. With OnDemand, `LocalFirst` protects one idle block
-per stream and aligned size when growth is possible. Automatic mode enables this protection
-on devices without reliable visibility queries.
+per stream and aligned size when growth can be retried safely. Automatic
+mode enables this protection on devices without reliable visibility queries.
+When the backend cannot classify allocation failures, both policies prefer
+an available idle block over speculative growth. Other errors propagate.
 Explicit trim, recovery from out-of-memory and final destruction can wait.
 Trim detaches idle blocks and skips handoffs in progress. The last owner
 can release a block during a handoff without waiting for the SDK. The block

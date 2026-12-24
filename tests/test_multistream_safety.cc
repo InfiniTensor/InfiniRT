@@ -31,7 +31,6 @@ void rejected(F operation) {
 
 void shared_arena(Device device, r::Stream a, r::Stream b) {
   MemoryPoolOptions o{MemoryPoolPolicy::Arena, 4096};
-  o.sharing = ArenaSharing::Shared;
   o.device_budget_bytes = 5120;
   MultiStreamMemoryPool first(device, o);
   auto second = std::make_unique<MultiStreamMemoryPool>(device, o);
@@ -71,17 +70,17 @@ void shared_arena(Device device, r::Stream a, r::Stream b) {
   auto conflict = o;
   conflict.capacity_bytes = 1024;
   rejected([&] { MultiStreamMemoryPool bad(device, conflict); });
-  conflict.sharing = ArenaSharing::Private;
   conflict.device_budget_bytes = 0;
+  rejected([&] { MultiStreamMemoryPool bad(device, conflict); });
   {
-    MultiStreamMemoryPool isolated(device, conflict);
-    check(first.stats().device_reserved_bytes == 5120 &&
-          isolated.stats().device_budget_bytes == 5120);
-    try {
-      MultiStreamMemoryPool overflow(device, conflict);
-      check(false);
-    } catch (const std::bad_alloc&) {
-    }
+    MultiStreamMemoryPool joined(device);
+    ReusableMemoryPool legacy(device);
+    auto* ptr = legacy.allocate(4096);
+    check(joined.stats().active_bytes == 4096);
+    legacy.deallocate(ptr);
+    legacy.trim();
+    check(first.stats().active_bytes == 0 &&
+          joined.stats().device_reserved_bytes == 4096);
   }
   check(first.stats().device_reserved_bytes == 4096);
   first.retire_stream(a);

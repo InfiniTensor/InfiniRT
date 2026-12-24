@@ -4,6 +4,10 @@
 #include <infini/rt/multistream_memory_pool.h>
 #include <infini/rt/reusable_memory_pool.h>
 
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+#include <cuda.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -18,6 +22,9 @@
 namespace {
 int allocations = 0;
 int waits = 0;
+thread_local int fail_wait_at = 0, fail_sync_at = 0;
+bool fail_growth = false;
+thread_local bool fail_context = false;
 bool correct_backend = false;
 bool inject = false, fail_get = false, fail_set = false;
 int frees = 0;
@@ -64,7 +71,14 @@ void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 namespace infini::rt::runtime {
+thread_local bool fail_lookup = false;
+Error StreamCreate(Stream* s) {
+  fail_lookup = std::exchange(fail_context, false);
+  return cudaStreamCreate(s);
+}
+
 Error GetDevice(int* index) {
+  if (std::exchange(fail_lookup, false)) return cudaErrorUnknown;
   if (fail_get) {
     fail_get = false;
     fail_set = true;
@@ -112,6 +126,7 @@ Error EventRecord(Event event, Stream stream) {
 }
 
 Error StreamSynchronize(Stream stream) {
+  if (fail_sync_at && !--fail_sync_at) return cudaErrorInvalidValue;
   if (retired && stream == retiring_stream) late_use = true;
   if (fail_sync && stream == fail_sync) {
     fail_sync = {};
@@ -148,7 +163,7 @@ Error FreeAsync(void* ptr, Stream stream) {
 
 Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
   if (pause_alloc) pause_alloc->wait();
-  if (++allocations == 1) {
+  if (++allocations == 1 || std::exchange(fail_growth, false)) {
     *ptr = nullptr;
     return cudaErrorMemoryAllocation;
   }
@@ -159,6 +174,7 @@ Error MallocAsync(void** ptr, std::size_t size, Stream stream) {
 
 Error StreamWaitEvent(Stream stream, Event event, unsigned flags) {
   ++waits;
+  if (fail_wait_at == waits) return cudaErrorInvalidValue;
   correct_backend = runtime_device_type() == Device::Type::kNvidia;
   if (!correct_backend) return cudaErrorInvalidDevice;
   auto status =
@@ -235,11 +251,13 @@ bool observe_during_handoff(Device gpu, runtime::Stream producer,
   MultiStreamMemoryPool pool(gpu, {policy, bytes + 4096});
   auto* block = pool.allocate(bytes, producer);
   if (mode != Transfer::Reader) pool.record_use(block, reader);
-  if (mode == Transfer::Reuse) pool.release(block);
 
   CompletionQueue queue({gpu, reader, 1});
   Resources owners;
+  // Keep distinct backing while preparing the independent observer.
+  // Otherwise OnDemand may split the very block under test.
   auto owner = pool.allocate_shared(4096, reader);
+  if (mode == Transfer::Reuse) pool.release(block);
   auto* expected = owner.get();
   owners.hold(std::move(owner));
   auto done = queue.submit_async(std::move(owners), [] {});
@@ -449,6 +467,185 @@ bool deferred_direct(Device gpu, runtime::Stream stream, bool drop_pool) {
   return direct_calls == 1;
 }
 
+bool joined_run(Device gpu, runtime::Stream a, runtime::Stream b,
+                runtime::Stream c) {
+  constexpr int count = 512, capacity = count * 256;
+  MultiStreamMemoryPool pool(gpu, {MemoryPoolPolicy::Arena, capacity});
+  std::byte* blocks[count];
+  for (int i = 0; i < count; ++i) {
+    auto stream = i % 2 ? a : b;
+    blocks[i] = pool.allocate(256, stream);
+    if (cudaMemsetAsync(blocks[i], i % 251, 256, stream) != cudaSuccess)
+      return false;
+    if (i % 4 == 0) pool.record_use(blocks[i], a);
+  }
+  for (auto* ptr : blocks) pool.release(ptr);
+  fail_wait_at = waits + 2;
+  try {
+    pool.allocate(capacity, c);
+    return false;
+  } catch (const std::runtime_error&) {
+    if (waits != fail_wait_at || pool.stats().largest_free != capacity ||
+        pool.stats().free_bytes != capacity)
+      return false;
+  }
+  auto before = waits;
+  auto* ptr = pool.allocate(capacity, c);
+  if (ptr != blocks[0] || waits != before + 2) return false;
+  unsigned char data[capacity];
+  if (cudaMemcpyAsync(data, ptr, capacity, cudaMemcpyDeviceToHost, c) !=
+          cudaSuccess ||
+      cudaStreamSynchronize(c) != cudaSuccess)
+    return false;
+  for (int i = 0; i < capacity; ++i)
+    if (data[i] != i / 256 % 251) return false;
+  pool.release(ptr);
+  return true;
+}
+
+bool retry_arena(Device gpu, runtime::Stream stream) {
+  MemoryPoolOptions opts{MemoryPoolPolicy::Arena, 4096};
+  opts.device_budget_bytes = opts.capacity_bytes;
+  int before = free_calls;
+  fail_sync_at = 1;  // Failure during construction, before publication.
+  try {
+    MultiStreamMemoryPool incomplete(gpu, opts);
+    return false;
+  } catch (const std::runtime_error&) {
+  }
+  if (free_calls != before + 1) return false;
+  for (int fence : {1, 2}) {
+    before = free_calls;
+    {
+      MultiStreamMemoryPool pool(gpu, opts);
+      fail_sync_at = fence;
+    }
+    if (free_calls != before + fence - 1) return false;
+    // Even a second failed fence cannot admit a new backing.
+    int allocated = allocations;
+    fail_sync_at = 1;
+    try {
+      MultiStreamMemoryPool premature(gpu, opts);
+      return false;
+    } catch (const std::runtime_error&) {
+    }
+    if (allocated != allocations || free_calls != before + fence - 1)
+      return false;
+    MultiStreamMemoryPool replacement(gpu, opts);
+    if (replacement.stats().device_reserved_bytes != opts.capacity_bytes ||
+        free_calls != before + 1)
+      return false;
+  }
+  CompletionQueue queue({gpu, stream, 1});
+  Resources resources;
+  {
+    MultiStreamMemoryPool pool(gpu, opts);
+    resources.hold(pool.allocate_shared(256, stream));
+  }
+  auto done = queue.submit_async(std::move(resources), [] {});
+  done.wait();
+  before = free_calls;
+  fail_sync_at = 1;
+  try {
+    queue.drain();
+    return false;
+  } catch (const std::runtime_error&) {
+  }
+  if (free_calls != before || fail_sync_at) return false;
+  MultiStreamMemoryPool recovered(gpu, opts);
+  queue.drain();
+  return free_calls == before + 1;
+}
+
+bool retry_client(Device gpu, runtime::Stream consumer) {
+  MemoryPoolOptions opts{MemoryPoolPolicy::Arena, 4096};
+  MultiStreamMemoryPool pool(gpu, opts);
+  fail_context = true;
+  try {
+    ReusableMemoryPool unknown(gpu);
+    return false;
+  } catch (const std::runtime_error&) {
+    if (fail_context || runtime::fail_lookup) return false;
+  }
+  for (bool pinned : {false, true}) {
+    std::shared_ptr<ReusableMemoryPool::PinLease> lease;
+    runtime::Stream client{};
+    {
+      ReusableMemoryPool legacy(gpu);
+      client = legacy.stream();
+      if (pinned) legacy.begin_pin_mode();
+      auto* p = legacy.allocate(4096);
+      if (cudaMemsetAsync(p, 73, 4096, client) != cudaSuccess) return false;
+      legacy.deallocate(p);
+      if (pinned) lease = legacy.commit_pin_mode();
+      fail_sync = client;
+    }
+    if (pinned && pool.stats().active_bytes != 4096) return false;
+    lease.reset();
+    if (fail_sync || pool.stats().active_bytes) return false;
+    auto* ptr = pool.allocate(4096, consumer);
+    unsigned char value = 0;
+    if (cudaMemcpyAsync(&value, ptr, 1, cudaMemcpyDeviceToHost, consumer) ||
+        cudaStreamSynchronize(consumer) || value != 73)
+      return false;
+    pool.release(ptr);
+    fail_sync = client;
+    try {
+      pool.trim();
+      return false;
+    } catch (const std::runtime_error&) {
+      if (fail_sync) return false;
+    }
+    pool.trim();
+    if (pool.stats().ready_bytes != 4096) return false;
+  }
+#ifdef INFINI_RT_TEST_CUDA_DRIVER
+  CUcontext before{}, second{};
+  if (cuCtxGetCurrent(&before) || cuCtxCreate(&second, 0, gpu.index()))
+    return false;
+  opts.device_budget_bytes = 8192;
+  fail_growth = true;
+  try {
+    MultiStreamMemoryPool failed(gpu, opts);
+    return false;
+  } catch (const std::runtime_error&) {
+    auto state = pool.stats();
+    if (fail_growth || state.device_budget_bytes ||
+        state.device_reserved_bytes != 4096)
+      return false;
+  }
+  opts.device_budget_bytes = 0;
+  opts.capacity_bytes = 8192;
+  {
+    MultiStreamMemoryPool retry(gpu, opts);
+  }
+  if (cuCtxDestroy(second) || cuCtxSetCurrent(before)) return false;
+#endif
+  return true;
+}
+
+bool dynamic_legacy(Device gpu) {
+  ReusableMemoryPool pool(gpu);
+  auto* weights = pool.allocate(4 << 20);
+  const int start = allocations, released = frees;
+  for (int dir : {0, 1, -1}) {
+    for (int i = 0; i < 384; ++i) {
+      int n = dir == 0 ? 1 : (dir > 0 ? i + 1 : 384 - i);
+      auto* p = pool.allocate((1 << 20) + n * 256);
+      pool.deallocate(p);
+      if (allocations - start != frees - released + 1) return false;
+    }
+  }
+  if (allocations != start + 2) return false;
+  fail_growth = true;
+  auto* next = pool.allocate(3 << 20);
+  pool.deallocate(next);
+  auto capacity = pool.retain_allocation(next);
+  pool.deallocate(next);
+  pool.deallocate(weights);
+  return !fail_growth && allocations == start + 4 && capacity == 3 << 20;
+}
+
 template <class Pool, class Retire>
 bool test_free(Device device, Retire retire, std::size_t bytes) {
   for (auto mode : {Fault::Pending, Fault::Before, Fault::After}) {
@@ -579,6 +776,24 @@ int main() {
     if (!retry_direct(gpu, producer, target, failure)) return 20;
   for (bool drop_pool : {false, true})
     if (!deferred_direct(gpu, producer, drop_pool)) return 21;
+  if (!joined_run(gpu, producer, consumer, target)) return 22;
+  if (!retry_arena(gpu, consumer)) return 23;
+  if (!dynamic_legacy(gpu)) return 24;
+  if (!retry_client(gpu, consumer)) return 27;
+  // Last test: the SDK consumed the pointer but returned an error.
+  // No second submission or replacement is safe for this context.
+  const int calls = free_calls;
+  const int attempts = allocations;
+  {
+    MultiStreamMemoryPool last(gpu, {MemoryPoolPolicy::Arena, 4096});
+    fault = Fault::After;
+  }
+  try {
+    MultiStreamMemoryPool replacement(gpu, {MemoryPoolPolicy::Arena, 4096});
+    return 25;
+  } catch (const std::runtime_error&) {
+  }
+  if (free_calls != calls + 1 || allocations != attempts + 1) return 26;
   if (cudaStreamDestroy(target) != cudaSuccess ||
       cudaStreamDestroy(producer) != cudaSuccess)
     return 18;

@@ -16,7 +16,7 @@ function(add_infini_rt_mixed_test target)
     if(WITH_CPU AND _gpu_backend_count GREATER 0)
         add_test(NAME ${target}_host COMMAND ${target} --host)
         set_tests_properties(${target}_host PROPERTIES TIMEOUT 120
-            FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
+            FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")
     endif()
 endfunction()
 
@@ -139,7 +139,7 @@ if(WITH_NVIDIA)
         set_tests_properties(test_nvidia_reclaim test_nvidia_peer_reclaim
             test_nvidia_batch_recovery test_nvidia_failed_batches PROPERTIES
             TIMEOUT 60 SKIP_RETURN_CODE 77
-            FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
+            FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")
     endif()
     if(WITH_CPU AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_infini_rt_test(test_cleanup_backend test_cleanup_backend.cc)
@@ -148,6 +148,10 @@ if(WITH_NVIDIA)
         set_tests_properties(test_cleanup_backend PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
         add_infini_rt_device_test(test_pool_retry test_pool_retry.cc)
         target_link_libraries(test_pool_retry PRIVATE Threads::Threads)
+        if(TARGET CUDA::cuda_driver)
+            target_link_libraries(test_pool_retry PRIVATE CUDA::cuda_driver)
+            target_compile_definitions(test_pool_retry PRIVATE INFINI_RT_TEST_CUDA_DRIVER=1)
+        endif()
         set_tests_properties(test_pool_retry PROPERTIES TIMEOUT 60)
         set_target_properties(test_pool_retry PROPERTIES ENABLE_EXPORTS ON)
     endif()
@@ -299,7 +303,7 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     target_link_libraries(test_stream_reuse PRIVATE Threads::Threads)
     set_tests_properties(test_stream_reuse PROPERTIES
                          TIMEOUT 120
-                         FAIL_REGULAR_EXPRESSION "retains resources|resources quarantined")
+                         FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_target_properties(test_completion test_stream_reuse PROPERTIES ENABLE_EXPORTS ON)
         if(WITH_CPU AND _gpu_backend_count EQUAL 0)

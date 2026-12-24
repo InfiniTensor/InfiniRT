@@ -37,6 +37,32 @@ inline std::size_t ReservationSize(Device d, const MemoryPoolOptions& o) {
   return bytes;
 }
 
+// Only protect the last idle block if failed growth can be distinguished
+// from an unrelated SDK fault. Unknown backends must use idle memory first.
+bool CanRecoverAllocation(Device::Type type);
+
+// Geometric growth is separate from error classification. For drivers
+// without attributable OOM errors, only speculate within observed free
+// memory. Never consume a driver error to retry an ambiguous allocation.
+struct SegmentGrowth {
+  std::size_t bytes;
+  bool reclaim_idle = false;
+};
+
+inline SegmentGrowth PlanGrowth(Device device, std::size_t requested,
+                                std::size_t previous) {
+  if (!previous || requested <= previous) return {requested};
+  const auto target =
+      previous <= SIZE_MAX / 2 ? std::max(requested, previous * 2) : requested;
+  if (!CanRecoverAllocation(device.type())) {
+    std::size_t free = 0, total = 0;
+    if (runtime::MemGetInfo(&free, &total) != runtime::kSuccess ||
+        std::min(free, total) < target)
+      return {requested, true};
+  }
+  return {target};
+}
+
 // Resolve public choices once. The data path operates on this immutable
 // plan. Strategies cannot bypass stream validation or retire live storage.
 struct AllocationPlan {
@@ -55,6 +81,7 @@ struct AllocationPlan {
         small_limit(o.small_request_limit),
         keep_local(
             policy == MemoryPoolPolicy::OnDemand &&
+            CanRecoverAllocation(d.type()) &&
             (o.reuse == StreamReuse::LocalFirst ||
              (o.reuse == StreamReuse::Automatic && !ReliableQuery(can_query) &&
               d.type() != Device::Type::kCpu))),

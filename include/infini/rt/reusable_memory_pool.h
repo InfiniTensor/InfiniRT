@@ -71,7 +71,7 @@ class ReusableMemoryPool {
   bool can_reuse_queued(std::byte*, runtime::Stream,
                         const runtime::GraphContext&) const;
   void deallocate(std::byte* ptr);
-  // Retain an additional logical owner and return the physical block size.
+  // Retain before final release. Returns the aligned slice size.
   std::size_t retain_allocation(void* ptr);
 
   void begin_pin_mode();
@@ -91,6 +91,9 @@ class ReusableMemoryPool {
   // Multi-stream callers need new blocks to be ready on the calling stream.
   enum class Growth { PoolStream, Adaptive };
   ReusableMemoryPool(Device device, Growth growth);
+  std::byte* allocate_with_retry_(std::size_t, runtime::Stream,
+                                  const MemoryPressureHandler&, bool exact,
+                                  std::size_t* segment = nullptr);
   static std::size_t bucket_size_(std::size_t size);
   // Only for the final cache owner, after all concurrent accesses end.
   std::size_t retained_bytes_() const noexcept;

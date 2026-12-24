@@ -11,18 +11,17 @@
 namespace infini::rt {
 
 // Arena owns a single fixed reservation. Direct bypasses reuse and calls
-// the SDK for every allocation. OnDemand is the legacy streaming cache.
+// the SDK for every allocation. OnDemand grows by native segments.
 enum class MemoryPoolPolicy { Arena, Direct, OnDemand };
 // LocalFirst keeps the last cached native block local when growing is
 // possible. AllowHandoff prefers migration over consuming untouched space.
 enum class StreamReuse { Automatic, LocalFirst, AllowHandoff };
-// Automatic shares percentage-sized arenas and isolates explicit capacities.
-// Shared also allows a bounded arena to be shared by independent consumers.
-enum class ArenaSharing { Automatic, Shared, Private };
 enum class AllocationLifetime { Temporary, Persistent };
 
 struct MemoryPoolOptions {
   MemoryPoolPolicy policy = MemoryPoolPolicy::Arena;
+  // One Arena per device and native context. Default handles join the
+  // configured Arena. Explicit incompatible configurations are rejected.
   // An explicit capacity overrides the percentage. The reserve is a floor
   // for unclaimed device memory at initialization, not a device quota.
   std::size_t capacity_bytes = 0;
@@ -33,7 +32,6 @@ struct MemoryPoolOptions {
   std::size_t small_region_bytes = 0;
   std::size_t small_request_limit = 4096;
   StreamReuse reuse = StreamReuse::Automatic;
-  ArenaSharing sharing = ArenaSharing::Automatic;
   // Aggregate Arena ceiling for this device in this runtime. Zero inherits
   // the current ceiling. An explicit ceiling lasts until the last backing
   // retires. Direct, legacy and third-party SDK allocations remain external.
@@ -54,7 +52,7 @@ struct MemoryPoolStats {
   std::size_t layout_misses = 0;
   std::size_t fragments = 0;
   std::size_t largest_free = 0;
-  // Includes independent arenas on this device, counted once per backing.
+  // Includes other native contexts on this device, once per backing.
   std::size_t device_reserved_bytes = 0;
   std::size_t device_budget_bytes = 0;  // Zero if no ceiling is in effect.
 };
@@ -127,7 +125,15 @@ class MultiStreamMemoryPool {
   PoolFreeDiagnostics free_diagnostics() const;
 
  private:
+  friend class ReusableMemoryPool;
   struct State;
+  explicit MultiStreamMemoryPool(std::unique_ptr<State>);
+  static std::unique_ptr<MultiStreamMemoryPool> existing_(Device, void*,
+                                                          bool identified,
+                                                          runtime::Stream);
+  std::byte* borrow_(std::size_t, runtime::Stream, bool capture);
+  void return_slice_(void*) noexcept;
+  void close_client_() noexcept;
 
   std::unique_ptr<State> state_;
 };

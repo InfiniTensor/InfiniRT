@@ -55,12 +55,8 @@ struct Runtime<Device::Type::kMetax>
   static Error PeekAtLastError() { return mcPeekAtLastError(); }
   static Error GetLastError() { return mcGetLastError(); }
 
-  static Error AllocationPendingError() { return mcPeekAtLastError(); }
-
-  // MACA also reports a bad context as mcErrorMemoryAllocation.
-  static bool AllocationIsOOM(Error) { return false; }
-
-  static Error PrepareAllocationRetry(Error error) { return error; }
+  // MACA also reports a bad context as mcErrorMemoryAllocation. Leave
+  // allocation recovery unsupported so idle storage is handed off first.
 
   static constexpr auto Malloc = [](auto&&... args) {
     return mcMalloc(std::forward<decltype(args)>(args)...);

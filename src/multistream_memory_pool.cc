@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -35,8 +36,11 @@ void RequireEager(Device device) {
 
 struct MultiStreamMemoryPool::State {
   struct Cache;
+  State() = default;
   State(Device device, MemoryPoolOptions options);
   std::shared_ptr<Cache> cache;
+  // Preallocated transfer node, only present on a Legacy client.
+  std::list<Stream> owned;
 };
 
 struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
@@ -73,6 +77,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   }
 
   std::size_t retained() const {
+    if (arena) return plan->capacity;
     return backing ? backing->retained_bytes_() : 0;
   }
 
@@ -84,7 +89,13 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       retirement = std::make_shared<detail::DirectRetirement>();
     general.keep_local = plan->keep_local;
     if (plan->capacity) {
-      auto* base = backing->allocate_exact(plan->capacity);
+      // The reservation has a single owner. Do not bury its release
+      // inside a nested allocator destructor that cannot signal failure.
+      auto status = caps.async_allocation
+                        ? runtime::MallocAsync(&arena, bytes, backing->stream())
+                        : runtime::Malloc(&arena, bytes);
+      detail::Check(status, "reserve arena");
+      auto* base = static_cast<std::byte*>(arena);
       if (device.type() != Device::Type::kCpu)
         detail::Check(runtime::StreamSynchronize(backing->stream()),
                       "initialize arena");
@@ -202,14 +213,15 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
 
   std::byte* checkout(
       std::size_t bytes, Stream stream, bool shared,
-      AllocationLifetime lifetime = AllocationLifetime::Temporary) {
+      AllocationLifetime lifetime = AllocationLifetime::Temporary,
+      bool capture = false) {
     if (!bytes) return nullptr;
     detail::PoolActivity::Call call(activity);
     if (lifetime != AllocationLifetime::Temporary &&
         lifetime != AllocationLifetime::Persistent)
       throw std::invalid_argument("invalid allocation lifetime");
     auto device = device_;
-    RequireEager(device);
+    if (!capture) RequireEager(device);
     detail::RequireExplicitStream(device, stream);
     // A cache hit runs no user callback and never selects another device.
     // Avoid setting the current device again on return. Growth has its
@@ -220,13 +232,24 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         runtime::GetDevice(&current) != runtime::kSuccess ||
         current != device.index())
       guard.emplace(device.type(), device.index(), true);
-    validate(stream);
+    if (capture)
+      validate_context(stream);
+    else
+      validate(stream);
     const bool direct = plan->policy == MemoryPoolPolicy::Direct;
     const auto size = direct ? bytes : ReusableMemoryPool::bucket_size_(bytes);
     std::unique_lock<std::mutex> lock(mutex);
     if (!direct) {
       auto available = [&](Region& region) {
-        return region.available(size, stream, plan->prefer_handoff);
+        if (!capture)
+          return region.available(size, stream, plan->prefer_handoff);
+        // Capture may only consume memory that needs no SDK operation.
+        auto lane = region.lanes.find(stream);
+        if (lane != region.lanes.end()) {
+          auto* b = lane->second.idle.fit(size);
+          if (b && b->readers.empty()) return b;
+        }
+        return region.ready.fit(size);
       };
       auto* block = plan->small(bytes, lifetime) ? available(small) : nullptr;
       if (!block) block = available(general);
@@ -244,9 +267,15 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         try {
           if (selected.wait) {
             lock.unlock();
-            selected.order(stream, [this](const Block& b, Stream target) {
-              join(b, target);
-            });
+            selected.order(
+                stream,
+                [this](const Block& b, Stream target) { join(b, target); },
+                [&](const auto& sources) {
+                  for (auto source : sources) validate(source);
+                  for (auto source : sources)
+                    detail::OrderAfter(stream, source, caps.stream_query,
+                                       &dependencies.events);
+                });
             lock.lock();
           }
           auto& result = commit(selected, size, high, stream);
@@ -258,6 +287,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           throw;
         }
       }
+      if (capture) throw std::runtime_error("no capture-ready arena slice");
       if (plan->capacity) {
         MemoryPoolStats space;
         snapshot_space(space);
@@ -269,6 +299,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       }
     }
 
+    // OnDemand adds disjoint segments to the same spatial index. A
+    // growing shape can leave reusable tail space on its own stream.
+    auto segment = direct ? bytes : general.largest();
     lock.unlock();
     std::unique_ptr<detail::DirectAllocation> native;
     std::byte* data;
@@ -277,17 +310,28 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           detail::DirectAllocation::create(device, context, bytes, retirement);
       data = native->data;
     } else {
-      data = backing->allocate_on_stream(bytes, stream, [this] { drain(); });
+      data = backing->allocate_with_retry_(
+          size, stream, [this] { drain(); }, true, &segment);
     }
     try {
       lock.lock();
-      auto& b = blocks.try_emplace(data, data, size, general).first->second;
+      auto& b = blocks.try_emplace(data, data, segment, general).first->second;
       adopt(b, stream);
       b.direct = std::move(native);
-      activate(b, shared, bytes);
+      auto& result =
+          segment > size
+              ? commit({&b, &b, false}, size,
+                       lifetime == AllocationLifetime::Persistent, stream)
+              : b;
+      activate(result, shared, bytes);
+      return result.ptr;
     } catch (...) {
       if (lock.owns_lock()) {
-        blocks.erase(data);
+        auto it = blocks.find(data);
+        if (it != blocks.end()) {
+          drop(it->second);
+          blocks.erase(it);
+        }
         lock.unlock();
       }
       if (native) {
@@ -298,7 +342,6 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       }
       throw;
     }
-    return data;
   }
 
   struct Owner {
@@ -428,6 +471,68 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     }
   }
 
+  // A client can go away while another thread is checking out one of
+  // its returned slices. Keep its stream alive through waits and rollback.
+  // The drain mutex protects checkpoint references. The index mutex protects
+  // the transition from stream-ordered to ready, never the SDK fence.
+  std::list<Stream> closing;
+
+  bool detach_stream(Stream s) {
+    std::unique_lock<std::mutex> drain(drain_mutex, std::try_to_lock);
+    if (!drain || checkpoints.count(s)) return false;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto& entry : blocks) {
+      auto& b = entry.second;
+      if (b.handoffs || (!b.live && !b.indexed)) return false;
+      if ((b.primary == s && (b.live || !b.readers.empty())) ||
+          std::find(b.readers.begin(), b.readers.end(), s) != b.readers.end())
+        return false;
+    }
+    Block* ready = nullptr;
+    for (auto& entry : blocks) {
+      auto& b = entry.second;
+      if (!b.indexed || !b.lane || b.primary != s) continue;
+      unlink(b);
+      b.next = ready;
+      ready = &b;
+    }
+    while (ready) {
+      auto* b = ready;
+      ready = std::exchange(b->next, nullptr);
+      drop(*b);
+      b->primary = {};
+      publish(*b);
+    }
+    return true;
+  }
+
+  void close_streams(std::list<Stream>& pending) {
+    // Requeue before leaving, including on context or fence failure.
+    // The nodes were allocated when the clients joined the arena.
+    struct KeepPending {
+      Cache& cache;
+      std::list<Stream>& pending;
+      ~KeepPending() {
+        if (pending.empty()) return;
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        cache.closing.splice(cache.closing.end(), pending);
+      }
+    } keep{*this, pending};
+    detail::PoolCleanupScope guard(device_, context);
+    for (auto it = pending.begin(); it != pending.end();) {
+      auto s = *it;
+      detail::Check(runtime::StreamSynchronize(s), "fence retired pool stream");
+      if (!detach_stream(s)) {
+        ++it;
+        continue;
+      }
+      it = pending.erase(it);
+      auto status = runtime::StreamDestroy(s);
+      if (status != runtime::kSuccess) detail::PhysicalPhase::report(status, 0);
+      detail::Check(status, "destroy retired pool stream");
+    }
+  }
+
   // Serialize checkpoint retries, but leave the cache available while
   // waiting. Only blocks detached before recording belong to this drain.
   void drain(bool disposing = false) {
@@ -440,7 +545,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       throw std::invalid_argument("foreign pool context");
     if (retirement)
       detail::Check(retirement->retry(), "retry direct allocation cleanup");
-    std::lock_guard<std::mutex> drain_lock(drain_mutex);
+    std::unique_lock<std::mutex> drain_lock(drain_mutex);
     auto status = dependencies.events.clear();
     if (status != runtime::kSuccess) {
       if (!disposing) detail::Check(status, "destroy stream dependency");
@@ -480,16 +585,18 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       }
       while (pending) {
         auto* b = pending;
-        if (!plan->capacity) backing->deallocate(b->ptr);
         pending = b->next;
         drop(*b);
-        if (plan->capacity) {
-          b->next = nullptr;
-          b->readers.clear();
-          b->primary = {};
-          publish(*b);
-        } else {
-          blocks.erase(b->ptr);
+        b->next = nullptr;
+        b->readers.clear();
+        b->primary = {};
+        auto& span = publish(*b);
+        // Trim may release a native segment only after all of its
+        // slices have joined and coalesced, including older ready tails.
+        if (!plan->capacity && !span.before && !span.after) {
+          backing->deallocate(span.ptr);
+          unlink(span);
+          blocks.erase(span.ptr);
         }
       }
     } catch (...) {
@@ -504,6 +611,13 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       }
       throw;
     }
+    if (!closing.empty()) {
+      std::list<Stream> pending_streams;
+      pending_streams.splice(pending_streams.end(), closing);
+      lock.unlock();
+      drain_lock.unlock();
+      close_streams(pending_streams);
+    }
   }
 
   static void dispose(Cache* state) noexcept {
@@ -513,17 +627,50 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       reclaim(state);
   }
 
+  // After a successful submission retry only the fence. An SDK free
+  // returning an error may have consumed the pointer and is never replayed.
+  enum class Release { Owned, Submitted, Uncertain };
+  Release release_state = Release::Owned;
+  void* arena = nullptr;
+
+  void close_arena() {
+    if (!arena) return;
+    if (release_state == Release::Uncertain)
+      throw std::runtime_error("arena free outcome unknown");
+    if (release_state == Release::Owned) {
+      detail::Check(runtime::StreamSynchronize(backing->stream()),
+                    "drain arena backing");
+      release_state = Release::Uncertain;
+      auto status = caps.async_allocation
+                        ? runtime::FreeAsync(arena, backing->stream())
+                        : runtime::Free(arena);
+      if (status != runtime::kSuccess) throw FailedCheckpoint{status};
+      release_state = Release::Submitted;
+    }
+    if (caps.async_allocation)
+      detail::Check(runtime::StreamSynchronize(backing->stream()),
+                    "confirm arena release");
+    arena = nullptr;
+  }
+
   static void reclaim(detail::ReclaimNode* node) noexcept {
     auto* state = static_cast<Cache*>(node);
+    if (!cleanup(state)) state->reservation.retain(state);
+  }
+
+  static bool cleanup(Cache* state) noexcept {
     std::optional<detail::PhysicalPhase> phase;
     if (state->device_.type() != Device::Type::kCpu) phase.emplace();
     try {
       auto device = state->device_;
       detail::PoolCleanupScope guard(device, state->context);
-      state->drain(true);
+      if (state->plan && (!state->plan->capacity || state->arena))
+        state->drain(true);
       if (state->usage.active_allocations)
         throw std::logic_error("pool still has live allocations");
+      state->close_arena();
       delete state;
+      return true;
     } catch (FailedCheckpoint error) {
       detail::PhysicalPhase::report(error.status, state->retained());
       if (error.cleanup != runtime::kSuccess)
@@ -544,6 +691,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           "MultiStreamMemoryPool retains resources after cleanup failure\n",
           stderr);
     }
+    return false;
   }
 
   detail::ArenaReservation<Cache> reservation;
@@ -574,6 +722,42 @@ MultiStreamMemoryPool::MultiStreamMemoryPool(Device device)
 MultiStreamMemoryPool::MultiStreamMemoryPool(Device device,
                                              MemoryPoolOptions options)
     : state_(std::make_unique<State>(device, options)) {}
+
+MultiStreamMemoryPool::MultiStreamMemoryPool(std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+
+std::unique_ptr<MultiStreamMemoryPool> MultiStreamMemoryPool::existing_(
+    Device d, void* key, bool identified, Stream stream) {
+  auto cache =
+      detail::ArenaReservation<State::Cache>::existing(d, key, identified);
+  if (!cache) return {};
+  auto state = std::make_unique<State>();
+  if (stream) state->owned.push_back(stream);
+  state->cache = std::move(cache);
+  return std::unique_ptr<MultiStreamMemoryPool>(
+      new MultiStreamMemoryPool(std::move(state)));
+}
+
+std::byte* MultiStreamMemoryPool::borrow_(std::size_t bytes, Stream s,
+                                          bool capture) {
+  return state_->cache->checkout(bytes, s, true, AllocationLifetime::Temporary,
+                                 capture);
+}
+
+void MultiStreamMemoryPool::return_slice_(void* ptr) noexcept {
+  state_->cache->release(static_cast<std::byte*>(ptr), true);
+}
+
+void MultiStreamMemoryPool::close_client_() noexcept {
+  auto& c = *state_->cache;
+  auto& owned = state_->owned;
+  if (owned.empty()) return;
+  try {
+    c.close_streams(owned);
+  } catch (...) {
+    detail::PhysicalPhase::report(static_cast<runtime::Error>(1), 0);
+  }
+}
 
 MemoryPoolStats MultiStreamMemoryPool::stats() const {
   auto& c = *state_->cache;

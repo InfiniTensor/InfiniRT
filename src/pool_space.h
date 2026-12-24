@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,11 +42,10 @@ struct PoolSpace {
     ExtentLink<Block> local, global;
 
     // Only the head of a multi-fragment free run carries its aggregate
-    // length and exclusive end offset. OnDemand has no physical neighbors
-    // and uses the spare length link for its migration index instead.
+    // length and exclusive end. Links never cross SDK segment boundaries.
     Block* tail = nullptr;
     std::size_t length = 0, end = 0;
-    ExtentLink<Block> by_length, by_end;
+    ExtentLink<Block> by_length, by_end, by_migration;
   };
 
   struct Lane {
@@ -58,10 +58,10 @@ struct PoolSpace {
     using Index = FreeExtents<Block, &Block::global>;
     using Lengths = FreeExtents<Block, &Block::by_length, &Block::length>;
     using Ends = FreeExtents<Block, &Block::by_end, &Block::end>;
-    Index ready, retired{SIZE_MAX};
-    Lengths runs;
-    Ends ends;
-    FreeExtents<Block, &Block::by_length> movable{SIZE_MAX};
+    Index ready{SIZE_MAX}, retired{SIZE_MAX};
+    Lengths runs{SIZE_MAX};
+    Ends ends{SIZE_MAX};
+    FreeExtents<Block, &Block::by_migration> movable{SIZE_MAX};
     std::unordered_map<Stream, Lane> lanes;
     std::byte* base = nullptr;
     std::size_t limit = SIZE_MAX;
@@ -83,16 +83,15 @@ struct PoolSpace {
     }
 
     Block* available(std::size_t bytes, Stream stream, bool prefer_handoff) {
-      auto suitable = [&](Block* b) { return b && (base || b->size == bytes); };
       auto it = lanes.find(stream);
       if (it != lanes.end()) {
         auto* b = it->second.idle.fit(bytes);
-        if (suitable(b)) return b;
+        if (b) return b;
       }
       if (!prefer_handoff)
         if (auto* b = ready.fit(bytes)) return b;
       auto* b = keep_local ? movable.fit(bytes) : retired.fit(bytes);
-      if (suitable(b)) return b;
+      if (b) return b;
       if (prefer_handoff)
         if (auto* free = ready.fit(bytes)) return free;
       return runs.fit(bytes);
@@ -138,9 +137,15 @@ struct PoolSpace {
     // The first end above an interior address gives the containing run.
     // No relabeling of interior nodes is needed when a run splits.
     static bool idle(Block* b) { return b && b->indexed; }
+    std::size_t position(const Block* b) const {
+      // A single arena has compact offsets. OnDemand indexes disjoint
+      // SDK segments by address without subtracting unrelated pointers.
+      return base ? static_cast<std::size_t>(b->ptr - base)
+                  : reinterpret_cast<std::uintptr_t>(b->ptr);
+    }
     Block* head(Block* b) const {
       if (!idle(b->before)) return b;
-      auto* first = ends.fit(static_cast<std::size_t>(b->ptr - base) + 1);
+      auto* first = ends.fit(position(b) + 1);
       assert(first && first->ptr <= b->ptr);
       return first;
     }
@@ -155,7 +160,7 @@ struct PoolSpace {
       first->tail = last;
       first->length =
           static_cast<std::size_t>(last->ptr - first->ptr) + last->size;
-      first->end = static_cast<std::size_t>(first->ptr - base) + first->length;
+      first->end = position(first) + first->length;
       runs.insert(first);
       ends.insert(first);
     }
@@ -216,7 +221,7 @@ struct PoolSpace {
     drop(right);
     blocks.erase(right.ptr);
   }
-  void publish(Block& b, bool new_work = true) noexcept {
+  Block& publish(Block& b, bool new_work = true) noexcept {
     Block* span = &b;
     if (compatible(b, b.after)) {
       unlink(*b.after);
@@ -230,6 +235,7 @@ struct PoolSpace {
     if (new_work && span->lane) dirty = true;
     span->region.connect(*span);
     span->region.index(*span);
+    return *span;
   }
 
   struct Claim {
@@ -240,12 +246,22 @@ struct PoolSpace {
       return b.lane && (b.primary != target || !b.readers.empty());
     }
     // Only internal links are stable with the cache mutex released.
-    template <class Join>
-    void order(Stream target, Join join) const {
-      for (auto* b = first;; b = b->after) {
-        if (needs_wait(*b, target)) join(*b, target);
-        if (b == last) return;
+    template <class Join, class Order>
+    void order(Stream target, Join join, Order order_sources) const {
+      if (first == last) {
+        join(*first, target);
+        return;
       }
+      // All fragments are detached. One event per distinct stream fences
+      // every earlier use, including when a reader is also a producer.
+      std::unordered_set<Stream> sources;
+      for (auto* b = first;; b = b->after) {
+        if (b->lane) sources.insert(b->primary);
+        sources.insert(b->readers.begin(), b->readers.end());
+        if (b == last) break;
+      }
+      sources.erase(target);
+      order_sources(sources);
     }
   };
 
