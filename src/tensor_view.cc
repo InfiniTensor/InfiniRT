@@ -1,10 +1,9 @@
 #include "tensor_view.h"
 
 #include <algorithm>
-#include <cassert>
+#include <limits>
 #include <stdexcept>
 
-#include "dispatcher.h"
 #include "layout_contiguity.h"
 
 namespace infini::rt {
@@ -21,10 +20,23 @@ TensorView TensorView::operator[](const Index& index) const {
   const ShapeView shape_view = shape();
   const StridesView strides_view = strides();
 
-  return {reinterpret_cast<decltype(data_)>(
-              reinterpret_cast<decltype(index)>(data_) +
-              GetEffectiveIndex(index, shape_view[0]) * strides_view[0] *
-                  element_size()),
+  if (shape_view.empty() || shape_view.size() != strides_view.size())
+    throw std::invalid_argument(
+        "index requires matching non-scalar shape and strides");
+  const Size i = GetEffectiveIndex(index, shape_view[0]);
+  auto p = reinterpret_cast<std::uintptr_t>(data_);
+  if (p && i) {
+    const auto step = strides_view[0];
+    const Size mag = step < 0 ? Size(-(step + 1)) + 1 : Size(step);
+    const auto room =
+        step < 0 ? p : std::numeric_limits<std::uintptr_t>::max() - p;
+    const auto width = element_size();
+    if (mag > room / i / width)
+      throw std::overflow_error("tensor address overflow");
+    const auto delta = i * mag * width;
+    p = step < 0 ? p - delta : p + delta;
+  }
+  return {reinterpret_cast<void*>(p),
           ShapeView{shape_view.data() + 1, shape_view.size() - 1}, dtype_,
           device_,
           StridesView{strides_view.data() + 1, strides_view.size() - 1}};
@@ -67,6 +79,8 @@ TensorView::Size TensorView::element_size() const {
 }
 
 TensorView TensorView::T() const {
+  if (ndim() != 2 || strides().size() != 2)
+    throw std::invalid_argument("T requires a matrix");
   const ShapeView shape_view = shape();
   const StridesView strides_view = strides();
 
@@ -104,27 +118,17 @@ const DataType TensorView::DefaultDataType() { return DataType::kFloat32; }
 Device TensorView::DefaultDevice() { return Device{Device::Type::kCpu}; }
 
 std::string TensorView::ToStringHelper() const {
-  if (ndim() == 0) {
-    return DispatchFunc<Device::Type::kCpu,
-                        ConcatType<FloatTypes, AllIntTypes>>(
-        dtype_,
-        [&](auto tag) {
-          using T = typename decltype(tag)::type;
-          return std::to_string(*static_cast<T*>(data_));
-        },
-        "TensorView::ToStringHelper()");
-  }
-
-  std::string result{"["};
-
-  for (auto i{Index{0}}; i < shape()[0]; ++i) {
-    result += operator[](i).ToStringHelper() + ", ";
-  }
-
-  result.pop_back();
-  result.back() = ']';
-
-  return result;
+  // A view may describe device memory, a planning placeholder or a
+  // zero-sized region. Formatting must never access the payload.
+  auto format = [](auto values) {
+    std::string result{"["};
+    for (Size i = 0; i < values.size(); ++i) {
+      if (i) result += ", ";
+      result += std::to_string(values[i]);
+    }
+    return result + "]";
+  };
+  return "shape=" + format(shape()) + ", strides=" + format(strides());
 }
 
 bool TensorView::IsMergeable(TensorView::Size dim_start,

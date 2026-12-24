@@ -34,6 +34,16 @@ class Tensor {
   const void* data() const& { return view().data(); }
   const void* data() const&& = delete;
   void* mutable_data() &;
+  // Explicit handoff points. Reuse the returned pointer for this phase.
+  const void* data(runtime::Stream reader) const& {
+    storage_.record_stream(reader);
+    return view_.data();
+  }
+  const void* data(runtime::Stream) const&& = delete;
+  void* mutable_data(runtime::Stream writer) & {
+    storage_.record_stream(writer, Access::ReadWrite);
+    return view_.data();
+  }
   TensorView::ShapeView shape() const& { return view().shape(); }
   TensorView::ShapeView shape() const&& = delete;
   TensorView::StridesView strides() const& { return view().strides(); }
@@ -72,7 +82,7 @@ class Tensor {
             runtime::Stream stream = nullptr) const;
 
   const TensorView& view() const& {
-    require(Access::ReadOnly);
+    if (!storage_.valid()) require(Access::ReadOnly);
     return view_;
   }
   const TensorView& view() const&& = delete;

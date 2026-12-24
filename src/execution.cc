@@ -59,11 +59,67 @@ void require_eager(bool query, const ExecutionContext& c) {
   if (capture != r::CaptureState::Detached)
     throw std::logic_error("use graph-owned resources during capture");
 }
+// Only terminal failures enter this path. No callbacks, allocation, or
+// SDK calls under the lock, including during process teardown.
+std::atomic_flag diag_lock = ATOMIC_FLAG_INIT;
+ExecutionDiagnostics diagnostics;
+struct DiagLock {
+  DiagLock() {
+    while (diag_lock.test_and_set(std::memory_order_acquire)) {
+    }
+  }
+  ~DiagLock() { diag_lock.clear(std::memory_order_release); }
+};
+void report(CleanupIssue issue, const ExecutionContext& ctx, std::size_t bytes,
+            std::optional<r::Error> status = {}) noexcept {
+  DiagLock lock;
+  diagnostics.last_device = ctx.device;
+  diagnostics.last_generation = ctx.generation;
+  diagnostics.last_issue = issue;
+  diagnostics.last_status = status;
+  diagnostics.quarantined_bytes += bytes;
+  switch (issue) {
+    case CleanupIssue::QueuePending:
+      ++diagnostics.quarantined_queues;
+      break;
+    case CleanupIssue::GraphPending:
+      ++diagnostics.quarantined_graphs;
+      break;
+    case CleanupIssue::CapturePending:
+      ++diagnostics.unconfirmed_captures;
+      break;
+    case CleanupIssue::NativeClose:
+      ++diagnostics.native_close_failures;
+      break;
+    case CleanupIssue::None:
+      break;
+  }
+}
 void validate(const ExecutionContext& c) {
   detail::RequireExplicitStream(c.device, c.stream);
   if (!c.generation) throw std::invalid_argument("nonzero generation required");
 }
 }  // namespace
+void detail::ReportEventClose(const ExecutionContext& c,
+                              r::Error status) noexcept {
+  report(CleanupIssue::NativeClose, c, 0, status);
+}
+
+ExecutionDiagnostics execution_diagnostics() noexcept {
+  DiagLock lock;
+  return diagnostics;
+}
+
+ExecutionContext ExecutionContext::on(Device d, r::Stream stream,
+                                      Allocator* a) {
+  detail::RequireExplicitStream(d, stream);
+  if (auto* bound = dynamic_cast<StreamBoundAllocator*>(a);
+      bound && bound->allocation_stream() != stream)
+    throw std::invalid_argument("context allocator stream mismatch");
+  static std::atomic<std::uint64_t> generation{1};
+  return {d, stream, generation.fetch_add(1, std::memory_order_relaxed), a};
+}
+
 AbiInfo library_abi() noexcept { return header_abi; }
 
 Capabilities capabilities(Device device) {
@@ -113,6 +169,29 @@ Storage ExecutionContext::workspace(std::size_t bytes,
     throw std::invalid_argument("workspace contract");
   return s.region(0, bytes);
 }
+void ExecutionContext::wait(const Completion& producer) const {
+  validate(*this);
+  auto state = producer.state_;
+  if (!state) throw std::logic_error("empty completion");
+  if (detail::managed_capture_active())
+    throw std::logic_error("external completion during capture");
+  // A CPU producer has already completed inline. A CPU consumer performs
+  // the normal host wait. Never pass a managed event across backend types.
+  if (device.type() == Type::kCpu || state->ctx.device.type() == Type::kCpu) {
+    producer.wait();
+    return;
+  }
+  // A host observer may be blocked waiting for this producer. Only
+  // serialize with the ownership transfer that consumes the event.
+  {
+    std::lock_guard<std::mutex> lock(state->ownership);
+    if (state->event) return wait(state->ctx.device, state->event);
+  }
+  // The event is consumed only after completion is proven.
+  std::lock_guard<std::mutex> lock(state->observer);
+  if (state->cleanup) Check(*state->cleanup, "producer completion cleanup");
+}
+
 void ExecutionContext::wait(Device source, r::Event producer) const {
   validate(*this);
   if (!producer) throw std::invalid_argument("missing producer event");
@@ -188,7 +267,17 @@ struct CompletionQueue::State {
   bool detached = false;
   bool query_capture = false;
   r::GraphContext native;
+  std::optional<unsigned long long> stream_id;
   void require_context() const {
+    // Some SDKs forbid stream ID queries during capture.
+    require_eager(query_capture, ctx);
+    if (stream_id) {
+      unsigned long long current{};
+      Check(r::StreamGetId(ctx.stream, &current),
+            "query queue stream identity");
+      if (current != *stream_id)
+        throw std::invalid_argument("stale queue stream");
+    }
     if (!native.valid()) return;
     // The stream is borrowed and cannot be replaced during this queue's
     // lifetime. Only the thread's current context can change between calls.
@@ -252,7 +341,7 @@ struct CompletionQueue::State {
   };
 
   std::optional<r::Error> finish_checkpoint(Completion::State& checkpoint,
-                                             bool block, bool prefix_complete) {
+                                            bool block, bool prefix_complete) {
     using Evidence = Completion::State::Evidence;
     auto evidence = Evidence::Event;
     if (&checkpoint == unrecorded && prefix_complete) {
@@ -373,7 +462,6 @@ struct CompletionQueue::State {
         detail::DeviceScope guard(s->ctx.device.type(), s->ctx.device.index(),
                                   true);
         s->require_context();
-        require_eager(s->query_capture, s->ctx);
         s->collect(Collection::Drain);
         s->maintain(true);
       } catch (...) {
@@ -381,6 +469,14 @@ struct CompletionQueue::State {
           // Quarantine only unconfirmed owners. An already retired
           // allocation must not be stranded by a later failed marker.
           if (s->reclaimer) s->reclaimer->drain();
+          std::optional<r::Error> status;
+          try {
+            throw;
+          } catch (const detail::NativeError& ex) {
+            status = ex.status;
+          } catch (...) {
+          }
+          report(CleanupIssue::QueuePending, s->ctx, s->bytes, status);
           std::fputs("InfiniRT completion unknown, resources quarantined\n",
                      stderr);
           return;
@@ -411,6 +507,7 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
     throw std::invalid_argument("completion queue unavailable");
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
   const auto features = r::GetExtensionCapabilities();
+  require_eager(features.capture_query, ctx);
   state_.reset(new State{ctx, batches, bytes});
   if (ctx.device.type() != Type::kCpu) {
     if (features.stream_context || features.current_context) {
@@ -418,6 +515,9 @@ CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
       if (!state_->native.valid())
         throw std::invalid_argument("unknown or foreign queue stream context");
     }
+    if (features.stream_id)
+      Check(r::StreamGetId(ctx.stream, &state_->stream_id.emplace()),
+            "bind queue stream identity");
     state_->reclaimer = std::make_shared<detail::Reclaimer>(ctx.device);
   }
   state_->query_capture = features.capture_query;
@@ -448,7 +548,6 @@ Completion CompletionQueue::submit_impl(Resources incoming,
   Resources resources = std::move(pending);
   resources.validate(s.ctx.device);
   s.require_context();
-  require_eager(s.query_capture, s.ctx);
   if (s.ctx.device.type() == Type::kCpu) {
     auto ready = track ? Completion(s.ctx) : Completion{};
     work();
@@ -487,12 +586,16 @@ Completion CompletionQueue::submit_impl(Resources incoming,
   return result;
 }
 
+QueueStats CompletionQueue::stats() const {
+  auto& s = state();
+  State::Scope scope(s);
+  return {s.count, s.bytes, s.unrecorded || s.queue.deferred()};
+}
 void CompletionQueue::poll() {
   auto& s = state();
   State::Scope scope(s);
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   s.require_context();
-  require_eager(s.query_capture, s.ctx);
   s.collect(State::Collection::Poll);
   if (s.reclaimer)
     Check(s.reclaimer->collect_handles(false), "retire SDK handles");
@@ -502,7 +605,6 @@ void CompletionQueue::drain() {
   State::Scope scope(s);
   detail::DeviceScope guard(s.ctx.device.type(), s.ctx.device.index(), true);
   s.require_context();
-  require_eager(s.query_capture, s.ctx);
   s.collect(State::Collection::Drain);
   s.maintain(true);
   if (s.reclaimer) {
@@ -577,10 +679,12 @@ struct detail::GraphState : detail::HandleNode {
   static void dispose(std::unique_ptr<GraphState> state) noexcept {
     detail::DeviceScope guard(state->ctx.device.type(),
                               state->ctx.device.index());
-    if (!guard.active() ||
-        (state->submitted &&
-         (!state->replay_stream_ready() ||
-          r::StreamSynchronize(state->ctx.stream) != r::kSuccess))) {
+    std::optional<r::Error> status;
+    if (guard.active() && state->submitted && state->replay_stream_ready())
+      status = r::StreamSynchronize(state->ctx.stream);
+    if (!guard.active() || (state->submitted && status != r::kSuccess)) {
+      report(CleanupIssue::GraphPending, state->ctx,
+             state->resources.retained_bytes(), status);
       std::fputs("InfiniRT graph completion unknown, resources quarantined\n",
                  stderr);
       (void)state.release();
@@ -615,6 +719,7 @@ struct detail::GraphState : detail::HandleNode {
       auto status = r::GraphDestroy(std::exchange(graph, nullptr));
       if (first == r::kSuccess) first = status;
     }
+    if (first != r::kSuccess) report(CleanupIssue::NativeClose, ctx, 0, first);
     return first;
   }
   ~GraphState() {
@@ -659,6 +764,8 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
   }
   state->graph = end.graph;
   if (end.state != r::CaptureState::Detached) {
+    report(CleanupIssue::CapturePending, c, state->resources.retained_bytes(),
+           end.status);
     (void)state.release();
     throw std::runtime_error(
         "unconfirmed capture end, stream and resources quarantined");

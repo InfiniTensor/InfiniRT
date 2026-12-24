@@ -137,6 +137,7 @@ class MultiStreamMemoryPool {
   static runtime::Error retry_cleanup(Device, MemoryPoolPolicy);
 
  private:
+  friend class Storage;
   friend class StreamMemoryPool;
   friend struct detail::RuntimeMemory;
   friend struct detail::RawPoolClient;

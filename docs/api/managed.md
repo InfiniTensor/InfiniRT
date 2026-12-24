@@ -64,13 +64,31 @@ The zero-copy contract covers RT-owned allocations. Frameworks cooperate
 on a single writer and any number of readers per allocation, including
 all its aliases. A `read_only()` projection restricts checked operations.
 A caller holding a raw pointer is responsible for respecting access rights.
-With the built-in multi-stream pool, allocate via a bound `MemoryClient`,
-then call `pool.record_use(t.storage(), reader)` before enqueuing each
-reader and `pool.acquire(t.storage(), writer)` after those submissions
-and before the next write. Use the same pool instance or shared pool domain.
-Retain owners through completion and retire streams before destroying them.
-A shared owner alone supplies no stream ordering. For other allocators or
-external streams, arrange completion with their own APIs or explicit fences.
+For managed accelerator work include `<infini/rt/memory_manager.h>`,
+bind once and use the client for both outputs
+and workspaces. Each phase below starts **after** the preceding work has
+been submitted. Keep the stream handles live until retirement.
+
+```cpp
+// memory is a MemoryManager. a, b, c are explicit streams on its device.
+auto client = memory.bind(a);
+auto t = client.empty({{32, 64}, DataType::kFloat32, {}});
+auto workspace = client.allocate(4096);
+auto* first = t.mutable_data();  // submit producer on a
+const auto* left = t.data(b);   // submit reader on b
+const auto* right = t.data(c);  // submit reader on c
+auto* next = t.mutable_data(a);  // submit next writer on a after both reads
+```
+
+Use the no-stream accessors inside an already ordered phase. They perform
+no synchronization. The stream overloads order access to the entire
+allocation, including when called on a slice. The original strategy handles
+the transition. Use `storage.record_stream(stream, access)` for workspaces.
+Retain owners until all uses have been submitted and keep external owners
+through completion. A shared owner alone supplies no stream ordering.
+Device allocations without a stream-aware owner reject these transitions.
+Use explicit completion dependencies for externally managed buffers.
+See the [InfiniOps integration guide](../infiniops-handoff.md).
 
 `clone` always creates a dense copy. `contiguous` aliases an already
 contiguous input and `to` aliases a same-device input. `copy_from`
@@ -83,6 +101,9 @@ device transfers and implicit conversions are unsupported.
 
 ## Execution and completion
 
+Prefer `auto ctx = ExecutionContext::on(device, stream, &client);` once per
+stream lifetime. Copy that context for its queues, capture and replay.
+Calling the factory again assigns a different generation.
 An execution context borrows its stream and allocator. Use an explicit stream
 on accelerators and increment the nonzero generation whenever its context or
 stream is replaced. Keep them live until all dependent objects are destroyed.
@@ -159,7 +180,18 @@ Earlier sealed batches and independent completions can still retire.
 Keep the queue and stream alive and retry `drain()` after correcting a
 persistent SDK error. Never resubmit the original callback.
 
-For cross-stream access, record a producer event, call the consumer context's
+Use `consumer.wait(completion)` with a checkpoint from `submit_async` or
+graph replay. This inserts a dependency on the consumer stream for compatible
+accelerators. A CPU consumer waits on the host. This does not transfer any
+ownership to the consumer queue. Retain its resources separately.
+`queue.stats()` snapshots pending batches, retained bytes and a missing
+checkpoint under the same serialization rule as polling.
+`execution_diagnostics()` reports cumulative quarantine and handle-close
+failures in this runtime instance and the last affected device, generation
+and available native status. Byte counts cover known storage bindings only.
+Unknown completion never authorizes reuse.
+
+For external events, record a producer event, call the consumer context's
 `wait(producer_device, event)` and retain the allocation through the final
 use on **each** stream. The caller supplies the actual recording device since
 the SDK event handle is untyped. A CPU consumer synchronizes the producing
@@ -200,8 +232,8 @@ void run(Device d, runtime::Stream inference, runtime::Stream training) {
     auto lm = memory.bind("InfiniLM", inference);
     auto train = memory.bind("InfiniTrain", training,
                              AllocationLifetime::Temporary, 128u << 20);
-    auto weights = Tensor::empty(d, {{128, 128}, DataType::kFloat32}, &lm);
-    ExecutionContext context{d, training, 1, &train};
+    auto weights = lm.empty({{128, 128}, DataType::kFloat32, {}});
+    auto context = ExecutionContext::on(d, training, &train);
     auto workspace = context.workspace(8192);
     auto* ptr = train.allocate_raw(123);
     train.release(ptr);
@@ -219,7 +251,7 @@ including allocations by other frameworks, with padding in active bytes.
 A client limit is an upper bound, not a reservation of guaranteed capacity.
 
 A raw pointer must be released once through its original client. For
-RAII use `allocate_shared` or `allocate(device, bytes)`. The final owner keeps
+RAII use `client.allocate(bytes)` or `client.empty(layout)`. The final owner keeps
 the original strategy alive, including after selecting a different manager
 for new requests. An explicit manager never changes the process defaults
 used by `runtime::Malloc`, `Storage::allocate` and legacy clients. To share
@@ -227,9 +259,9 @@ an accelerator Arena with those entry points, keep their default policy on
 Arena and avoid conflicting environment overrides. On CPU use explicit
 clients for shared allocations. Other SDK allocators remain outside the pool.
 
-Submit all uses before release. Join foreign work back onto the bound
-stream first. A shared Arena orders subsequent reuse across streams. It
-cannot infer unregistered readers of a live pointer. Drain work and drop
+Submit all uses before release. For raw pointers join foreign work back
+onto the bound stream first. A shared Arena orders subsequent reuse across
+streams. It cannot infer unregistered readers of a live pointer. Drain work and drop
 all owners before retiring and destroying an external stream.
 
 ### Adding a policy
@@ -243,6 +275,12 @@ on another host thread. The manager checks nonempty results and the declared
 power-of-two alignment. Strategies that keep stream history must implement
 `retire_stream`. Implement `stats` and `trim` to expose pool-specific metrics
 and reclamation. See the fixed-slot strategy in `tests/test_memory_manager.cc`.
+
+For automatic stream transitions derive from `StreamOrderedStrategy`.
+Implement `record_stream(base, stream, access)` to order all previous writes
+before readers and all previous readers and writers before an exclusive
+writer. The address is the original allocation base. Retire outstanding uses
+before reuse. Plain strategies reject foreign-stream transitions.
 
 Direct and OnDemand have independent caches or retirement state per manager.
 Failed final cleanup can be retried with

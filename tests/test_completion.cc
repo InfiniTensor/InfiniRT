@@ -397,10 +397,17 @@ void publication(ExecutionContext ctx) {
   r::collecting = &queue;
   r::observing = &copy;
   r::published = false;
+  const auto prior = execution_diagnostics().native_close_failures;
   r::fail_destroy = true;
   int before = r::events_destroyed;
   failed([&] { done.wait(); });
   r::collecting = nullptr;
+  auto info = execution_diagnostics();
+  check(info.native_close_failures == prior + 1 &&
+            info.last_status == r::injected_error &&
+            info.last_generation == ctx.generation &&
+            info.last_device == ctx.device,
+        "completion cleanup diagnostics missing");
   check(r::published && !r::observing && token.expired(),
         "readiness unavailable inside SDK cleanup");
   failed([&] { copy.query(); });

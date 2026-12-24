@@ -1,9 +1,11 @@
 #pragma once
 
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/tensor.h>
 
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace infini::rt {
 
@@ -25,6 +27,13 @@ class MemoryStrategy {
   virtual void retire_stream(runtime::Stream) {}
 };
 
+// Optional extension. The strategy must order the complete allocation and
+// retire its dependencies before reuse, including after the last alias dies.
+class StreamOrderedStrategy : public MemoryStrategy {
+ public:
+  virtual void record_stream(std::byte* base, runtime::Stream, Access) = 0;
+};
+
 struct MemoryClientStats {
   std::size_t live_bytes = 0;  // Requested bytes, excluding padding.
   std::size_t peak_bytes = 0;
@@ -43,6 +52,10 @@ class MemoryClient final : public StreamBoundAllocator {
   runtime::Stream allocation_stream() const noexcept override;
   const std::string& name() const noexcept;
   MemoryClientStats stats() const;
+  Tensor empty(Layout layout) {
+    return Tensor::empty(device(), std::move(layout), this);
+  }
+  Storage allocate(std::size_t bytes) { return allocate(device(), bytes); }
   Storage allocate(Device device, std::size_t bytes) override;
   std::shared_ptr<std::byte> allocate_shared(std::size_t bytes) const;
   // Use these for frameworks with paired allocation/free callbacks. Keep
@@ -64,6 +77,9 @@ class MemoryManager {
  public:
   explicit MemoryManager(Device, MemoryPoolOptions = {});
   static MemoryManager custom(Device, std::unique_ptr<MemoryStrategy>);
+  MemoryClient bind(runtime::Stream stream) const {
+    return bind("default", stream);
+  }
   MemoryClient bind(std::string name, runtime::Stream stream,
                     AllocationLifetime lifetime = AllocationLifetime::Temporary,
                     std::size_t limit_bytes = 0) const;

@@ -21,6 +21,31 @@ The stable user-facing surface is:
 - `infini::rt::runtime` types, dispatching functions, and constants documented in
   [Runtime API](api/runtime.md)
 
+## Managed C++ integration
+
+Use `<infini/rt/memory_manager.h>` for bound memory clients and managed
+Tensor creation, `<infini/rt/tensor.h>` for views with a retained Storage,
+and `<infini/rt/execution.h>` for queues, completion and graph ownership.
+These opt-in headers are the recommended integration surface for new
+consumers. See [managed execution](api/managed.md) and the
+[InfiniOps guide](infiniops-handoff.md). Keep the application and its
+providers on one matching runtime build. The legacy adapter is optional.
+Build with `INFINI_RT_BUILD_LEGACY=OFF` to verify independence.
+
+When migrating from the initial managed Tensor implementation, rebuild all
+consumers to pick up the inline borrowing checks. Replace implicit
+`TensorView v = tensor` with `const TensorView& v = tensor.view()` on a named
+owner. Temporary TensorLike objects and const-only storage pointers are no
+longer accepted by the converting constructor. Matrix-only `T()` rejects
+other ranks. `ToString()` prints metadata without reading device data.
+Taking a pointer to an overloaded member such as `Tensor::data` now
+requires an explicit function type.
+
+`header_abi` and `library_abi()` check only selected sizes, alignments and the
+default backend. They do not verify compiler flags, the standard library
+ABI or the complete managed object layout. An old executable passing a
+library swap test does not establish a permanent C++ ABI guarantee.
+
 ## Implementation-Facing Headers
 
 Installed headers under `infini/rt/detail/*` are generated to support the public

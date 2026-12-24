@@ -424,6 +424,7 @@ void historical_stream(Device device) {
       rejected([&] { single.trim(); });
       rejected([&] { (void)single.allocate_on_stream(1024, b); });
       rejected([&] { prior.launch(ctx); });
+      rejected([&] { CompletionQueue nested(ctx); });
       rejected([&] { queue.submit({}, [] {}); });
       rejected([&] { queue.poll(); });
       rejected([&] { queue.drain(); });

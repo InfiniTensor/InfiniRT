@@ -2,6 +2,7 @@
 #include <infini/rt.h>
 
 #include <memory>
+#include <stdexcept>
 
 namespace infini::rt {
 enum class Access { ReadOnly, ReadWrite };
@@ -15,11 +16,18 @@ class Storage {
   static Storage import(Device, void* base, std::size_t capacity,
                         std::shared_ptr<void> owner, MemoryKind,
                         Access = Access::ReadWrite);
+  // Order an access on the original allocation before submitting its work.
+  void record_stream(runtime::Stream, Access = Access::ReadOnly) const;
   Storage region(std::size_t offset, std::size_t bytes) const;
   Device device() const { return device_; }
   MemoryKind kind() const { return kind_; }
   Access access() const { return access_; }
   const void* data() const { return base_; }
+  void* mutable_data() & {
+    if (!valid() || access_ != Access::ReadWrite)
+      throw std::invalid_argument("storage is not writable");
+    return base_;
+  }
   std::size_t capacity() const { return bytes_; }
   // Regions retain the full allocation even when their visible extent shrinks.
   std::size_t retained_bytes() const { return retained_bytes_; }

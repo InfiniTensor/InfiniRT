@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 
 namespace infini::rt {
@@ -34,7 +35,11 @@ inline constexpr AbiInfo header_abi{
     runtime::generated_detail::kDefaultDeviceType};
 AbiInfo library_abi() noexcept;
 
+class Completion;
 struct ExecutionContext {
+  // Bind once per stream lifetime. Copies preserve the generation.
+  static ExecutionContext on(Device, runtime::Stream, Allocator* = nullptr);
+  void wait(const Completion& producer) const;
   Device device;
   runtime::Stream stream;
   std::uint64_t
@@ -54,6 +59,7 @@ class Resources {
   Resources(Resources&&) noexcept;
   Resources& operator=(Resources) noexcept;
 
+  std::size_t retained_bytes() const noexcept { return bytes_; }
   void hold(const Storage&);
   void hold(const Tensor&, Access);
   void hold(std::shared_ptr<void> owner);
@@ -89,11 +95,37 @@ class Completion {
  private:
   friend class CompletionQueue;
   friend class CapturedGraph;
+  friend struct ExecutionContext;
   struct State;
   explicit Completion(const ExecutionContext&);
   bool finish(bool block) const;
   std::shared_ptr<State> state_;
 };
+
+struct QueueStats {
+  std::size_t pending_batches, retained_bytes;
+  bool checkpoint_pending;
+};
+
+// Cumulative per loaded runtime. Bytes count known storage bindings, not
+// opaque external owners or native driver memory. Unknown work is never freed.
+enum class CleanupIssue {
+  None,
+  QueuePending,
+  GraphPending,
+  CapturePending,
+  NativeClose
+};
+struct ExecutionDiagnostics {
+  std::uint64_t quarantined_queues = 0, quarantined_graphs = 0;
+  std::uint64_t unconfirmed_captures = 0, native_close_failures = 0;
+  std::uint64_t quarantined_bytes = 0;
+  CleanupIssue last_issue = CleanupIssue::None;
+  Device last_device{};
+  std::uint64_t last_generation = 0;
+  std::optional<runtime::Error> last_status;
+};
+ExecutionDiagnostics execution_diagnostics() noexcept;
 
 // One operation at a time. Serialized handoff between threads is allowed.
 // The caller keeps the stream and its native context live through drain.
@@ -109,6 +141,7 @@ class CompletionQueue {
   // Record an exact checkpoint after work instead of batching the fence.
   [[nodiscard]] Completion submit_async(Resources,
                                         const std::function<void()>& work);
+  QueueStats stats() const;
   void poll();
   void drain();
 

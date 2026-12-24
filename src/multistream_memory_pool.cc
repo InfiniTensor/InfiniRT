@@ -1331,6 +1331,32 @@ std::shared_ptr<std::byte> MultiStreamMemoryPool::State::Cache::lease(
   return {ptr, Owner{std::move(cache), ptr, bytes}};
 }
 
+void Storage::record_stream(runtime::Stream stream, Access access) const {
+  if (!valid() || (access != Access::ReadOnly && access != Access::ReadWrite) ||
+      (access == Access::ReadWrite && access_ != Access::ReadWrite))
+    throw std::invalid_argument("invalid storage access");
+  detail::RequireExplicitStream(device_, stream);
+  if (!bytes_) return;
+  if (auto* lease = std::get_deleter<detail::ClientLease>(owner_)) {
+    auto base = reinterpret_cast<std::uintptr_t>(lease->owner.get());
+    auto ptr = reinterpret_cast<std::uintptr_t>(base_);
+    if (ptr < base || ptr - base > lease->bytes ||
+        bytes_ > lease->bytes - (ptr - base))
+      throw std::invalid_argument("storage outside client allocation");
+    lease->order(lease->account.get(), device_, lease->owner.get(), stream,
+                 access);
+    return;
+  }
+  using Owner = MultiStreamMemoryPool::State::Cache::Owner;
+  if (auto* lease = std::get_deleter<Owner>(owner_)) {
+    auto& pool = *lease->cache;
+    pool.use(pool.base_of(*this), stream, access == Access::ReadWrite);
+    return;
+  }
+  if (device_.type() != Device::Type::kCpu)
+    throw std::invalid_argument("stream access requires a stream-aware owner");
+}
+
 void MultiStreamMemoryPool::record_use(const Storage& s, Stream stream) {
   record_use(state_->cache->base_of(s), stream);
 }

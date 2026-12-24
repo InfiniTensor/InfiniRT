@@ -176,6 +176,13 @@ void custom(Device d, r::Stream s) {
       ExecutionContext ctx{d, s, 1, &client};
       auto w = ctx.workspace(128);
       check(w.data() == ptr && client.stats().live_bytes == 128);
+      w.record_stream(s);
+      if (s) {
+        r::Stream other{};
+        check(r::StreamCreate(&other) == r::kSuccess);
+        rejects<std::logic_error>([&] { w.record_stream(other); });
+        check(r::StreamDestroy(other) == r::kSuccess);
+      }
       return w.region(1, 3);
     }();
     check(!gone && slice.valid());

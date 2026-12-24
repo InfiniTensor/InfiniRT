@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.18)
+project(rt_ops_bridge LANGUAGES CXX)
+
+find_package(InfiniRT CONFIG REQUIRED)
+find_package(InfiniOps CONFIG REQUIRED)
+add_executable(rt_ops_bridge bridge.cc)
+target_compile_features(rt_ops_bridge PRIVATE cxx_std_17)
+target_link_libraries(rt_ops_bridge PRIVATE InfiniRT::infinirt InfiniOps::infiniops)
+enable_testing()
+add_test(NAME rt_ops_bridge COMMAND rt_ops_bridge)

@@ -5,7 +5,9 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "device_probe.h"
@@ -26,9 +28,35 @@ void reject(F f) {
   }
   throw std::runtime_error("expected rejection");
 }
+static_assert(!std::is_constructible_v<TensorView, Tensor&&>);
+static_assert(!std::is_constructible_v<TensorView, Tensor&>);
+static_assert(!std::is_convertible_v<const Tensor&, TensorView>);
+static_assert(!std::is_convertible_v<const Tensor&&, TensorView>);
 constexpr auto f32 = DataType::kFloat32;
 void layouts(Device d, MemoryClient& maker, r::Stream s) {
-  auto x = Tensor::empty(d, {{4, 6}, f32, {}}, &maker);
+  auto x = maker.empty({{4, 6}, f32, {}});
+  const auto& desc = x.view();
+  CHECK(desc.size_at(-2) == 4 && desc.stride_at(-1) == 1);
+  reject([&] { (void)desc[4]; });
+  reject([&] { (void)desc[-5]; });
+  reject([&] { (void)desc.stride_at(2); });
+  reject(
+      [&] { (void)desc.size_at(std::numeric_limits<std::ptrdiff_t>::min()); });
+  auto rank3 = x.unsqueeze(0);
+  reject([&] { (void)rank3.view().T(); });
+  TensorView scalar_desc(nullptr, {}, f32, d);
+  TensorView empty_desc(nullptr, {0, 3}, f32, d);
+  CHECK(empty_desc.ToString().find("shape=[0, 3]") != std::string::npos);
+  CHECK(scalar_desc.ToString().find("shape=[]") != std::string::npos);
+  reject([&] { (void)scalar_desc[0]; });
+  reject([&] { (void)scalar_desc.T(); });
+  reject([&] { (void)empty_desc[0]; });
+  auto before = maker.stats();
+  auto permuted = x.transpose(0, 1);
+  CHECK(permuted.data() == x.data() && permuted.strides()[0] == 1 &&
+        permuted.strides()[1] == 6 &&
+        maker.stats().live_allocations == before.live_allocations);
+  CHECK(desc.ToString().find("strides=[6, 1]") != std::string::npos);
   auto v = x.narrow(1, 1, 4).transpose(1, 0);
   CHECK(v.data() == static_cast<const float*>(x.data()) + 1);
   CHECK(v.storage().id() == x.storage().id() && v.byte_offset() == 4);
@@ -40,6 +68,9 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
         y.data() == v.data());
   auto ro = y.read_only();
   reject([&] { ro.mutable_data(); });
+  reject([&] { ro.mutable_data(s); });
+  auto read_storage = ro.storage();
+  reject([&] { read_storage.mutable_data(); });
   reject([&] { ro.copy_from(v, s); });
   reject([&] { v.squeeze(0); });
   reject([&] { v.unsqueeze(3); });
@@ -149,6 +180,7 @@ void sharing(Device d, MultiStreamMemoryPool& pool, MemoryClient& maker,
   auto fake = Storage::import(d, x.mutable_data(), x.nbytes() + 1,
                               x.storage().retain(), sub.kind());
   reject([&] { pool.record_use(fake, b); });
+  reject([&] { fake.record_stream(b); });
   auto lhs = pool.allocate_shared(rounds * bytes, b);
   auto rhs = pool.allocate_shared(rounds * bytes, c);
   for (size_t i = 0; i < rounds; i++) {
@@ -157,8 +189,8 @@ void sharing(Device d, MultiStreamMemoryPool& pool, MemoryClient& maker,
     else
       CHECK(r::MemsetAsync(x.mutable_data(), i + 1, x.nbytes(), a) ==
             r::kSuccess);
-    pool.record_use(src.storage(), b);
-    pool.record_use(src.storage(), c);
+    CHECK(src.data(b) == src.data());
+    CHECK(src.data(c) == src.data());
     auto copy = [&](std::byte* out, r::Stream stream) {
       if (d.type() == Device::Type::kCpu)
         std::memcpy(out, src.data(), bytes);
@@ -168,7 +200,7 @@ void sharing(Device d, MultiStreamMemoryPool& pool, MemoryClient& maker,
     };
     copy(lhs.get() + i * bytes, b);
     copy(rhs.get() + i * bytes, c);
-    pool.acquire(x.storage(), a);
+    CHECK(x.mutable_data(a) == x.data());
   }
   if (a) CHECK(r::StreamSynchronize(a) == r::kSuccess);
   std::vector<unsigned char> result(rounds * bytes);
@@ -180,6 +212,58 @@ void sharing(Device d, MultiStreamMemoryPool& pool, MemoryClient& maker,
   }
   std::printf("TENSOR verified=%zu readers=2 rounds=%zu\n", 2 * result.size(),
               rounds);
+}
+void simple_api(Device d, r::Stream a, r::Stream b, MemoryPoolPolicy policy) {
+  MemoryPoolOptions opts{policy};
+  if (policy == MemoryPoolPolicy::Arena) opts.capacity_bytes = 1 << 20;
+  MemoryManager memory(d, opts);
+  auto maker = memory.bind(a);
+  auto reader = memory.bind(b);
+  auto producer = ExecutionContext::on(d, a, &maker);
+  auto consumer = ExecutionContext::on(d, b, &reader);
+  CHECK(producer.generation != consumer.generation);
+  reject([&] { consumer.wait(Completion{}); });
+  if (a != b) reject([&] { (void)ExecutionContext::on(d, a, &reader); });
+  {
+    auto x = maker.empty({{8, 32}, DataType::kUInt8, {}});
+    auto y = reader.allocate(128);
+    auto sub = x.narrow(0, 2, 4).read_only();
+    CompletionQueue q(producer);
+    Resources held;
+    held.hold(x, Access::ReadWrite);
+    held.hold(sub, Access::ReadOnly);
+    CHECK(held.retained_bytes() == 256);
+    auto done = q.submit_async(std::move(held), [&] {
+      if (a)
+        CHECK(r::MemsetAsync(x.mutable_data(), 91, 256, a) == r::kSuccess);
+      else
+        std::memset(x.mutable_data(), 91, 256);
+    });
+    if (a)
+      CHECK(q.stats().pending_batches == 1 && q.stats().retained_bytes == 256);
+    consumer.wait(done);
+    auto* out = y.mutable_data();
+    if (b)
+      CHECK(r::MemcpyAsync(out, sub.data(b), 128, r::kMemcpyDeviceToDevice,
+                           b) == r::kSuccess);
+    else
+      std::memcpy(out, sub.data(b), 128);
+    if (a)
+      CHECK(r::MemsetAsync(x.mutable_data(a), 42, 256, a) == r::kSuccess);
+    else
+      std::memset(x.mutable_data(a), 42, 256);
+    q.drain();
+    CHECK(!q.stats().pending_batches && !q.stats().retained_bytes);
+    consumer.wait(done);
+    if (a) CHECK(r::StreamSynchronize(a) == r::kSuccess);
+    std::array<unsigned char, 128> bytes{};
+    CHECK(r::Memcpy(bytes.data(), out, 128, r::kMemcpyDeviceToHost) ==
+          r::kSuccess);
+    for (auto v : bytes) CHECK(v == 91);
+  }
+  CHECK(!memory.stats().active_allocations);
+  if (a) memory.retire_stream(a);
+  if (b) memory.retire_stream(b);
 }
 }  // namespace
 int main(int argc, char** argv) {
@@ -204,6 +288,11 @@ int main(int argc, char** argv) {
     manager.trim();
     CHECK(manager.stats().largest_free == (1 << 20));
   }
+  for (auto policy : {MemoryPoolPolicy::Arena, MemoryPoolPolicy::Direct,
+                      MemoryPoolPolicy::OnDemand})
+    simple_api(d, streams[0], streams[1], policy);
+  CHECK(execution_diagnostics().last_issue == CleanupIssue::None);
+  std::puts("STREAM_API policies=3 lifecycle=verified");
   for (auto s : streams)
     if (s) CHECK(r::StreamDestroy(s) == r::kSuccess);
 }

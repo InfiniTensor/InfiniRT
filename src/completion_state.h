@@ -11,6 +11,10 @@
 
 namespace infini::rt {
 
+namespace detail {
+void ReportEventClose(const ExecutionContext&, runtime::Error) noexcept;
+}
+
 // A checkpoint never reuses its native event for another submission.
 // Queue mutation is serialized separately from observation through handles.
 struct Completion::State : detail::HandleNode,

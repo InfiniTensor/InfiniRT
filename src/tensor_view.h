@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -14,6 +15,8 @@
 #include "hash.h"
 
 namespace infini::rt {
+
+class Tensor;
 
 namespace tensor_view_detail {
 
@@ -55,14 +58,23 @@ class TensorView {
 
   using StridesView = typename ShapeStridesStorage::StridesView;
 
-  template <typename TensorLike,
-            typename = std::enable_if_t<
-                tensor_view_detail::IsTensorLike<TensorLike>::value>>
-  TensorView(const TensorLike& tensor)
-      : data_{const_cast<void*>(static_cast<const void*>(tensor.data()))},
-        shape_strides_storage_{tensor.shape(), tensor.strides()},
-        dtype_{tensor.dtype()},
-        device_{tensor.device()} {}
+  // A descriptor never owns its data. Only borrow mutable external storage
+  // from lvalues. Managed tensors must use their checked view() explicitly.
+  template <
+      typename TensorLike,
+      std::enable_if_t<
+          tensor_view_detail::IsTensorLike<TensorLike>::value &&
+              !std::is_same_v<std::remove_cv_t<TensorLike>, Tensor> &&
+              !std::is_same_v<std::remove_cv_t<TensorLike>, TensorView> &&
+              std::is_convertible_v<
+                  decltype(std::declval<const TensorLike&>().data()), void*>,
+          int> = 0>
+  TensorView(TensorLike& tensor)
+      : data_{std::as_const(tensor).data()},
+        shape_strides_storage_{std::as_const(tensor).shape(),
+                               std::as_const(tensor).strides()},
+        dtype_{std::as_const(tensor).dtype()},
+        device_{std::as_const(tensor).device()} {}
 
   TensorView(void* data, const Shape& shape)
       : data_{data},
@@ -207,18 +219,28 @@ class TensorView {
 
   Strides strides() const&&;
 
+  // The original noexcept accessors require a valid axis. Use size_at
+  // and stride_at for indices received from outside a validated kernel.
+  Size size_at(Index index) const {
+    return shape()[GetEffectiveIndex(index, ndim())];
+  }
+  Stride stride_at(Index index) const {
+    return strides()[GetEffectiveIndex(index, strides().size())];
+  }
   Size size(const Index& index) const noexcept {
     const Size rank = shape_strides_storage_.shape_size();
 
     return shape_strides_storage_
-        .shape_data()[static_cast<Size>(GetEffectiveIndex(index, rank))];
+        .shape_data()[index < 0 ? rank + static_cast<Size>(index)
+                                : static_cast<Size>(index)];
   }
 
   Stride stride(const Index& index) const noexcept {
     const Size rank = shape_strides_storage_.strides_size();
 
     return shape_strides_storage_
-        .strides_data()[static_cast<Size>(GetEffectiveIndex(index, rank))];
+        .strides_data()[index < 0 ? rank + static_cast<Size>(index)
+                                  : static_cast<Size>(index)];
   }
 
   Size ndim() const noexcept { return shape_strides_storage_.shape_size(); }
@@ -246,8 +268,14 @@ class TensorView {
   bool IsContiguous() const;
 
  private:
-  static constexpr Index GetEffectiveIndex(Index index, Size size) noexcept {
-    return index < 0 ? index + static_cast<Index>(size) : index;
+  static constexpr Size GetEffectiveIndex(Index index, Size size) {
+    if (index >= 0 && static_cast<Size>(index) < size)
+      return static_cast<Size>(index);
+    if (index < 0) {
+      const Size magnitude = static_cast<Size>(-(index + 1)) + 1;
+      if (magnitude <= size) return size - magnitude;
+    }
+    throw std::out_of_range("tensor index");
   }
 
   static const DataType DefaultDataType();

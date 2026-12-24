@@ -31,7 +31,9 @@ void Completion::State::dispose_replay(State* state) noexcept {
   auto destination = std::move(state->reclaimer);
   state->close = [](detail::HandleNode* node) noexcept {
     std::unique_ptr<State> item(static_cast<State*>(node));
-    return r::EventDestroy(std::exchange(item->event, nullptr));
+    auto status = r::EventDestroy(std::exchange(item->event, nullptr));
+    if (status != r::kSuccess) detail::ReportEventClose(item->ctx, status);
+    return status;
   };
   if (destination->retire_unobserved(state) != r::kSuccess)
     std::fputs("InfiniRT replay event destruction failed\n", stderr);
@@ -48,7 +50,13 @@ void Completion::State::record() {
 Completion::State::~State() noexcept {
   if (!event) return;
   detail::DeviceScope guard(ctx.device.type(), ctx.device.index());
-  if (!guard.active() || r::EventDestroy(event) != r::kSuccess)
+  if (!guard.active()) {
+    std::fputs("InfiniRT completion event context unavailable\n", stderr);
+    return;
+  }
+  auto status = r::EventDestroy(event);
+  if (status != r::kSuccess) detail::ReportEventClose(ctx, status);
+  if (status != r::kSuccess)
     std::fputs("InfiniRT completion event destruction failed\n", stderr);
 }
 
@@ -117,6 +125,7 @@ r::Error Completion::State::destroy(detail::HandleNode* node) noexcept {
   auto owner = std::move(state.keeper);
   auto status = r::EventDestroy(std::exchange(state.consumed, nullptr));
   if (status != r::kSuccess) {
+    detail::ReportEventClose(state.ctx, status);
     std::lock_guard<std::mutex> lock(state.observer);
     state.cleanup = status;
   }

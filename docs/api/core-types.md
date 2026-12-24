@@ -76,3 +76,17 @@ On an lvalue `TensorView`, `shape()` and `strides()` return lightweight
 contiguous views by value. Those views borrow metadata from the `TensorView` and
 must not outlive it. Calling the accessors on an rvalue returns owning metadata
 so a view cannot dangle from a temporary.
+
+Borrow managed tensors as `const TensorView& v = tensor.view();` from a named
+owner. Implicit conversion from a managed Tensor or temporary TensorLike is
+disabled. An external TensorLike lvalue must expose a mutable pointer through
+its const accessor. Never cast away const to satisfy this requirement.
+Descriptors are trusted, non-owning metadata. Copying them neither extends
+the allocation lifetime nor enforces the owner's read-only policy.
+
+`T()` accepts matrices only. Use `Tensor::transpose(a, b)` for arbitrary axes.
+`ToString()` formats metadata on every device and never reads the payload.
+Use `size_at` and `stride_at` for untrusted axes. The fast `size` and
+`stride` accessors require a valid axis and matching metadata. Indexing
+with `operator[]` checks the leading index and offset arithmetic. Only the
+managed Tensor layer checks layout bounds against actual storage capacity.
