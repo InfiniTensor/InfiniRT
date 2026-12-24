@@ -371,6 +371,7 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     target_link_libraries(test_completion PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_infini_rt_mixed_test(test_memory_policy)
     add_infini_rt_mixed_test(test_memory_manager)
+    add_infini_rt_mixed_test(test_tensor_core)
     target_link_libraries(test_memory_manager PRIVATE Threads::Threads)
     set_tests_properties(test_memory_manager PROPERTIES
         FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")

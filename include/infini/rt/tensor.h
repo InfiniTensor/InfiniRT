@@ -29,11 +29,48 @@ class Tensor {
   static Tensor empty(Device, Layout, Allocator* = nullptr);
   static Tensor bind(Storage, std::size_t byte_offset, Layout,
                      Access = Access::ReadWrite);
+  // A projection can restrict access, never upgrade a read-only binding.
+  Tensor read_only() const;
+  const void* data() const& { return view().data(); }
+  const void* data() const&& = delete;
+  void* mutable_data() &;
+  TensorView::ShapeView shape() const& { return view().shape(); }
+  TensorView::ShapeView shape() const&& = delete;
+  TensorView::StridesView strides() const& { return view().strides(); }
+  TensorView::StridesView strides() const&& = delete;
+  Device device() const { return view().device(); }
+  DataType dtype() const { return view().dtype(); }
+  Access access() const { return storage_.access(); }
+  std::size_t ndim() const { return view().ndim(); }
+  std::size_t numel() const { return view().numel(); }
+  std::size_t element_size() const { return view().element_size(); }
+  // Logical size excludes holes and may exceed the span for broadcasts.
+  std::size_t nbytes() const { return numel() * element_size(); }
+  std::size_t span_bytes() const;
+  bool is_contiguous() const { return view().IsContiguous(); }
+
+  Tensor narrow(std::size_t axis, std::size_t first, std::size_t count) const {
+    return slice(axis, first, count);
+  }
+  Tensor transpose(std::size_t a, std::size_t b) const;
+  Tensor squeeze(std::size_t axis) const;
+  Tensor unsqueeze(std::size_t axis) const;
   Tensor slice(std::size_t axis, std::size_t first, std::size_t count,
                std::size_t step = 1) const;
   Tensor permute(const std::vector<std::size_t>& axes) const;
   Tensor reshape_view(std::vector<std::size_t> shape) const;
   Tensor broadcast_to(std::vector<std::size_t> shape) const;
+  // Explicit materialization. Inputs must be ready. Device copies require
+  // an explicit, non-capturing stream. Strided copies submit one transfer
+  // per common contiguous run. These are not layout conversion kernels.
+  void copy_from(const Tensor& source, runtime::Stream stream = nullptr);
+  Tensor clone(Allocator* allocator = nullptr,
+               runtime::Stream stream = nullptr) const;
+  Tensor contiguous(Allocator* allocator = nullptr,
+                    runtime::Stream stream = nullptr) const;
+  Tensor to(Device target, Allocator* allocator = nullptr,
+            runtime::Stream stream = nullptr) const;
+
   const TensorView& view() const& {
     require(Access::ReadOnly);
     return view_;
@@ -46,6 +83,9 @@ class Tensor {
 
  private:
   Tensor(Storage, TensorView);
+  static Tensor checked_bind(Storage, std::size_t, const Layout&,
+                             const LayoutInfo&, Access);
+  Tensor derive(TensorView::Shape, TensorView::Strides, std::size_t) const;
   Storage storage_;
   TensorView view_;
 };

@@ -1,7 +1,9 @@
+#include <infini/rt/execution.h>
 #include <infini/rt/tensor.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -9,6 +11,8 @@
 
 #include "capture_scope.h"
 #include "device_scope.h"
+#include "event_ops.h"
+#include "explicit_stream.h"
 #include "extension_capabilities.h"
 #include "layout_contiguity.h"
 #include "memory_policy.h"
@@ -63,7 +67,11 @@ LayoutInfo inspect(const Layout& l) {
     return {0, 0, 0, true, Overlap::No};
   Size before = 0, after = 0, count = 1;
   const bool contiguous = detail::IsContiguousLayout(l.shape, l.strides);
-  std::vector<std::pair<Size, Size>> axes;
+  if (contiguous) {
+    for (auto n : l.shape) count = mul(count, n);
+    return {count, 0, mul(count, bytes), true, Overlap::No};
+  }
+  TensorView::Shape axes;
   for (Size i = l.shape.size(); i-- > 0;) {
     const Size n = l.shape[i];
     if (n == 1) continue;
@@ -71,13 +79,17 @@ LayoutInfo inspect(const Layout& l) {
     count = mul(count, n);
     auto& side = s < 0 ? before : after;
     side = add(side, mul(n - 1, magnitude(s)));
-    axes.emplace_back(magnitude(s), n);
+    axes.push_back(i);
   }
   (void)mul(count, bytes);
-  std::sort(axes.begin(), axes.end());
+  std::sort(axes.begin(), axes.end(), [&](Size a, Size b) {
+    return magnitude(l.strides[a]) < magnitude(l.strides[b]);
+  });
   Size extent = 1;
   Overlap alias = Overlap::No;
-  for (auto [stride, n] : axes) {
+  for (auto i : axes) {
+    auto stride = magnitude(l.strides[i]);
+    auto n = l.shape[i];
     if (!stride) {
       alias = Overlap::Yes;
       break;
@@ -272,7 +284,10 @@ Tensor::Tensor(Storage s, TensorView v)
     : storage_(std::move(s)), view_(std::move(v)) {}
 Tensor Tensor::bind(Storage s, Size offset, Layout l, Access access) {
   normalize(l);
-  auto info = inspect(l);
+  return checked_bind(std::move(s), offset, l, inspect(l), access);
+}
+Tensor Tensor::checked_bind(Storage s, Size offset, const Layout& l,
+                            const LayoutInfo& info, Access access) {
   if (!s.valid()) throw std::invalid_argument("empty storage owner");
   if (access == Access::ReadWrite &&
       (s.access() != Access::ReadWrite || info.internal_overlap != Overlap::No))
@@ -296,7 +311,8 @@ Tensor Tensor::empty(Device d, Layout l, Allocator* a) {
   auto s = a ? a->allocate(d, info.span_bytes)
              : Storage::allocate(d, info.span_bytes);
   if (s.device() != d) throw std::invalid_argument("wrong allocator device");
-  return bind(std::move(s), info.bytes_before_origin, std::move(l));
+  return checked_bind(std::move(s), info.bytes_before_origin, l, info,
+                      Access::ReadWrite);
 }
 Size Tensor::byte_offset() const noexcept {
   return address(view_.data()) - address(storage_.data());
@@ -306,60 +322,288 @@ void Tensor::require(Access a) const {
   if (a == Access::ReadWrite && storage_.access() != a)
     throw std::invalid_argument("read-only tensor");
 }
+Tensor Tensor::read_only() const {
+  require(Access::ReadOnly);
+  auto result = *this;
+  result.storage_.access_ = Access::ReadOnly;
+  return result;
+}
+
+void* Tensor::mutable_data() & {
+  require(Access::ReadWrite);
+  return view_.data();
+}
+
+Size Tensor::span_bytes() const {
+  if (!numel()) return 0;
+  Size extent = 1;
+  for (Size i = 0; i < ndim(); ++i)
+    if (shape()[i] > 1) extent += (shape()[i] - 1) * magnitude(strides()[i]);
+  return extent * element_size();
+}
+
+// Only for transforms that preserve the validated set of addresses or
+// select a subset. No new overlap or out-of-bounds access can be introduced.
+Tensor Tensor::derive(TensorView::Shape dims, TensorView::Strides steps,
+                      Size offset) const {
+  auto* origin = reinterpret_cast<void*>(address(storage_.data()) + offset);
+  return Tensor(storage_, TensorView(origin, std::move(dims), dtype(), device(),
+                                     std::move(steps)));
+}
+
 Tensor Tensor::slice(Size axis, Size first, Size count, Size step) const {
-  auto l = layout(view_);
-  Size n = l.shape.at(axis);
+  if (axis >= ndim()) throw std::out_of_range("invalid slice axis");
+  TensorView::Shape dims(shape());
+  TensorView::Strides steps(strides());
+  Size n = dims[axis];
   if (!step || first > n ||
       (count && (first == n || count - 1 > (n - 1 - first) / step)))
     throw std::out_of_range("invalid slice");
-  auto s = l.strides[axis];
-  l.shape[axis] = count;
-  // A singleton or empty slice never advances along this axis.
+  auto s = steps[axis];
+  dims[axis] = count;
   if (count > 1 && step != 1) {
-    const auto stride = static_cast<Stride>(mul(magnitude(s), step));
-    l.strides[axis] = s < 0 ? -stride : stride;
+    auto stride = static_cast<Stride>(mul(magnitude(s), step));
+    steps[axis] = s < 0 ? -stride : stride;
   }
   auto offset = byte_offset();
-  if (count && view_.numel()) {
-    auto delta = mul(mul(first, magnitude(s)), width(l.dtype));
+  if (count && first && numel()) {
+    auto delta = mul(mul(first, magnitude(s)), element_size());
     offset = s < 0 ? offset - delta : offset + delta;
   }
-  return bind(storage_, offset, std::move(l), storage_.access());
+  return derive(std::move(dims), std::move(steps), offset);
 }
+
+Tensor Tensor::transpose(Size a, Size b) const {
+  if (a >= ndim() || b >= ndim()) throw std::out_of_range("transpose axis");
+  TensorView::Shape dims(shape());
+  TensorView::Strides steps(strides());
+  std::swap(dims[a], dims[b]);
+  std::swap(steps[a], steps[b]);
+  return derive(std::move(dims), std::move(steps), byte_offset());
+}
+
 Tensor Tensor::permute(const std::vector<Size>& axes) const {
-  if (axes.size() != view_.ndim()) throw std::invalid_argument("axis rank");
-  auto l = layout(view_);
-  std::vector<bool> seen(axes.size());
+  if (axes.size() != ndim()) throw std::invalid_argument("axis rank");
+  TensorView::Shape dims(ndim());
+  TensorView::Strides steps(ndim());
+  TensorView::Shape seen(ndim(), 0);
   for (Size i = 0; i < axes.size(); ++i) {
     auto a = axes[i];
-    if (a >= axes.size() || seen[a])
+    if (a >= axes.size() || seen[a]++)
       throw std::invalid_argument("invalid permutation");
-    seen[a] = true;
-    l.shape[i] = view_.shape()[a];
-    l.strides[i] = view_.strides()[a];
+    dims[i] = shape()[a];
+    steps[i] = strides()[a];
   }
-  return bind(storage_, byte_offset(), std::move(l), storage_.access());
+  return derive(std::move(dims), std::move(steps), byte_offset());
 }
-Tensor Tensor::reshape_view(std::vector<Size> shape) const {
-  Layout l{std::move(shape), view_.dtype(), {}};
-  if (!inspect(layout(view_)).contiguous ||
-      inspect_layout(l).elements != view_.numel())
-    throw std::invalid_argument(
-        "reshape would require a copy or changes element count");
-  return bind(storage_, byte_offset(), std::move(l), storage_.access());
+
+Tensor Tensor::squeeze(Size axis) const {
+  if (axis >= ndim()) throw std::out_of_range("squeeze axis");
+  if (shape()[axis] != 1) throw std::invalid_argument("non-singleton axis");
+  TensorView::Shape dims;
+  TensorView::Strides steps;
+  for (Size i = 0; i < ndim(); ++i) {
+    if (i == axis) continue;
+    dims.push_back(shape()[i]);
+    steps.push_back(strides()[i]);
+  }
+  return derive(std::move(dims), std::move(steps), byte_offset());
 }
-Tensor Tensor::broadcast_to(std::vector<Size> shape) const {
-  if (shape.size() < view_.ndim())
-    throw std::invalid_argument("broadcast rank");
-  Layout l{std::move(shape), view_.dtype(), {}};
-  l.strides.resize(l.shape.size(), 0);
-  for (Size i = 0, j = l.shape.size() - view_.ndim(); i < view_.ndim();
-       ++i, ++j) {
-    if (view_.shape()[i] == l.shape[j])
-      l.strides[j] = view_.strides()[i];
-    else if (view_.shape()[i] != 1)
+
+Tensor Tensor::unsqueeze(Size axis) const {
+  if (axis > ndim()) throw std::out_of_range("unsqueeze axis");
+  TensorView::Shape dims;
+  TensorView::Strides steps;
+  for (Size i = 0; i <= ndim(); ++i) {
+    if (i == axis) {
+      dims.push_back(1);
+      // Singleton stride never participates in addressing.
+      Stride s = 1;
+      if (i < ndim() && strides()[i] >= 0 &&
+          (!shape()[i] || Size(strides()[i]) <= limit / shape()[i]))
+        s = static_cast<Stride>(shape()[i] * Size(strides()[i]));
+      steps.push_back(s);
+    }
+    if (i < ndim()) {
+      dims.push_back(shape()[i]);
+      steps.push_back(strides()[i]);
+    }
+  }
+  return derive(std::move(dims), std::move(steps), byte_offset());
+}
+
+Tensor Tensor::reshape_view(std::vector<Size> dims) const {
+  // Match each run of regularly spaced elements to whole output axes.
+  // A reshape may split a run but cannot cross a gap or transpose boundary.
+  auto old = shape();
+  auto step = strides();
+  TensorView::Strides result(dims.size(), 1);
+  Size count = 1;
+  for (Size j = dims.size(); j-- > 0;) {
+    result[j] = static_cast<Stride>(count);
+    count = mul(count, dims[j]);
+  }
+  if (count != numel()) throw std::invalid_argument("reshape element count");
+  if (count > 1 && !is_contiguous()) {
+    Size end = dims.size();
+    for (Size i = old.size(); i > 0;) {
+      if (old[--i] == 1) continue;
+      const Stride base = step[i];
+      Size run = old[i];
+      while (i > 0) {
+        if (old[i - 1] != 1) {
+          if (magnitude(base) > limit / run ||
+              step[i - 1] != base * static_cast<Stride>(run))
+            break;
+          run = mul(run, old[i - 1]);
+        }
+        --i;
+      }
+      Size used = 1;
+      while (end && (used < run || dims[end - 1] == 1)) {
+        --end;
+        if (magnitude(base) <= limit / used)
+          result[end] = base * static_cast<Stride>(used);
+        else if (dims[end] != 1)
+          throw std::length_error("reshape stride overflow");
+        used = mul(used, dims[end]);
+      }
+      if (used != run) throw std::invalid_argument("reshape requires a copy");
+    }
+  }
+  return derive(TensorView::Shape(dims), std::move(result), byte_offset());
+}
+
+Tensor Tensor::broadcast_to(std::vector<Size> dims) const {
+  if (dims.size() < ndim()) throw std::invalid_argument("broadcast rank");
+  TensorView::Strides steps(dims.size(), 0);
+  for (Size i = 0, j = dims.size() - ndim(); i < ndim(); ++i, ++j) {
+    if (shape()[i] == dims[j])
+      steps[j] = strides()[i];
+    else if (shape()[i] != 1)
       throw std::invalid_argument("broadcast extent");
   }
-  return bind(storage_, byte_offset(), std::move(l), Access::ReadOnly);
+  if (std::find(dims.begin(), dims.end(), 0) == dims.end()) {
+    Size bytes = element_size();
+    for (auto n : dims) bytes = mul(bytes, n);
+  }
+  auto result =
+      derive(TensorView::Shape(dims), std::move(steps), byte_offset());
+  result.storage_.access_ = Access::ReadOnly;
+  return result;
+}
+
+// Iterate maximal contiguous suffixes. Host code also handles reverse and
+// broadcast input. No temporary tensor, host staging or implicit dtype cast.
+namespace {
+template <class Copy>
+void copy_runs(Tensor& dst, const Tensor& src, Copy copy) {
+  auto dims = src.shape();
+  auto a = dst.strides(), b = src.strides();
+  Size rank = dims.size(), run = 1;
+  while (rank) {
+    auto i = rank - 1;
+    if (dims[i] != 1 && (a[i] != Stride(run) || b[i] != Stride(run))) break;
+    run *= dims[i];
+    --rank;
+  }
+  auto* out = static_cast<std::byte*>(dst.mutable_data());
+  auto* in = static_cast<const std::byte*>(src.data());
+  auto width = Stride(src.element_size());
+  Size total = src.numel() / run;
+  for (Size k = 0; k < total; ++k) {
+    Stride x = 0, y = 0;
+    Size q = k;
+    for (Size i = rank; i-- > 0;) {
+      auto index = Stride(q % dims[i]);
+      q /= dims[i];
+      x += index * a[i];
+      y += index * b[i];
+    }
+    copy(out + x * width, in + y * width, run * width);
+  }
+}
+}  // namespace
+
+void Tensor::copy_from(const Tensor& src, runtime::Stream stream) {
+  require(Access::ReadWrite);
+  if (dtype() != src.dtype() || shape() != src.shape())
+    throw std::invalid_argument("copy requires identical shape and dtype");
+  if (!numel()) return;
+  auto d = device(), from = src.device();
+  if (d == from) {
+    if (data() == src.data() && strides() == src.strides()) return;
+    if (overlap(view(), src.view()) != Overlap::No)
+      throw std::invalid_argument("potentially overlapping tensor copy");
+  }
+  const bool host_dst = d.type() == Device::Type::kCpu;
+  const bool host_src = from.type() == Device::Type::kCpu;
+  if (host_dst && host_src) {
+    copy_runs(*this, src, std::memcpy);
+    return;
+  }
+  if (d != from && !host_dst && !host_src)
+    throw std::invalid_argument("peer transfer is not a tensor view copy");
+  auto dev = host_dst ? from : d;
+  detail::RequireExplicitStream(dev, stream);
+  detail::DeviceScope guard(dev.type(), dev.index(), true);
+  if (detail::managed_capture_active())
+    throw std::logic_error("blocking copy during graph capture");
+  CompletionQueue queue({dev, stream, 1});
+  Resources holds;
+  holds.hold(storage_.retain());
+  holds.hold(src.storage().retain());
+  queue.submit(std::move(holds), [&] {
+    // A pageable host allocation is not a legal async endpoint on every
+    // backend. Finish preceding work and use the blocking transfer API.
+    if (host_dst || host_src)
+      detail::Check(runtime::StreamSynchronize(stream), "prepare host copy");
+    copy_runs(*this, src, [&](void* dst, const void* in, Size n) {
+      if (host_dst || host_src)
+        detail::Check(runtime::Memcpy(dst, in, n,
+                                      host_dst ? runtime::kMemcpyDeviceToHost
+                                               : runtime::kMemcpyHostToDevice),
+                      "tensor host copy");
+      else
+        detail::Check(runtime::MemcpyAsync(
+                          dst, in, n, runtime::kMemcpyDeviceToDevice, stream),
+                      "tensor device copy");
+    });
+  });
+  queue.drain();
+}
+
+Tensor Tensor::clone(Allocator* allocator, runtime::Stream stream) const {
+  if (device().type() != Device::Type::kCpu) {
+    detail::RequireExplicitStream(device(), stream);
+    if (auto* bound = dynamic_cast<StreamBoundAllocator*>(allocator);
+        bound && bound->allocation_stream() != stream)
+      throw std::invalid_argument("tensor allocation stream mismatch");
+  }
+  auto result = empty(device(), {{shape().begin(), shape().end()}, dtype(), {}},
+                      allocator);
+  result.copy_from(*this, stream);
+  return result;
+}
+
+Tensor Tensor::contiguous(Allocator* allocator, runtime::Stream stream) const {
+  return is_contiguous() ? *this : clone(allocator, stream);
+}
+
+Tensor Tensor::to(Device target, Allocator* allocator,
+                  runtime::Stream stream) const {
+  if (target == device()) return *this;
+  if (target.type() != Device::Type::kCpu) {
+    if (device().type() != Device::Type::kCpu)
+      throw std::invalid_argument("peer transfer unsupported");
+    detail::RequireExplicitStream(target, stream);
+    if (auto* bound = dynamic_cast<StreamBoundAllocator*>(allocator);
+        bound && bound->allocation_stream() != stream)
+      throw std::invalid_argument("tensor allocation stream mismatch");
+  }
+  auto result =
+      empty(target, {{shape().begin(), shape().end()}, dtype(), {}}, allocator);
+  result.copy_from(*this, stream);
+  return result;
 }
 }  // namespace infini::rt

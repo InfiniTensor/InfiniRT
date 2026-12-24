@@ -257,6 +257,30 @@ std::shared_ptr<std::byte> MemoryClient::allocate_shared(
 
 Storage MemoryClient::allocate(Device d, std::size_t bytes) {
   if (d != device()) throw std::invalid_argument("allocator device mismatch");
+  if (auto* pool = state_->builtin.pool) {
+    auto& a = *state_->account;
+    if (!bytes) return pool->allocator(a.stream, a.lifetime)->allocate(d, 0);
+    a.reserve(bytes);
+    std::shared_ptr<std::byte> allocation;
+    try {
+      allocation = pool->allocate_shared(bytes, a.stream, a.lifetime);
+    } catch (...) {
+      a.finish(bytes, false);
+      throw;
+    }
+    auto* base = allocation.get();
+    a.finish(bytes, true);
+    // shared_ptr invokes the deleter even if control block allocation fails.
+    std::shared_ptr<std::byte> owner(
+        base,
+        detail::ClientLease{state_->account, std::move(allocation), bytes,
+                            [](void* account, std::size_t n) noexcept {
+                              static_cast<State::Account*>(account)->retire(n);
+                            }});
+    return Storage::import(
+        d, base, bytes, std::move(owner),
+        d.type() == Device::Type::kCpu ? MemoryKind::Host : MemoryKind::Device);
+  }
   auto owner = allocate_shared(bytes);
   auto* p = owner.get();
   if (!bytes) owner = std::shared_ptr<std::byte>(state_->account, nullptr);

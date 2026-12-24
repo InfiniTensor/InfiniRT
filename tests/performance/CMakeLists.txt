@@ -41,6 +41,7 @@ set_tests_properties(perf_stream_pool_validate perf_stream_pool_handoff_validate
                      LABELS performance SKIP_RETURN_CODE 77)
 if(_gpu_backend_count GREATER 0)
     find_package(Threads REQUIRED)
+    add_infini_rt_performance_test(perf_tensor_core perf_tensor_core.cc)
     add_infini_rt_performance_test(perf_arena_scaling perf_arena_scaling.cc)
     target_link_libraries(perf_arena_scaling PRIVATE Threads::Threads)
     add_infini_rt_performance_test(perf_storage_reuse storage_reuse_bench.cc)

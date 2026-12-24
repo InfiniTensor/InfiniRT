@@ -39,7 +39,9 @@ void example() {
   `inspect_layout` checks arithmetic and returns the extent on either side
   of the logical origin, including holes. Check alignment and the full extent
   before using any strided region. A nonzero private format is rejected.
-- Slice, permute, contiguous reshape and broadcast share storage. Broadcasting
+- Slice, narrow, transpose, permute, squeeze, unsqueeze, reshape_view and
+  broadcast_to share storage. A reshape may split or merge runs of regularly
+  spaced elements, including reverse strides. Crossing a gap fails explicitly. Broadcasting
   produces a read-only view. Treat unknown aliasing conservatively. Use
   `require(Access::ReadWrite)` before writing. Raw pointers and unmodified
   legacy consumers cannot enforce these restrictions for you.
@@ -47,6 +49,37 @@ void example() {
   while borrowing it. Retaining storage alone protects the data, not a borrowed
   C++ reference. Use `Allocator` to supply storage or execution workspace.
   Graph plans, autograd, operator selection and KV policy stay with the caller.
+
+## Sharing a Tensor
+
+Use `data()` for the logical origin, `mutable_data()` for checked writes,
+`nbytes()` for the logical byte count and `span_bytes()` for the address
+interval (which can start before the origin). `byte_offset()` is relative
+to the current storage region. Never add the offset again to `data()`.
+Pass a retained owner to an external framework along with the exact dtype,
+device, shape and element strides. Check the consumer supports that layout.
+See [the integration test](../../tests/compat/tensor) for examples.
+
+The zero-copy contract covers RT-owned allocations. Frameworks cooperate
+on a single writer and any number of readers per allocation, including
+all its aliases. A `read_only()` projection restricts checked operations.
+A caller holding a raw pointer is responsible for respecting access rights.
+With the built-in multi-stream pool, allocate via a bound `MemoryClient`,
+then call `pool.record_use(t.storage(), reader)` before enqueuing each
+reader and `pool.acquire(t.storage(), writer)` after those submissions
+and before the next write. Use the same pool instance or shared pool domain.
+Retain owners through completion and retire streams before destroying them.
+A shared owner alone supplies no stream ordering. For other allocators or
+external streams, arrange completion with their own APIs or explicit fences.
+
+`clone` always creates a dense copy. `contiguous` aliases an already
+contiguous input and `to` aliases a same-device input. `copy_from`
+requires equal shape and dtype and rejects potential overlap except for an
+identical view. Copies are blocking. Order prior uses first, provide an
+explicit accelerator stream matching the bound allocator, and keep copies
+outside graph capture. The generic fallback transfers each joint contiguous
+run separately. Prefer a specialized kernel for large transposes. Peer
+device transfers and implicit conversions are unsupported.
 
 ## Execution and completion
 

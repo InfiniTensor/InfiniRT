@@ -20,6 +20,20 @@
 
 namespace infini::rt::detail {
 
+// Named deleter for managed Storage. Preserve the pool's allocation token
+// through client accounting without registering addresses or changing Storage.
+struct ClientLease {
+  std::shared_ptr<void> account;
+  std::shared_ptr<std::byte> owner;
+  std::size_t bytes;
+  void (*retire)(void*, std::size_t) noexcept;
+  void operator()(std::byte*) noexcept {
+    owner.reset();  // Release the allocation before taking the account lock.
+    retire(account.get(), bytes);
+    account.reset();
+  }
+};
+
 // The cache mutex protects the address and spatial indexes. Detached
 // slot occupants serialize changes to live/requested/owner with the slot
 // lock. Only the index owner can change adjacency or lane. A claim

@@ -1,0 +1,209 @@
+#include <infini/rt/device_guard.h>
+#include <infini/rt/execution.h>
+#include <infini/rt/memory_manager.h>
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+#include "device_probe.h"
+
+namespace {
+using namespace infini::rt;
+namespace r = infini::rt::runtime;
+#define CHECK(x)                            \
+  do {                                      \
+    if (!(x)) throw std::runtime_error(#x); \
+  } while (false)
+template <class F>
+void reject(F f) {
+  try {
+    f();
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error("expected rejection");
+}
+constexpr auto f32 = DataType::kFloat32;
+void layouts(Device d, MemoryClient& maker, r::Stream s) {
+  auto x = Tensor::empty(d, {{4, 6}, f32, {}}, &maker);
+  auto v = x.narrow(1, 1, 4).transpose(1, 0);
+  CHECK(v.data() == static_cast<const float*>(x.data()) + 1);
+  CHECK(v.storage().id() == x.storage().id() && v.byte_offset() == 4);
+  CHECK(v.nbytes() == 64 && v.span_bytes() == 88 &&
+        v.storage().capacity() == 96);
+  CHECK(!v.is_contiguous() && v.strides()[0] == 1 && v.strides()[1] == 6);
+  auto y = v.unsqueeze(2).unsqueeze(0).squeeze(0).squeeze(2);
+  CHECK(y.shape() == v.shape() && y.strides() == v.strides() &&
+        y.data() == v.data());
+  auto ro = y.read_only();
+  reject([&] { ro.mutable_data(); });
+  reject([&] { ro.copy_from(v, s); });
+  reject([&] { v.squeeze(0); });
+  reject([&] { v.unsqueeze(3); });
+  reject([&] { v.transpose(0, 2); });
+  reject([&] { v.reshape_view({16}); });
+  reject([&] { v.copy_from(v.transpose(0, 1), s); });
+  auto flat = x.slice(1, 0, 3, 2).reshape_view({12});
+  CHECK(flat.strides()[0] == 2 && flat.data() == x.data());
+  auto split = flat.reshape_view({2, 1, 3, 2});
+  CHECK(split.strides()[0] == 12 && split.strides()[2] == 4);
+  auto rev =
+      Tensor::bind(x.storage(), 92, {{4, 6}, f32, {-6, -1}}).reshape_view({24});
+  auto last = rev.slice(0, 23, 1);
+  CHECK(rev.strides()[0] == -1 && last.data() == x.data());
+  auto broad = x.narrow(0, 0, 1).broadcast_to({4, 6});
+  CHECK(broad.span_bytes() == 24 && broad.nbytes() == 96);
+  reject([&] { broad.reshape_view({24}); });
+  reject([&] { broad.mutable_data(); });
+  auto empty = x.narrow(0, 4, 0).reshape_view({0, 5});
+  CHECK(!empty.numel() && !empty.span_bytes());
+  auto scalar = Tensor::bind(x.storage(), 0, {{}, f32, {}});
+  CHECK(scalar.unsqueeze(0).squeeze(0).ndim() == 0);
+  auto high =
+      scalar.reshape_view(std::vector<std::size_t>(12, 1)).transpose(1, 11);
+  CHECK(high.ndim() == 12 && high.data() == scalar.data());
+  auto same = x.contiguous();
+  CHECK(same.storage().id() == x.storage().id());
+  auto sameDevice = x.to(d);
+  CHECK(sameDevice.storage().id() == x.storage().id());
+  if (d.type() != Device::Type::kCpu) reject([&] { v.clone(&maker); });
+  std::array<float, 24> data{};
+  for (int i = 0; i < 24; ++i) data[i] = float(i);
+  CHECK(r::Memcpy(x.mutable_data(), data.data(), 96, r::kMemcpyHostToDevice) ==
+        r::kSuccess);
+  auto dense = v.contiguous(&maker, s);
+  CHECK(dense.is_contiguous() && dense.storage().id() != x.storage().id());
+  std::array<float, 16> result{};
+  CHECK(r::Memcpy(result.data(), dense.data(), 64, r::kMemcpyDeviceToHost) ==
+        r::kSuccess);
+  for (int i = 0; i < 16; i++) CHECK(result[i] == 1 + i / 4 + 6 * (i % 4));
+  auto reverse = rev.clone(&maker, s);
+  CHECK(r::Memcpy(data.data(), reverse.data(), 96, r::kMemcpyDeviceToHost) ==
+        r::kSuccess);
+  for (int i = 0; i < 24; i++) CHECK(data[i] == 23 - i);
+#ifdef WITH_CPU
+  if (d.type() != Device::Type::kCpu) {
+    auto host = dense.to(Device(Device::Type::kCpu), nullptr, s);
+    auto back = host.to(d, &maker, s);
+    CHECK(back.data() != dense.data());
+    CHECK(r::Memcpy(data.data(), back.data(), 64, r::kMemcpyDeviceToHost) ==
+          r::kSuccess);
+    for (int i = 0; i < 16; i++) CHECK(data[i] == result[i]);
+  }
+#endif
+}
+void graph_lifetime(Device d, MemoryClient& maker, r::Stream s) {
+#ifdef INFINI_RT_HAS_GRAPH_API
+  if (!s || !capabilities(d).graph) return;
+  ExecutionContext ctx{d, s, 1, &maker};
+  CompletionQueue queue(ctx);
+  auto out = Tensor::empty(d, {{128}, DataType::kUInt8, {}}, &maker);
+  std::weak_ptr<void> token;
+  auto graph = [&] {
+    auto input = Tensor::empty(d, {{256}, DataType::kUInt8, {}}, &maker);
+    auto part = input.narrow(0, 64, 128).read_only();
+    token = part.storage().retain();
+    CHECK(r::MemsetAsync(input.mutable_data(), 73, 256, s) == r::kSuccess);
+    CHECK(r::StreamSynchronize(s) == r::kSuccess);
+    Resources held;
+    held.hold(part, Access::ReadOnly);
+    held.hold(out, Access::ReadWrite);
+    return CapturedGraph::capture(ctx, std::move(held), [&] {
+      CHECK(r::MemcpyAsync(out.mutable_data(), part.data(), 128,
+                           r::kMemcpyDeviceToDevice, s) == r::kSuccess);
+    });
+  }();
+  CHECK(!token.expired());
+  for (int i = 0; i < 8; ++i) graph.launch(ctx);
+  auto done = graph.release_async(queue);
+  CHECK(done.wait_for(std::chrono::seconds(10)));
+  queue.drain();
+  CHECK(token.expired());
+  std::array<unsigned char, 128> result{};
+  CHECK(r::Memcpy(result.data(), out.data(), 128, r::kMemcpyDeviceToHost) ==
+        r::kSuccess);
+  for (auto x : result) CHECK(x == 73);
+  std::puts("TENSOR_GRAPH replay=8 released=1");
+#else
+  (void)d;
+  (void)maker;
+  (void)s;
+#endif
+}
+void sharing(Device d, MultiStreamMemoryPool& pool, MemoryClient& maker,
+             r::Stream a, r::Stream b, r::Stream c) {
+  constexpr size_t bytes = 4096, rounds = 32;
+  auto x = Tensor::empty(d, {{bytes + 64}, DataType::kUInt8, {}}, &maker);
+  auto sub = x.storage().region(16, bytes + 16).region(16, bytes);
+  auto src = Tensor::bind(sub, 0, {{bytes}, DataType::kUInt8, {}}).read_only();
+  auto empty = maker.allocate(d, 0);
+  pool.record_use(empty, b);
+  pool.acquire(empty, a);
+  MultiStreamMemoryPool foreign(d, {MemoryPoolPolicy::OnDemand});
+  reject([&] { foreign.record_use(sub, b); });
+  reject([&] { foreign.acquire(empty, a); });
+  reject([&] { pool.acquire(src.storage(), a); });
+  auto fake = Storage::import(d, x.mutable_data(), x.nbytes() + 1,
+                              x.storage().retain(), sub.kind());
+  reject([&] { pool.record_use(fake, b); });
+  auto lhs = pool.allocate_shared(rounds * bytes, b);
+  auto rhs = pool.allocate_shared(rounds * bytes, c);
+  for (size_t i = 0; i < rounds; i++) {
+    if (d.type() == Device::Type::kCpu)
+      std::memset(x.mutable_data(), i + 1, x.nbytes());
+    else
+      CHECK(r::MemsetAsync(x.mutable_data(), i + 1, x.nbytes(), a) ==
+            r::kSuccess);
+    pool.record_use(src.storage(), b);
+    pool.record_use(src.storage(), c);
+    auto copy = [&](std::byte* out, r::Stream stream) {
+      if (d.type() == Device::Type::kCpu)
+        std::memcpy(out, src.data(), bytes);
+      else
+        CHECK(r::MemcpyAsync(out, src.data(), bytes, r::kMemcpyDeviceToDevice,
+                             stream) == r::kSuccess);
+    };
+    copy(lhs.get() + i * bytes, b);
+    copy(rhs.get() + i * bytes, c);
+    pool.acquire(x.storage(), a);
+  }
+  if (a) CHECK(r::StreamSynchronize(a) == r::kSuccess);
+  std::vector<unsigned char> result(rounds * bytes);
+  for (auto p : {lhs, rhs}) {
+    CHECK(r::Memcpy(result.data(), p.get(), result.size(),
+                    r::kMemcpyDeviceToHost) == r::kSuccess);
+    for (size_t i = 0; i < result.size(); ++i)
+      CHECK(result[i] == 1 + i / bytes);
+  }
+  std::printf("TENSOR verified=%zu readers=2 rounds=%zu\n", 2 * result.size(),
+              rounds);
+}
+}  // namespace
+int main(int argc, char** argv) {
+  Device d(test::RunHostTests(argc, argv)
+               ? Device::Type::kCpu
+               : r::generated_detail::kDefaultDeviceType);
+  if (int rc = test::ProbeDevices(d.type())) return rc;
+  DeviceGuard guard(d.type(), d.index(), true);
+  r::Stream streams[3]{};
+  if (d.type() != Device::Type::kCpu)
+    for (auto& s : streams) CHECK(r::StreamCreate(&s) == r::kSuccess);
+  {
+    MemoryManager manager(d, {MemoryPoolPolicy::Arena, 1 << 20});
+    MultiStreamMemoryPool pool(d);
+    auto client = manager.bind("test", streams[0]);
+    layouts(d, client, streams[0]);
+    graph_lifetime(d, client, streams[0]);
+    sharing(d, pool, client, streams[0], streams[1], streams[2]);
+    CHECK(!client.stats().live_bytes && !manager.stats().active_allocations);
+    for (auto s : streams)
+      if (s) manager.retire_stream(s);
+    manager.trim();
+    CHECK(manager.stats().largest_free == (1 << 20));
+  }
+  for (auto s : streams)
+    if (s) CHECK(r::StreamDestroy(s) == r::kSuccess);
+}

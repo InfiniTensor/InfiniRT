@@ -613,6 +613,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   struct Owner {
     std::shared_ptr<Cache> cache;
     std::byte* base;
+    std::size_t bytes;
     void operator()(std::byte* ptr) noexcept {
       if (ptr) cache->release(ptr, true);
       cache.reset();
@@ -623,8 +624,17 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   // view. Never infer ownership from a coincidentally equal device pointer.
   std::byte* base_of(const Storage& storage) const {
     auto* lease = std::get_deleter<Owner>(storage.owner_);
+    if (!lease) {
+      if (auto* client = std::get_deleter<detail::ClientLease>(storage.owner_))
+        lease = std::get_deleter<Owner>(client->owner);
+    }
     if (!lease || lease->cache.get() != this || storage.device() != device_)
       throw std::invalid_argument("storage not allocated by this pool");
+    auto start = reinterpret_cast<std::uintptr_t>(lease->base);
+    auto addr = reinterpret_cast<std::uintptr_t>(storage.data());
+    if (addr < start || addr - start > lease->bytes ||
+        storage.capacity() > lease->bytes - (addr - start))
+      throw std::invalid_argument("storage outside allocation");
     return lease->base;
   }
 
@@ -1299,8 +1309,8 @@ std::unique_ptr<Allocator> MultiStreamMemoryPool::allocator(
       auto owner = cache->lease(cache, bytes, stream, lifetime);
       auto* data = owner.get();
       if (!bytes)
-        owner = std::shared_ptr<std::byte>(nullptr,
-                                           State::Cache::Owner{cache, nullptr});
+        owner = std::shared_ptr<std::byte>(
+            nullptr, State::Cache::Owner{cache, nullptr, 0});
       auto kind = device.type() == Device::Type::kCpu ? MemoryKind::Host
                                                       : MemoryKind::Device;
       return Storage::import(device, data, bytes, std::move(owner), kind);
@@ -1318,7 +1328,7 @@ std::shared_ptr<std::byte> MultiStreamMemoryPool::State::Cache::lease(
     AllocationLifetime lifetime) {
   auto* ptr = checkout(bytes, stream, true, lifetime);
   if (!ptr) return {};
-  return {ptr, Owner{std::move(cache), ptr}};
+  return {ptr, Owner{std::move(cache), ptr, bytes}};
 }
 
 void MultiStreamMemoryPool::record_use(const Storage& s, Stream stream) {
@@ -1326,6 +1336,8 @@ void MultiStreamMemoryPool::record_use(const Storage& s, Stream stream) {
 }
 
 void MultiStreamMemoryPool::acquire(const Storage& s, Stream stream) {
+  if (s.access() != Access::ReadWrite)
+    throw std::invalid_argument("cannot acquire read-only storage for writing");
   acquire(state_->cache->base_of(s), stream);
 }
 
