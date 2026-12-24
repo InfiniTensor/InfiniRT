@@ -2,6 +2,7 @@
 #include <infini/rt/reusable_memory_pool.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -123,6 +124,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   struct Block {
     void* ptr = nullptr;
     void* native = nullptr;  // Only the segment root owns an SDK address.
+    std::size_t native_bytes = 0;
     std::size_t size = 0;
     detail::ExtentLink<Block> link;
     // Links never cross a native allocation. Only an unsplit root is
@@ -159,6 +161,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   std::mutex mutex_;
 
   detail::PoolLayout layout_;
+  std::atomic<bool> needs_padding_{false};
   State(Device device, Growth growth, std::optional<std::size_t> alignment)
       : device_(device),
         layout_(device,
@@ -259,15 +262,15 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     }
     return retry;
   }
-  void free_block_(const Block& block) {
+  runtime::Error free_block_(const Block& block) {
     if (arena_) {
       arena_->return_slice_(block.ptr);
-      return;
+      return runtime::kSuccess;
     }
     std::optional<detail::PhysicalPhase> phase;
     if (!allocation_stream_ && device_.type() != Device::Type::kCpu)
       phase.emplace();
-    submit_free_(block);
+    return submit_free_(block);
   }
 
   runtime::Error submit_free_(const Block& block) {
@@ -279,14 +282,39 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
     // attributes after cudaFreeAsync is undefined. Never infer ownership
     // from the error code, or retry an address the SDK may have recycled.
     if (status != runtime::kSuccess) {
-      detail::PhysicalPhase::report(status, layout_.physical(block.size));
+      detail::PhysicalPhase::report(status, block.native_bytes);
       std::lock_guard<std::mutex> lock(mutex_);
       ++free_diagnostics_.ambiguous_blocks;
-      free_diagnostics_.ambiguous_bytes += layout_.physical(block.size);
+      free_diagnostics_.ambiguous_bytes += block.native_bytes;
       free_diagnostics_.last_error = status;
     }
     return status;
   }
+  // Padding can push a tensor over a native page boundary, changing the
+  // layout of every subsequent tensor. Keep the original SDK request when
+  // it already provides the alignment. Check every new base, even after
+  // earlier successes. A mismatch switches future growth to padded segments.
+  void grow_(Block& block, bool allow_retry) {
+    auto allocate = [&](std::size_t bytes) {
+      block.native_bytes = bytes;
+      detail::Check(allocate_block_(&block.native, bytes, allow_retry),
+                    "allocate pool block");
+    };
+    if (needs_padding_.load(std::memory_order_relaxed)) {
+      allocate(layout_.physical(block.size));
+    } else {
+      allocate(block.size);
+      if (layout_.padding && layout_.offset(block.native)) {
+        needs_padding_.store(true, std::memory_order_relaxed);
+        auto status = free_block_(block);
+        block.native = nullptr;  // Never resubmit even an ambiguous free.
+        detail::Check(status, "release unaligned pool block");
+        allocate(layout_.physical(block.size));
+      }
+    }
+    block.ptr = layout_.start(block.native);
+  }
+
   void freeze_for_capture_(const std::shared_ptr<Block>& block) {
     if (pinned_mode_ && pin_owner_ == std::this_thread::get_id() &&
         !capture_frozen_block_set_.count(block.get())) {
@@ -437,11 +465,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
         detail::Check(allocate_block_(&block->ptr, requested, allow_retry),
                       "borrow arena slice");
       } else {
-        detail::Check(
-            allocate_block_(&block->native, layout_.physical(block->size),
-                            allow_retry),
-            "allocate pool block");
-        block->ptr = layout_.start(block->native);
+        grow_(*block, allow_retry);
       }
       lock.lock();
       all_blocks_.emplace(block->ptr, block);
@@ -523,8 +547,7 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
   std::size_t retained_bytes() const noexcept {
     std::size_t bytes = 0;
     for (const auto& entry : all_blocks_)
-      bytes +=
-          entry.second->size + (entry.second->native ? layout_.padding : 0);
+      bytes += arena_ ? entry.second->size : entry.second->native_bytes;
     return bytes;
   }
   // Pin leases and the pool share this deleter. Only the last reference
@@ -562,7 +585,6 @@ struct ReusableMemoryPool::State : detail::ReclaimNode {
       for (auto& entry : all_blocks_) {
         auto& root = *entry.second;
         if (root.before) continue;
-        for (auto* b = root.after; b; b = b->after) root.size += b->size;
         submit_free_(root);
       }
       if (free_diagnostics_.ambiguous_blocks)

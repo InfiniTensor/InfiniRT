@@ -11,8 +11,8 @@
 
 namespace infini::rt::detail {
 // One layout for the SDK segment and every slice carved out of it.
-// Only CUDA's guaranteed allocation alignment is assumed. Other backends
-// reserve enough space to align the start once, never once per slice.
+// Account for worst-case base padding in fixed reservations unless the
+// driver guarantees the requested alignment. Slices need no extra space.
 struct PoolLayout {
   static constexpr std::size_t default_alignment = 256;
   std::size_t alignment;
@@ -42,11 +42,14 @@ struct PoolLayout {
   std::size_t usable(std::size_t limit) const noexcept {
     return limit > padding ? down(limit - padding) : 0;
   }
+  std::size_t offset(void* raw) const noexcept {
+    return (-reinterpret_cast<std::uintptr_t>(raw)) & (alignment - 1);
+  }
   std::byte* start(void* raw) const {
-    auto offset = (-reinterpret_cast<std::uintptr_t>(raw)) & (alignment - 1);
-    if (!raw || offset > padding)
+    auto skip = offset(raw);
+    if (!raw || skip > padding)
       throw std::runtime_error("invalid native allocation alignment");
-    return static_cast<std::byte*>(raw) + offset;
+    return static_cast<std::byte*>(raw) + skip;
   }
 };
 

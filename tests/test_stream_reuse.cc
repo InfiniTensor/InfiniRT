@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <map>
@@ -22,6 +23,10 @@
 namespace {
 thread_local long outstanding = 0;
 thread_local bool deny_growth = false;
+// Simulate an SDK that sometimes returns a misaligned segment.
+alignas(256) thread_local std::byte segment[512];
+thread_local std::byte* native = nullptr;
+thread_local std::size_t last_bytes = 0, allocations = 0;
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -43,9 +48,23 @@ namespace infini::rt::runtime {
 static_assert(generated_detail::kDefaultDeviceType == Device::Type::kCpu);
 Error Malloc(void** ptr, std::size_t size) {
   using Backend = generated_detail::DefaultErrorRuntime;
+  if (native) {
+    if (last_bytes || size > sizeof(segment) - 1) std::abort();
+    ++allocations;
+    last_bytes = size;
+    *ptr = native;
+    return kSuccess;
+  }
   if (!deny_growth) return Backend::Malloc(ptr, size);
   *ptr = nullptr;
   return Backend::kErrorMemoryAllocation;
+}
+
+Error Free(void* ptr) {
+  if (!native) return generated_detail::DefaultErrorRuntime::Free(ptr);
+  if (ptr != native || !last_bytes) std::abort();
+  last_bytes = 0;
+  return kSuccess;
 }
 
 thread_local bool probe_context = false;
@@ -262,6 +281,25 @@ void concurrent(Device device, r::Stream a, r::Stream b) {
 }
 
 #ifdef INFINI_RT_TEST_CPU_FAULTS
+void native_alignment() {
+  infini::rt::ReusableMemoryPool pool(Device{});
+  auto verify = [&](std::byte* raw, std::size_t count, std::size_t bytes) {
+    native = raw;
+    auto* ptr = pool.allocate(256);
+    check(ptr == (raw == segment ? segment : segment + 256),
+          "wrong slice start");
+    check(last_bytes == bytes && allocations == count, "wrong SDK request");
+    std::memset(ptr, 7, 256);
+    pool.deallocate(ptr);
+    pool.trim();
+    check(!last_bytes, "native segment still retained");
+    native = nullptr;
+  };
+  verify(segment, 1, 256);
+  verify(segment + 1, 3, 511);
+  verify(segment + 1, 4, 511);
+}
+
 void failed_growth() {
   MultiStreamMemoryPool pool(Device{},
                              {infini::rt::MemoryPoolPolicy::OnDemand});
@@ -580,6 +618,7 @@ int main(int argc, char** argv) {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
 #ifdef INFINI_RT_TEST_CPU_FAULTS
     invalid_context();
+    native_alignment();
     failed_growth();
 #endif
     ownership(Device{}, nullptr);

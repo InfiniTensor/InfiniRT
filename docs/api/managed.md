@@ -220,7 +220,11 @@ length up to that boundary. `small_region_bytes` must be a multiple of it.
 Explicit capacity is usable space rounded down. A native allocation may need
 up to `alignment_bytes - 1` additional bytes per segment. Arena counts this
 padding in `device_reserved_bytes`, the device ceiling and headroom checks.
-The original SDK pointer is retained for release.
+The original SDK pointer is retained for release. OnDemand and standalone
+ReusableMemoryPool first try the aligned slice size without extra padding.
+If a native address falls short of the requested alignment, they release
+that segment and use padded allocations for subsequent growth. Every new
+base is checked. Cache hits never need this probe.
 
 An automatic arena reserves the smaller of the requested percentage of
 free bytes (80% by default) and the free bytes above `reserve_bytes`, with
