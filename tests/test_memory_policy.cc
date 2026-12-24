@@ -3,6 +3,7 @@
 #include <infini/rt/multistream_memory_pool.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -148,6 +149,7 @@ void legacy_slices(Device device, r::Stream consumer) {
   {
     ReusableMemoryPool pool(device);
     auto* base = pool.allocate(2 * mib);
+    check(reinterpret_cast<std::uintptr_t>(base) % 256 == 0);
     pool.deallocate(base);
     auto* left = pool.allocate(1);
     auto* middle = pool.allocate(512);
@@ -190,7 +192,101 @@ void legacy_slices(Device device, r::Stream consumer) {
   check(arena.stats().fragments == 2);
 }
 
+void alignment(Device device, r::Stream a, r::Stream b) {
+  auto invalid = [](auto create) {
+    try {
+      create();
+      check(false);
+    } catch (const std::invalid_argument&) {
+    }
+  };
+  MemoryPoolOptions o{MemoryPoolPolicy::Arena, 8192};
+  for (auto n : {0, 96}) {
+    o.alignment_bytes = n;
+    invalid([&] { MultiStreamMemoryPool bad(device, o); });
+    invalid(
+        [&] { ReusableMemoryPool bad(device, {static_cast<std::size_t>(n)}); });
+  }
+  for (std::size_t n : {64, 256, 4096}) {
+    auto aligned = [n](const void* p) {
+      check(p && reinterpret_cast<std::uintptr_t>(p) % n == 0);
+    };
+    {
+      ReusableMemoryPool pool(device, {n});
+      auto* base = pool.allocate(3 * n);
+      aligned(base);
+      pool.deallocate(base);
+      auto* first = pool.allocate(1);
+      auto* tail = pool.allocate(n + 1);
+      check(first == base && tail == first + n);
+      pool.deallocate(first);
+      pool.deallocate(tail);
+      check(pool.allocate(3 * n) == base);
+      pool.deallocate(base);
+      auto* exact = pool.allocate_exact(1);
+      aligned(exact);
+      pool.deallocate(exact);
+    }
+    o.alignment_bytes = n;
+    o.capacity_bytes = 4 * n + 1;
+    o.reuse = StreamReuse::AllowHandoff;
+    for (auto policy : {MemoryPoolPolicy::Arena, MemoryPoolPolicy::OnDemand,
+                        MemoryPoolPolicy::Direct}) {
+      o.policy = policy;
+      MultiStreamMemoryPool pool(device, o);
+      check(pool.alignment_bytes() == n);
+      auto* base = pool.allocate(4 * n, a);
+      aligned(base);
+      if (a) check(r::MemsetAsync(base, 7, 4 * n, a) == r::kSuccess);
+      pool.release(base);
+      if (policy == MemoryPoolPolicy::Direct) continue;
+      auto* first = pool.allocate(1, a);
+      auto* tail = pool.allocate(3 * n, b);
+      check(first == base && tail == first + n);
+      pool.release(tail);
+      pool.release(first);
+      auto* whole = pool.allocate(4 * n, b);
+      check(whole == base);
+      pool.release(whole);
+      if (policy != MemoryPoolPolicy::Arena) continue;
+      MultiStreamMemoryPool joined(device);
+      ReusableMemoryPool legacy(device);
+      check(joined.alignment_bytes() == n && legacy.alignment_bytes() == n);
+      auto* p = legacy.allocate(1);
+      aligned(p);
+      check(pool.stats().active_bytes == n &&
+            pool.stats().capacity_bytes == 4 * n);
+      legacy.deallocate(p);
+      MemoryPoolOptions mismatch;
+      mismatch.alignment_bytes = n * 2;
+      invalid([&] { MultiStreamMemoryPool bad(device, mismatch); });
+      invalid([&] { ReusableMemoryPool bad(device, {n * 2}); });
+    }
+  }
+  o.policy = MemoryPoolPolicy::Arena;
+  o.device_budget_bytes = 4 * 4096;
+  try {
+    MultiStreamMemoryPool bad(device, o);
+    check(false);
+  } catch (const std::bad_alloc&) {
+  }
+  o.device_budget_bytes += 4095;
+  o.small_region_bytes = 4095;
+  invalid([&] { MultiStreamMemoryPool bad(device, o); });
+  o.small_region_bytes = 4096;
+  MultiStreamMemoryPool pool(device, o);
+  check(pool.stats().device_reserved_bytes == o.device_budget_bytes);
+  auto small = pool.allocate_shared(1, a);
+  auto weight = pool.allocate_shared(1, b, AllocationLifetime::Persistent);
+  check(weight.get() == small.get() + 3 * 4096);
+  try {
+    (void)pool.allocate(SIZE_MAX, a);
+    check(false);
+  } catch (const std::length_error&) {
+  }
+}
 void exercise(Device device, r::Stream a, r::Stream b) {
+  alignment(device, a, b);
   legacy_slices(device, b);
   {
     MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};

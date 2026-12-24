@@ -33,6 +33,9 @@ void shared_arena(Device device, r::Stream a, r::Stream b) {
   MemoryPoolOptions o{MemoryPoolPolicy::Arena, 4096};
   o.device_budget_bytes = 5120;
   MultiStreamMemoryPool first(device, o);
+  const auto reserved = first.stats().device_reserved_bytes;
+  check(reserved >= o.capacity_bytes &&
+        reserved - o.capacity_bytes < first.alignment_bytes());
   auto second = std::make_unique<MultiStreamMemoryPool>(device, o);
   auto allocator = second->allocator(a);
   second.reset();
@@ -55,7 +58,7 @@ void shared_arena(Device device, r::Stream a, r::Stream b) {
     check(first.stats().capacity_misses == 1 &&
           first.stats().layout_misses == 0);
     check(first.stats().active_bytes == 4096 &&
-          first.stats().device_reserved_bytes == 4096);
+          first.stats().device_reserved_bytes == reserved);
     if (a != b) {
       auto foreign = ctx;
       foreign.stream = b;
@@ -80,9 +83,9 @@ void shared_arena(Device device, r::Stream a, r::Stream b) {
     legacy.deallocate(ptr);
     legacy.trim();
     check(first.stats().active_bytes == 0 &&
-          joined.stats().device_reserved_bytes == 4096);
+          joined.stats().device_reserved_bytes == reserved);
   }
-  check(first.stats().device_reserved_bytes == 4096);
+  check(first.stats().device_reserved_bytes == reserved);
   first.retire_stream(a);
   if (a != b) first.retire_stream(b);
 }
@@ -92,7 +95,7 @@ void parallel_arenas() {
   std::array<std::thread, count> threads;
   std::array<std::shared_ptr<std::byte>, count> data;
   MemoryPoolOptions o;
-  o.device_budget_bytes = count * 256;
+  o.device_budget_bytes = count * 256 + 255;  // Includes SDK base padding.
   for (int i = 0; i < count; ++i)
     threads[i] = std::thread([&, i] {
       MultiStreamMemoryPool p(Device{}, o);
@@ -101,7 +104,7 @@ void parallel_arenas() {
   for (auto& thread : threads) thread.join();
   MultiStreamMemoryPool p(Device{});
   check(p.stats().active_allocations == count &&
-        p.stats().device_reserved_bytes == count * 256);
+        p.stats().device_reserved_bytes == o.device_budget_bytes);
   for (int i = 0; i < count; ++i)
     for (int j = 0; j < i; ++j) check(data[i] != data[j]);
   data = {};

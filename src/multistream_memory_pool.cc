@@ -45,7 +45,12 @@ struct MultiStreamMemoryPool::State {
 
 struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                                              detail::PoolSpace {
-  explicit Cache(Device device) : device_(device) {
+  Cache(Device device, const MemoryPoolOptions& options)
+      : device_(device),
+        layout(device, options.alignment_bytes.value_or(
+                           options.policy == MemoryPoolPolicy::Direct
+                               ? 1
+                               : detail::PoolLayout::default_alignment)) {
     caps = runtime::GetExtensionCapabilities();
     if (caps.current_context || caps.stream_context) {
       context = runtime::AllocationContext(device);
@@ -61,8 +66,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
 
   void ensure_backing() {
     if (backing) return;
-    backing.reset(
-        new ReusableMemoryPool(device_, ReusableMemoryPool::Growth::Adaptive));
+    backing.reset(new ReusableMemoryPool(
+        device_, ReusableMemoryPool::Growth::Adaptive, layout.alignment));
     if (caps.stream_context || caps.current_context) {
       auto bound = caps.stream_context ? runtime::PoolContext(backing->stream())
                                        : runtime::AllocationContext(device_);
@@ -77,13 +82,13 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   }
 
   std::size_t retained() const {
-    if (arena) return plan->capacity;
+    if (arena) return layout.physical(plan->capacity);
     return backing ? backing->retained_bytes_() : 0;
   }
 
   void initialize(const MemoryPoolOptions& options, std::size_t bytes) {
     auto device = device_;
-    plan.emplace(device, options, caps.stream_query, bytes);
+    plan.emplace(device, options, caps.stream_query, bytes, layout);
     if (plan->policy != MemoryPoolPolicy::Direct) ensure_backing();
     if (plan->policy == MemoryPoolPolicy::Direct)
       retirement = std::make_shared<detail::DirectRetirement>();
@@ -91,11 +96,13 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     if (plan->capacity) {
       // The reservation has a single owner. Do not bury its release
       // inside a nested allocator destructor that cannot signal failure.
-      auto status = caps.async_allocation
-                        ? runtime::MallocAsync(&arena, bytes, backing->stream())
-                        : runtime::Malloc(&arena, bytes);
+      const auto physical = layout.physical(bytes);
+      auto status =
+          caps.async_allocation
+              ? runtime::MallocAsync(&arena, physical, backing->stream())
+              : runtime::Malloc(&arena, physical);
       detail::Check(status, "reserve arena");
-      auto* base = static_cast<std::byte*>(arena);
+      auto* base = layout.start(arena);
       if (device.type() != Device::Type::kCpu)
         detail::Check(runtime::StreamSynchronize(backing->stream()),
                       "initialize arena");
@@ -237,7 +244,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     else
       validate(stream);
     const bool direct = plan->policy == MemoryPoolPolicy::Direct;
-    const auto size = direct ? bytes : ReusableMemoryPool::bucket_size_(bytes);
+    const auto size = direct ? bytes : layout.rounded(bytes);
     std::unique_lock<std::mutex> lock(mutex);
     if (!direct) {
       auto available = [&](Region& region) {
@@ -304,16 +311,16 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     auto segment = direct ? bytes : general.largest();
     lock.unlock();
     std::unique_ptr<detail::DirectAllocation> native;
-    std::byte* data;
+    std::byte* data = nullptr;
     if (direct) {
-      native =
-          detail::DirectAllocation::create(device, context, bytes, retirement);
-      data = native->data;
+      native = detail::DirectAllocation::create(
+          device, context, layout.physical(bytes), retirement);
     } else {
       data = backing->allocate_with_retry_(
           size, stream, [this] { drain(); }, true, &segment);
     }
     try {
+      if (direct) data = layout.start(native->data);
       lock.lock();
       auto& b = blocks.try_emplace(data, data, segment, general).first->second;
       adopt(b, stream);
@@ -696,6 +703,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
 
   detail::ArenaReservation<Cache> reservation;
   const Device device_;
+  const detail::PoolLayout layout;
   std::unique_ptr<ReusableMemoryPool> backing;
   detail::StreamDependencies dependencies;
   runtime::ExtensionCapabilities caps;
@@ -713,7 +721,7 @@ MultiStreamMemoryPool::State::State(Device device, MemoryPoolOptions options) {
   detail::DeviceScope guard(device.type(), device.index(), true);
   RequireEager(device);
   cache = detail::ArenaReservation<Cache>::acquire(
-      std::make_unique<Cache>(device), options);
+      std::make_unique<Cache>(device, options), options);
 }
 
 MultiStreamMemoryPool::MultiStreamMemoryPool(Device device)
@@ -757,6 +765,10 @@ void MultiStreamMemoryPool::close_client_() noexcept {
   } catch (...) {
     detail::PhysicalPhase::report(static_cast<runtime::Error>(1), 0);
   }
+}
+
+std::size_t MultiStreamMemoryPool::alignment_bytes() const noexcept {
+  return state_->cache->layout.alignment;
 }
 
 MemoryPoolStats MultiStreamMemoryPool::stats() const {

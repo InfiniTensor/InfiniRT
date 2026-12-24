@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace infini::rt {
 
@@ -44,6 +45,12 @@ class ReusableMemoryPool {
   };
 
   explicit ReusableMemoryPool(Device device);
+  // Explicit alignment must match an existing shared Arena.
+  struct Alignment {
+    std::size_t bytes;
+  };
+  ReusableMemoryPool(Device device, Alignment alignment);
+  std::size_t alignment_bytes() const noexcept;
   ~ReusableMemoryPool() noexcept;
   ReusableMemoryPool(const ReusableMemoryPool&) = delete;
   ReusableMemoryPool& operator=(const ReusableMemoryPool&) = delete;
@@ -90,11 +97,11 @@ class ReusableMemoryPool {
   friend class MultiStreamMemoryPool;
   // Multi-stream callers need new blocks to be ready on the calling stream.
   enum class Growth { PoolStream, Adaptive };
-  ReusableMemoryPool(Device device, Growth growth);
+  ReusableMemoryPool(Device device, Growth growth,
+                     std::optional<std::size_t> alignment);
   std::byte* allocate_with_retry_(std::size_t, runtime::Stream,
                                   const MemoryPressureHandler&, bool exact,
                                   std::size_t* segment = nullptr);
-  static std::size_t bucket_size_(std::size_t size);
   // Only for the final cache owner, after all concurrent accesses end.
   std::size_t retained_bytes_() const noexcept;
   std::shared_ptr<State> state_;

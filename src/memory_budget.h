@@ -118,6 +118,8 @@ class ArenaReservation {
         const bool match =
             (compatible(o, MemoryPoolOptions{}) ||
              compatible(entry->second.options, o)) &&
+            (!o.alignment_bytes ||
+             *o.alignment_bytes == existing->layout.alignment) &&
             (!o.device_budget_bytes || o.device_budget_bytes == budget->limit);
         lock.unlock();
         if (!match)
@@ -142,7 +144,8 @@ class ArenaReservation {
       if (!ctx.valid() && d.type() != Device::Type::kCpu && !o.capacity_bytes)
         throw std::invalid_argument(
             "explicit device capacity required without context queries");
-      auto bytes = ReservationSize(d, o);
+      const auto& layout = candidate->layout;
+      auto bytes = ReservationSize(d, o, layout);
       lock.lock();
       if (o.device_budget_bytes && budget->limit != SIZE_MAX &&
           o.device_budget_bytes != budget->limit)
@@ -151,17 +154,17 @@ class ArenaReservation {
           o.device_budget_bytes ? o.device_budget_bytes : budget->limit;
       if (limit <= budget->reserved) throw std::bad_alloc();
       const auto available = limit - budget->reserved;
-      if (!o.capacity_bytes && bytes > available)
-        bytes = available - available % 256;
-      if (!bytes || bytes > available) throw std::bad_alloc();
+      if (!o.capacity_bytes) bytes = std::min(bytes, layout.usable(available));
+      const auto physical = layout.physical(bytes);
+      if (!bytes || physical > available) throw std::bad_alloc();
       // Charge before the first SDK allocation. Construction rollback and
       // normal retirement go through the same owner and confirmation path.
       auto& slot = budget->contexts.try_emplace(ctx.context).first->second;
       auto& charge = candidate->reservation;
       charge.budget_ = budget;
       charge.key_ = ctx.context;
-      charge.bytes_ = bytes;
-      budget->reserved += bytes;
+      charge.bytes_ = physical;
+      budget->reserved += physical;
       lock.unlock();
       std::shared_ptr<Cache> result(candidate.release(), Cache::dispose);
       result->initialize(o, bytes);

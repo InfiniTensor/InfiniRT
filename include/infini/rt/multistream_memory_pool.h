@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 namespace infini::rt {
 
@@ -36,6 +37,9 @@ struct MemoryPoolOptions {
   // the current ceiling. An explicit ceiling lasts until the last backing
   // retires. Direct, legacy and third-party SDK allocations remain external.
   std::size_t device_budget_bytes = 0;
+  // Power of two. Unset inherits the shared Arena or defaults to 256 bytes.
+  // Direct preserves SDK alignment unless explicitly requested.
+  std::optional<std::size_t> alignment_bytes = std::nullopt;
 };
 
 struct MemoryPoolStats {
@@ -68,6 +72,8 @@ class MultiStreamMemoryPool {
   explicit MultiStreamMemoryPool(Device device);
   MultiStreamMemoryPool(Device device, MemoryPoolOptions options);
   MemoryPoolStats stats() const;
+  // Returns 1 for Direct without an explicit alignment requirement.
+  std::size_t alignment_bytes() const noexcept;
 
   // A stream-bound adapter for Tensor::empty and ExecutionContext::workspace.
   // The returned allocator shares this pool and can outlive this handle.

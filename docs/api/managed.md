@@ -167,7 +167,7 @@ context lookup cannot bypass an existing reservation on the device.
 
 Legacy instances created earlier use their own native segments. Raw SDK
 calls and external allocators remain outside the arena. Ordinary requests
-receive only their size rounded up to 256 bytes. A larger free range is
+receive only their size rounded up to the pool alignment (default 256 bytes). A larger free range is
 split and its remainder stays available. Adjacent free slices coalesce
 within the same segment. Only whole, idle segments can be freed to the SDK.
 `allocate_exact` keeps a separate exact-length index on native backing.
@@ -186,13 +186,14 @@ reserved capacity of a shared arena.
 
 | Policy | Backing storage | Release and exhaustion |
 | --- | --- | --- |
-| `Arena` (default) | One reservation at construction, split into variable lengths rounded to 256 bytes | Return a slice to the pool. No implicit growth, host wait or fallback to the SDK on a miss. |
+| `Arena` (default) | One reservation at construction, split into variable lengths rounded to the pool alignment | Return a slice to the pool. No implicit growth, host wait or fallback to the SDK on a miss. |
 | `Direct` | One native malloc for each nonempty request, with no reuse index | Join outstanding streams before native free. Queue observation can defer physical cleanup. |
 | `OnDemand` | Split and coalesce native segments, use async growth where available | Trim unused blocks under pressure or on explicit request. |
 
 ```cpp
 MemoryPoolOptions options;
 options.free_percent = 80;
+options.alignment_bytes = 512;           // Optional power of two
 options.reserve_bytes = 1ull << 30;      // Example operator/system headroom
 options.small_region_bytes = 4 << 20;    // Optional isolated small requests
 MultiStreamMemoryPool pool(device, options);
@@ -206,9 +207,24 @@ auto scratch = ctx.workspace(workspace_bytes);
 MultiStreamMemoryPool baseline(device, {MemoryPoolPolicy::Direct});
 ```
 
+`alignment_bytes` sets the minimum alignment of **each returned address**.
+Use a nonzero power of two. Arena and OnDemand default to 256 bytes.
+`ReusableMemoryPool(device, {alignment_bytes})` uses the same rule. Omit the
+alignment to inherit an existing Arena's choice. Conflicting explicit values
+are rejected. Query the effective value with `pool.alignment_bytes()`.
+Direct preserves native allocation sizes and addresses unless explicitly
+configured (the query returns 1 when no extra alignment is requested).
+
+The pool aligns each native segment's start once and rounds each slice
+length up to that boundary. `small_region_bytes` must be a multiple of it.
+Explicit capacity is usable space rounded down. A native allocation may need
+up to `alignment_bytes - 1` additional bytes per segment. Arena counts this
+padding in `device_reserved_bytes`, the device ceiling and headroom checks.
+The original SDK pointer is retained for release.
+
 An automatic arena reserves the smaller of the requested percentage of
-free bytes (80% by default) and the free bytes above `reserve_bytes`, rounded
-down to 256 bytes. This uses a snapshot at construction. A nonzero
+free bytes (80% by default) and the free bytes above `reserve_bytes`, with
+usable space rounded down after subtracting any base padding. This uses a snapshot at construction. A nonzero
 `capacity_bytes` overrides the percentage. Specify a capacity and leave
 `reserve_bytes` at zero on devices without a memory query. CPU pools default
 to 64 MiB. The reservation stays until the last owner is reclaimed.
