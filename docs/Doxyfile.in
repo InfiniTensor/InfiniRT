@@ -78,7 +78,7 @@ INPUT                  = README.md \
                          docs \
                          docs/api \
                          include/infini/rt.h \
-                         generated/include/infini/rt/generated.h \
+                         @CMAKE_CURRENT_BINARY_DIR@/generated/include/infini/rt/generated.h \
                          src/data_type.h \
                          src/device.h \
                          src/runtime.h \
@@ -142,7 +142,7 @@ MACRO_EXPANSION        = NO
 EXPAND_ONLY_PREDEF     = NO
 SEARCH_INCLUDES        = YES
 INCLUDE_PATH           = include \
-                         generated/include \
+                         @CMAKE_CURRENT_BINARY_DIR@/generated/include \
                          src
 INCLUDE_FILE_PATTERNS  =
 PREDEFINED             =

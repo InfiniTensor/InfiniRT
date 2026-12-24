@@ -808,6 +808,18 @@ def main():
     include_root = pathlib.Path(args.output_dir)
     source_root = pathlib.Path(args.runtime_header).parent
 
+    # Reconfiguration can disable a backend in an existing build tree.
+    # Remove only paths owned by this generator, never the include tree.
+    active = {entry for device in devices for entry in _DEVICE_HEADERS[device]}
+    for entries in _DEVICE_HEADERS.values():
+        for wrapper, name, target in entries:
+            if (wrapper, name, target) in active:
+                continue
+            for path in (include_root / "infini/rt" / wrapper / name,
+                         include_root / _DETAIL_PREFIX / target):
+                if path.is_file():
+                    path.unlink()
+
     _write_detail_headers(include_root, source_root, devices)
     for device in devices:
         for wrapper_device, header_name, target in _DEVICE_HEADERS[device]:

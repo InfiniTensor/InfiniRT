@@ -17,7 +17,7 @@ endfunction()
 file(GLOB BASE_SRCS CONFIGURE_DEPENDS "*.cc")
 target_sources(infinirt PRIVATE
     ${BASE_SRCS}
-    ${PROJECT_SOURCE_DIR}/generated/src/runtime_dispatch.cc)
+    ${PROJECT_BINARY_DIR}/generated/src/runtime_dispatch.cc)
 
 if(WITH_CPU)
     target_compile_definitions(infinirt PUBLIC WITH_CPU=1)
@@ -201,7 +201,7 @@ target_include_directories(infinirt
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/generated/include>
+        $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
@@ -224,6 +224,6 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/generated/include/
+install(DIRECTORY ${PROJECT_BINARY_DIR}/generated/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )

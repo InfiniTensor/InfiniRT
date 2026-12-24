@@ -432,11 +432,16 @@ if(WITH_KUNLUN)
 endif()
 
 find_package(Python COMPONENTS Interpreter REQUIRED)
+file(GLOB_RECURSE INFINI_RT_HEADER_INPUTS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_public_headers.py"
+    ${INFINI_RT_HEADER_INPUTS})
 execute_process(
     COMMAND ${Python_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_public_headers.py
-        --output-dir ${CMAKE_CURRENT_SOURCE_DIR}/generated/include
-        --source-output ${CMAKE_CURRENT_SOURCE_DIR}/generated/src/runtime_dispatch.cc
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/generated/include
+        --source-output ${CMAKE_CURRENT_BINARY_DIR}/generated/src/runtime_dispatch.cc
         --devices ${INFINI_RT_PUBLIC_HEADER_DEVICES}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     RESULT_VARIABLE INFINI_RT_PUBLIC_HEADER_RESULT

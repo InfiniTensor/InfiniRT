@@ -57,7 +57,7 @@ directory when compiling against an NVIDIA build.
 ## Generated Public Headers
 
 During CMake configuration, InfiniRT generates backend-specific public headers
-under `generated/include`. The generated headers match the backend options used
+under `<build-dir>/generated/include`. The generated headers match the backend options used
 for that build and are installed with the hand-written headers.
 
 The recommended consumer include remains:

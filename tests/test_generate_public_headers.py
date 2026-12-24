@@ -76,6 +76,23 @@ class DeviceSynchronizeSupportTest(unittest.TestCase):
         self.source_root = pathlib.Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
 
+    def test_switch_devices_in_same_build(self):
+        output = self.source_root / "include"
+        root = pathlib.Path(gen.__file__).resolve().parent.parent
+        args = ["generate", "--output-dir", str(output), "--source-output",
+                str(self.source_root / "runtime.cc"), "--runtime-header",
+                str(root / "src/runtime.h"), "--devices", "cpu"]
+        with mock.patch.object(sys, "argv", args + ["nvidia"]):
+            gen.main()
+        marker = output / "infini/rt/nvidia/unrelated.h"
+        marker.touch()
+        with mock.patch.object(sys, "argv", args):
+            gen.main()
+        self.assertTrue(marker.exists())
+        self.assertTrue((output / "infini/rt/cpu/runtime_.h").exists())
+        self.assertFalse((output / "infini/rt/nvidia/runtime_.h").exists())
+        self.assertFalse((output / gen._DETAIL_PREFIX / "native/cuda/nvidia/runtime_.h").exists())
+
     def _dispatch_for_scenarios(self, scenarios):
         """scenarios: (device, declares_sync, has_marker) tuples."""
         with mock.patch.dict(gen._DEVICE_HEADERS, _FICTIONAL_DEVICE_HEADERS):
