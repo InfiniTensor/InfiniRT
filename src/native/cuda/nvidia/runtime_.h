@@ -28,6 +28,12 @@ struct Runtime<Device::Type::kNvidia>
 
   using StreamCaptureMode = cudaStreamCaptureMode;
 
+  static constexpr bool SupportsStreamQuery() { return true; }
+  static constexpr bool kStreamQueryIsFence = true;
+  // A submitted wait snapshots the current record. Graph capture must
+  // fail closed if the driver cannot certify the stream's context.
+  static constexpr unsigned kDependencyEventSlots = 8;
+  static constexpr bool kGraphRequiresContext = true;
   static constexpr Device::Type kDeviceType = Device::Type::kNvidia;
 
   static constexpr Error kSuccess = cudaSuccess;

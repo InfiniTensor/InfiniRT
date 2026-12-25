@@ -21,6 +21,7 @@ namespace {
 using Type = Device::Type;
 using detail::Check;
 namespace r = runtime;
+using Native = r::generated_detail::DefaultErrorRuntime;
 template <Type... T>
 bool enabled(Type type, List<T...>) {
   return ((type == T && DeviceEnabled<T>::value) || ...);
@@ -31,22 +32,15 @@ struct BatchMarker : detail::SdkPhase {
       Check(r::StreamSynchronize(stream), "wait for unsealed batch");
       return true;
     }
-#ifdef WITH_ASCEND
-    // A CANN status query is not a completion fence.
-    return false;
-#else
-    if (!r::GetExtensionCapabilities().stream_query) return false;
-#ifdef WITH_HYGON
-    // A normal DTK stream query can first record a graph tail. Defer
-    // observation rather than entering that marker path during a free.
-    const auto status = r::QueryWithoutGraphMarker(stream);
-#else
-    const auto status = r::StreamQuery(stream);
-#endif
+    if constexpr (!Native::kStreamQueryIsFence) return false;
+    // Do not probe allocation or priority support while reclaiming a batch.
+    if (runtime_device_type() != Native::kDeviceType ||
+        !Native::SupportsStreamQuery())
+      return false;
+    const auto status = r::QueryForReclamation(stream);
     if (r::IsEventNotReady(status)) return false;
     Check(status, "query unsealed batch");
     return true;
-#endif
   }
 };
 
@@ -145,13 +139,7 @@ Capabilities capabilities(Device device) {
   out.async_allocation = features.async_allocation;
   out.stream_priority = features.stream_priority;
   out.graph_task_update = features.graph_task_update;
-#ifdef INFINI_RT_HAS_GRAPH_API
-  out.graph = type != Type::kCpu && type != Type::kKunlun;
-#ifdef WITH_ASCEND
-  if (type == Type::kAscend)
-    out.graph = r::Runtime<Type::kAscend>::SupportsGraphCapture();
-#endif
-#endif
+  out.graph = type == Native::kDeviceType && Native::SupportsGraphCapture();
   return out;
 }
 
@@ -748,7 +736,7 @@ CapturedGraph CapturedGraph::capture(ExecutionContext c, Resources resources,
     throw std::invalid_argument("graph capture unsupported");
   std::unique_ptr<State> state(new State{c, std::move(inputs)});
   const auto features = r::GetExtensionCapabilities();
-  if ((features.current_context || c.device.type() == Type::kNvidia) &&
+  if ((features.current_context || Native::kGraphRequiresContext) &&
       !state->native.valid())
     throw std::invalid_argument("unknown or foreign stream context");
   state->query_capture = features.capture_query;

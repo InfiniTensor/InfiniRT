@@ -64,6 +64,33 @@ struct Runtime<Device::Type::kAscend>
  public:
   static constexpr Device::Type kDeviceType = Device::Type::kAscend;
 
+  // COMPLETE alone does not guarantee cross-stream visibility. Only
+  // synchronization events may be recycled after submitting the wait.
+  static constexpr unsigned kDependencyEventSlots = 8;
+  static constexpr unsigned kDependencyEventFlags = ACL_EVENT_SYNC;
+
+  // A fresh worker can have no prior device. Never suppress this error
+  // when selecting a device or restoring an existing context.
+  static constexpr bool IsUnboundDevice(Error status) noexcept {
+#ifdef ACL_ERROR_RT_CONTEXT_NULL
+    return status == ACL_ERROR_RT_CONTEXT_NULL;
+#else
+    return status == 107002;  // Older ACL headers omit the macro.
+#endif
+  }
+
+  // ACL has no context stack. DeviceScope saved the caller's context
+  // before selecting this device, so bind the allocation's context last.
+  template <class Owner>
+  static bool BindCleanupContext(Device device, const Owner& owner) noexcept {
+    if (device.type() != kDeviceType || !owner.valid()) return true;
+    aclrtContext current = nullptr;
+    return owner.device == device && owner.context &&
+           aclrtGetCurrentContext(&current) == ACL_SUCCESS &&
+           (current == owner.context ||
+            aclrtSetCurrentContext(owner.context) == ACL_SUCCESS);
+  }
+
   static constexpr Error kSuccess = ACL_SUCCESS;
   static constexpr Error kErrorMemoryAllocation = ACL_ERROR_RT_DEVICE_OOM;
 
@@ -128,26 +155,37 @@ struct Runtime<Device::Type::kAscend>
   };
 
 #if ACL_MAJOR_VERSION > 1 || (ACL_MAJOR_VERSION == 1 && ACL_MINOR_VERSION >= 14)
-  // Whole large pages avoid populating thousands of small mappings at startup.
-  // This optional policy applies only to automatic, page-aligned reservations.
-  static std::size_t LinearAllocationGranularity(int device) noexcept {
+ private:
+  // Slice placement and physical backing request different page kinds.
+  static std::size_t Granularity(int device,
+                                 decltype(aclrtPhysicalMemProp::memAttr) kind,
+                                 bool backing) noexcept {
     static const auto query =
         reinterpret_cast<decltype(&aclrtMemGetAllocationGranularity)>(
             dlsym(RTLD_DEFAULT, "aclrtMemGetAllocationGranularity"));
-    if (!query || AllocationPendingError() != kSuccess) return 0;
+    if (!query || (backing && AllocationPendingError() != kSuccess)) return 0;
     aclrtPhysicalMemProp prop{};
     prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
     prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
-    prop.memAttr = ACL_HBM_MEM_HUGE1G;
+    prop.memAttr = kind;
     prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = device;
     std::size_t bytes = 0;
-    auto status = query(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &bytes);
-    if (status != kSuccess) {
-      ClearAllocationError(status);
-      return 0;
-    }
-    return bytes;
+    auto status =
+        query(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &bytes);
+    if (status == kSuccess) return bytes;
+    if (backing) ClearAllocationError(status);
+    return 0;
+  }
+
+ public:
+#if ACL_MAJOR_VERSION > 1 || (ACL_MAJOR_VERSION == 1 && ACL_MINOR_VERSION >= 17)
+  static std::size_t PreferredAllocationGranularity(int device) noexcept {
+    return Granularity(device, ACL_HBM_MEM_HUGE, false);
+  }
+#endif
+  static std::size_t LinearAllocationGranularity(int device) noexcept {
+    return Granularity(device, ACL_HBM_MEM_HUGE1G, true);
   }
 
   template <class Allocate>
@@ -163,7 +201,8 @@ struct Runtime<Device::Type::kAscend>
       // Capacity may have changed between the query and allocation. Never
       // retry an allocation that returned ownership or an unrelated error.
       if (status == kSuccess || *ptr ||
-          (!AllocationIsOOM(status) && status != ACL_ERROR_RT_MEMORY_ALLOCATION &&
+          (!AllocationIsOOM(status) &&
+           status != ACL_ERROR_RT_MEMORY_ALLOCATION &&
            status != ACL_ERROR_RT_FEATURE_NOT_SUPPORT))
         return status;
     }

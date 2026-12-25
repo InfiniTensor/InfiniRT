@@ -40,6 +40,24 @@ struct Runtime;
 /// Every Runtime must provide `static constexpr Device::Type kDeviceType`.
 template <typename Derived>
 struct RuntimeBase {
+  // Managed operations opt in only to guarantees supplied by the backend.
+  // Query support alone does not promise visibility on a different stream.
+  static constexpr bool SupportsStreamQuery() { return false; }
+  static constexpr bool kStreamQueryIsFence = false;
+  static constexpr unsigned kDependencyEventSlots = 0;
+  static constexpr unsigned kDependencyEventFlags = 0;  // ordinary EventCreate
+  static constexpr bool kGraphRequiresContext = false;
+  static constexpr bool SupportsGraphCapture() { return false; }
+  template <class Status>
+  static constexpr bool IsUnboundDevice(Status) noexcept {
+    return false;
+  }
+  template <class Owner>
+  static constexpr bool BindCleanupContext(Device, const Owner&) noexcept {
+    return true;
+  }
+  static std::size_t PreferredAllocationGranularity(int) noexcept { return 0; }
+
   // Pooling by ordinal is opt-in. An unavailable context driver must
   // never silently collapse separate user contexts into one arena.
   static constexpr bool kDeviceScopedAllocations = false;
@@ -107,6 +125,8 @@ struct DeviceRuntime : RuntimeBase<Derived> {
 /// `CudaRuntime`.
 template <typename Derived, typename Base = DeviceRuntime<Derived>>
 struct GraphRuntime : Base {
+  static constexpr bool SupportsGraphCapture() { return true; }
+
   static constexpr bool Validate() {
     Base::Validate();
     static_assert(sizeof(typename Derived::Graph) > 0,

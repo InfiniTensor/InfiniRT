@@ -32,6 +32,7 @@ struct Runtime<Device::Type::kHygon>
 
   using StreamCaptureMode = cudaStreamCaptureMode;
 
+  static constexpr bool kStreamQueryIsFence = true;
   static constexpr Device::Type kDeviceType = Device::Type::kHygon;
 
   static constexpr Error kSuccess = cudaSuccess;

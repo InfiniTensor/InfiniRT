@@ -6,45 +6,24 @@
 #include "event_ops.h"
 
 namespace infini::rt::detail {
+using DependencyBackend = runtime::generated_detail::DefaultErrorRuntime;
+
 inline bool ReliableQuery(bool supported) {
-#ifdef WITH_ASCEND
-  // COMPLETE may precede visibility on a different stream.
-  (void)supported;
-  return false;
-#else
-  return supported;
-#endif
+  return DependencyBackend::kStreamQueryIsFence && supported;
 }
 
-// Scoped to one pool/context. An event is exclusively borrowed through
-// record AND wait submission. Contending callers never wait for a slot.
-class DependencyEvents {
+// An event is exclusively borrowed through record AND wait submission.
+// Only backends whose waits snapshot the record can recycle an event.
+template <unsigned Count>
+class DependencyCache {
  public:
   using Slot = std::atomic<runtime::Event>;
-#if defined(WITH_ASCEND) || defined(WITH_NVIDIA)
-  DependencyEvents() {
+  DependencyCache() {
     for (auto& slot : idle_) std::atomic_init(&slot, runtime::Event{});
   }
-
-  // CUDA and CANN (ACL_EVENT_SYNC) waits snapshot the latest record.
-  // Re-record only after the wait has been submitted successfully.
   Slot* next() {
-    return &idle_[cursor_.fetch_add(1, std::memory_order_relaxed) % count];
+    return &idle_[cursor_.fetch_add(1, std::memory_order_relaxed) % Count];
   }
-
-  static runtime::Event create() {
-#ifdef WITH_ASCEND
-    runtime::Event event{};
-    Check(runtime::EventCreateWithFlags(&event, ACL_EVENT_SYNC),
-          "create stream dependency");
-    return event;
-#else
-    return EventOps{}.create();
-#endif
-  }
-
-  // Called by trim and final reclamation in the original context. Detach
-  // first: a failed destruction must never make this handle reusable.
   runtime::Error clear() {
     auto result = runtime::kSuccess;
     for (auto& slot : idle_) {
@@ -57,17 +36,28 @@ class DependencyEvents {
   }
 
  private:
-  // Immediate re-recording of one busy handle costs more than creating a
-  // fresh event on 910B. A short rotation amortizes creation without that
-  // penalty. Correctness does not depend on the rotation distance.
-  static constexpr unsigned count = 8;
   std::atomic<unsigned> cursor_{0};
-  Slot idle_[count]{};
-#else
-  Slot* next() { return nullptr; }
-  static runtime::Event create() { return EventOps{}.create(); }
+  Slot idle_[Count]{};
+};
+
+template <>
+class DependencyCache<0> {
+ public:
+  std::atomic<runtime::Event>* next() { return nullptr; }
   runtime::Error clear() { return runtime::kSuccess; }
-#endif
+};
+
+class DependencyEvents
+    : public DependencyCache<DependencyBackend::kDependencyEventSlots> {
+ public:
+  static runtime::Event create() {
+    constexpr auto flags = DependencyBackend::kDependencyEventFlags;
+    if constexpr (!flags) return EventOps{}.create();
+    runtime::Event event{};
+    Check(runtime::EventCreateWithFlags(&event, flags),
+          "create stream dependency");
+    return event;
+  }
 };
 
 // Both streams belong to the selected device and have been checked for

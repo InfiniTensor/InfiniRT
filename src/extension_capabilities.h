@@ -24,6 +24,13 @@ GraphContext PoolContext(Stream stream);
 // A storage owner can be retired by a queue on another device.
 GraphContext AllocationContext(Device device) noexcept;
 #ifdef WITH_HYGON
+// DTK's ordinary query can record a graph tail. A release cannot submit
+// a new marker, so use the backend's non-submitting probe.
 Error QueryWithoutGraphMarker(Stream stream);
+inline Error QueryForReclamation(Stream s) {
+  return QueryWithoutGraphMarker(s);
+}
+#else
+inline Error QueryForReclamation(Stream s) { return StreamQuery(s); }
 #endif
 }  // namespace infini::rt::runtime

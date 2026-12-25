@@ -1,5 +1,8 @@
 if(INFINI_RT_BUILD_TESTING)
 
+add_test(NAME test_backend_architecture
+         COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test_backend_architecture.cmake")
+
 function(add_infini_rt_test target)
     add_executable(${target} ${ARGN})
     target_link_libraries(${target} PRIVATE infinirt)

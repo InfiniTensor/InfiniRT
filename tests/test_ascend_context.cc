@@ -23,6 +23,12 @@ void check(bool ok, const char* expression, int line) {
 #define CHECK(expr) check((expr), #expr, __LINE__)
 #define OK(expr) CHECK((expr) == 0)
 
+using NativePolicy = r::generated_detail::DefaultErrorRuntime;
+static_assert(!NativePolicy::kStreamQueryIsFence);
+static_assert(NativePolicy::IsUnboundDevice(107002));
+static_assert(!NativePolicy::IsUnboundDevice(ACL_SUCCESS));
+static_assert(!NativePolicy::IsUnboundDevice(ACL_ERROR_RT_DEVICE_OOM));
+
 aclrtContext current() {
   aclrtContext context = nullptr;
   OK(aclrtGetCurrentContext(&context));

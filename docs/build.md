@@ -23,6 +23,22 @@ InfiniRT uses CMake and C++17.
 Only one GPU backend can be enabled in a build. CPU can be enabled together
 with a GPU backend. If no backend option is enabled, CPU is enabled by default.
 
+## Selecting a target architecture
+
+For Hygon, pass `-DHYGON_ARCH=gfx936` with the actual deployment target.
+An existing CMake setting takes precedence over the `HYGON_ARCH` environment
+variable. A fresh native build otherwise checks `rocminfo`. The detector
+preserves letter suffixes and warns when it finds multiple targets. It
+uses the first target in that case. Cross builds skip the host probe.
+The compatibility fallback is `gfx906` with a warning. If an older build
+directory has an explicit architecture in `CMAKE_CUDA_FLAGS`, clear that
+setting or use a fresh build directory before changing the target.
+
+For T-Head, set `-DCMAKE_CUDA_ARCHITECTURES=<target>` or `CUDAARCHS`.
+The default remains `80`. Both backends print the selected architecture
+and its source at configure time. Verify the target when packaging an SDK
+on a machine different from the deployment host.
+
 ## CPU Build
 
 ```bash

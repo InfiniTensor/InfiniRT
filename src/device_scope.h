@@ -31,32 +31,25 @@ class DeviceScope {
   DeviceGuard guard_;
 };
 #else
-using DeviceScope = DeviceGuard;
+class DeviceScope : public DeviceGuard {
+ public:
+  using DeviceGuard::DeviceGuard;
+};
 #endif
 
 // The last shared allocation can outlive the pool and be dropped on a
 // different thread. A device ordinal alone cannot select a user context.
 class PoolCleanupScope {
  public:
-  PoolCleanupScope(Device device,
-                   [[maybe_unused]] const runtime::GraphContext& owner)
+  PoolCleanupScope(Device device, const runtime::GraphContext& owner)
       :
 #if defined(WITH_NVIDIA) || defined(WITH_HYGON)
         binding_(owner),
 #endif
         device_(device.type(), device.index(), true) {
-#ifdef WITH_ASCEND
-    // DeviceScope already saved the caller's context, including across
-    // devices. ACL has no context stack, so bind after device selection.
-    if (device.type() == Device::Type::kAscend && owner.valid()) {
-      aclrtContext current = nullptr;
-      if (owner.device != device || !owner.context ||
-          aclrtGetCurrentContext(&current) != ACL_SUCCESS ||
-          (current != owner.context &&
-           aclrtSetCurrentContext(owner.context) != ACL_SUCCESS))
-        throw std::runtime_error("cannot enter Ascend cleanup context");
-    }
-#endif
+    using Native = runtime::generated_detail::DefaultErrorRuntime;
+    if (!Native::BindCleanupContext(device, owner))
+      throw std::runtime_error("cannot enter pool cleanup context");
   }
 
  private:

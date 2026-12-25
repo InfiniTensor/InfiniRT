@@ -177,16 +177,37 @@ lookup reports an invalid handle. This behavior depends on DTK's diagnostic
 for a retired handle. Serialize submission, observation and destruction,
 including SDK destruction concurrent with a device or default-stream sweep.
 
+## Backend contracts for managed operations
+
+Declare static guarantees on the backend's `Runtime` specialization.
+Keep device-dependent queries in that adapter. The public capability
+structs and managed call signatures do not need to change for these rules.
+
+| Backend contract | How the runtime uses it |
+| --- | --- |
+| `SupportsStreamQuery()` and `kStreamQueryIsFence` | Only skip a dependency when a supported query guarantees visibility. An unsealed batch uses a probe that cannot submit a new graph marker during reclamation. |
+| `kDependencyEventSlots` and `kDependencyEventFlags` | Enable recycling only if the submitted wait snapshots the record. With zero slots, each dependency gets a fresh event. A flags value of zero selects ordinary event creation. |
+| `SupportsGraphCapture()` and `kGraphRequiresContext` | Graph backends can override capture availability for optional SDK symbols. A backend requiring native context validation rejects capture when ownership cannot be verified. |
+| `IsUnboundDevice` and `BindCleanupContext` | Classify the initial worker state separately from selection errors. Bind the allocation's context before native cleanup where required. |
+| `PreferredAllocationGranularity` and `LinearAllocationGranularity` | Keep the slice placement hint separate from the backing allocation's page size. The default is no hint. |
+
+A backend that cannot establish cross-stream visibility should retain
+the default conservative query behavior. Test a pending producer, multiple
+readers, a subsequent writer and cleanup after failed graph submission.
+Keep compatibility checks for specific SDK versions next to the native
+operation, outside per-allocation policy selection.
+
 ## Capture, updates and recovery
 
 ### MetaX allocation safety
 
-MACA C500 installations reporting runtime version `3050` are known to return
-overlapping live ranges from `mcMallocAsync` after fragmentation. InfiniRT
-therefore keeps the Arena and Direct physical paths on synchronous
-`mcMalloc`/`mcFree` for that runtime while retaining stream ordering at the
-pool boundary. The decision is made by the MetaX backend and is shared by
-all allocation entry points. It is not a framework or operator special case.
+A C500 installation with MACA 3.5.3.18 and KMD 3.6.11 returned overlapping
+live ranges from `mcMallocAsync` after fragmentation. The version query
+reports only `3050` on that stack. InfiniRT conservatively covers this
+version, nonpositive versions and failed queries. The MetaX backend caches
+this decision for the process lifetime. In these cases both Arena and Direct
+use synchronous `mcMalloc` and `mcFree` for physical allocations. The pool
+still enforces stream ordering for all allocation entry points.
 
 The standalone `metax_allocation_repro` target reproduces the vendor layout
 without InfiniOps. Its `sync` and `async` modes call MACA directly, while

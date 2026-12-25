@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.18)
 project(InfiniRT VERSION 0.1.0 LANGUAGES CXX)
 
 include(CMakePackageConfigHelpers)
+include(cmake/BackendArchitecture.cmake)
 include(GNUInstallDirs)
 
 set(INFINI_RT_INSTALL_CMAKEDIR
@@ -189,25 +190,7 @@ if(WITH_HYGON)
         message(FATAL_ERROR "`WITH_HYGON` is `ON` but `DTK_ROOT` (`${DTK_ROOT}`) does not exist.")
     endif()
 
-    set(_HYGON_ARCH_DEFAULT "gfx906")
-    if(DEFINED ENV{HYGON_ARCH} AND NOT "$ENV{HYGON_ARCH}" STREQUAL "")
-        set(_HYGON_ARCH_DEFAULT "$ENV{HYGON_ARCH}")
-    else()
-        find_program(HYGON_ROCMINFO_EXECUTABLE NAMES rocminfo HINTS "${DTK_ROOT}/bin")
-        if(HYGON_ROCMINFO_EXECUTABLE)
-            execute_process(
-                COMMAND ${HYGON_ROCMINFO_EXECUTABLE}
-                OUTPUT_VARIABLE _HYGON_ROCMINFO_OUTPUT
-                ERROR_QUIET
-                OUTPUT_STRIP_TRAILING_WHITESPACE)
-            string(REGEX MATCH "gfx[0-9]+" _HYGON_ARCH_AUTO "${_HYGON_ROCMINFO_OUTPUT}")
-            if(_HYGON_ARCH_AUTO)
-                set(_HYGON_ARCH_DEFAULT "${_HYGON_ARCH_AUTO}")
-            endif()
-        endif()
-    endif()
-
-    set(HYGON_ARCH "${_HYGON_ARCH_DEFAULT}" CACHE STRING "Hygon GPU architecture")
+    _infinirt_select_hygon_arch()
     _infinirt_find_hygon_cuda_root(HYGON_CUDA_ROOT "${DTK_ROOT}")
 
     if(NOT HYGON_CUDA_ROOT)
@@ -216,7 +199,13 @@ if(WITH_HYGON)
 
     set(CMAKE_CUDA_COMPILER "${HYGON_CUDA_ROOT}/bin/nvcc" CACHE FILEPATH "Hygon CUDA compiler (DTK nvcc)")
     set(CUDAToolkit_ROOT "${HYGON_CUDA_ROOT}" CACHE PATH "Hygon CUDA toolkit root")
-    set(CMAKE_CUDA_FLAGS "-std=c++17 -fPIC -arch=${HYGON_ARCH} -Wno-return-type -Wno-error=unused-private-field" CACHE STRING "Hygon CUDA flags")
+    set(CMAKE_CUDA_FLAGS "-std=c++17 -fPIC -Wno-return-type -Wno-error=unused-private-field" CACHE STRING "Hygon CUDA flags")
+    if(NOT CMAKE_CUDA_FLAGS MATCHES "(^| )(-arch|--gpu-architecture|--offload-arch)[= ]")
+        string(APPEND CMAKE_CUDA_FLAGS " -arch=${HYGON_ARCH}")
+    elseif(NOT CMAKE_CUDA_FLAGS MATCHES "[= ]${HYGON_ARCH}( |$)")
+        message(WARNING "CMAKE_CUDA_FLAGS specifies a different target. "
+                        "Check cached flags before deploying this build.")
+    endif()
 
     set(ENV{CUDA_PATH} "${HYGON_CUDA_ROOT}")
     set(ENV{CUDA_HOME} "${HYGON_CUDA_ROOT}")
@@ -257,10 +246,7 @@ if(WITH_THEAD)
         CACHE FILEPATH "Thead PPU CUDA compiler" FORCE)
     set(CUDAToolkit_ROOT "${THEAD_CUDA_ROOT}"
         CACHE PATH "Thead PPU CUDA toolkit root" FORCE)
-    if(NOT CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 80 CACHE STRING
-            "Thead PPU CUDA architecture" FORCE)
-    endif()
+    _infinirt_select_thead_arch()
 
     message(STATUS "Thead PPU: CUDA toolkit ${THEAD_CUDA_ROOT}")
     enable_language(CUDA)

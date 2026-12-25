@@ -26,6 +26,7 @@ struct Runtime<Device::Type::kMetax>
 
   using StreamCaptureMode = mcStreamCaptureMode;
 
+  static constexpr bool kStreamQueryIsFence = true;
   static constexpr Device::Type kDeviceType = Device::Type::kMetax;
 
   static constexpr Error kSuccess = mcSuccess;
@@ -45,11 +46,15 @@ struct Runtime<Device::Type::kMetax>
   // C500 with MACA 3.5.3.18 / KMD 3.6.11 can return overlapping live
   // allocations. Both version APIs expose only 3050 on that installation.
   // Keep allocation and free on the same path for the process lifetime.
+  static constexpr bool RequiresSynchronousAllocation(Error status,
+                                                      int version) {
+    return status != kSuccess || version <= 0 || version == 3050;
+  }
   static bool UseSynchronousAllocation() {
     static const bool required = [] {
       int version = 0;
-      return mcRuntimeGetVersion(&version) != mcSuccess || version <= 0 ||
-             version == 3050;
+      const auto status = mcRuntimeGetVersion(&version);
+      return RequiresSynchronousAllocation(status, version);
     }();
     return required;
   }

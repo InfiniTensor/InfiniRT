@@ -32,6 +32,7 @@ struct Runtime<Device::Type::kCambricon>
 
   using StreamCaptureMode = cnrtQueueCaptureMode_t;
 
+  static constexpr bool kStreamQueryIsFence = true;
   static constexpr Device::Type kDeviceType = Device::Type::kCambricon;
 
 #ifdef CNRT_RET_SUCCESS

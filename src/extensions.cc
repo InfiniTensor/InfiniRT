@@ -127,8 +127,8 @@ ExtensionCapabilities QueryExtensionCapabilities(Error* status) {
   out.graph_task_update = Native::SupportsGraphTaskUpdate();
 #endif
 #elif defined(WITH_NVIDIA)
-  out.capture_query = out.stream_query = out.host_allocation = out.last_error =
-      true;
+  out.capture_query = out.host_allocation = out.last_error = true;
+  out.stream_query = Native::SupportsStreamQuery();
   out.event_create_flags = true;
   out.current_context = MemorySupport(runtime_device_type()).current_context;
   out.stream_context = out.current_context && stream_context();
@@ -230,29 +230,10 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   return result;
 }
 
-std::size_t PreferredAllocationGranularity(
-    [[maybe_unused]] Device device) noexcept {
-#if defined(WITH_ASCEND) &&   \
-    (ACL_MAJOR_VERSION > 1 || \
-     (ACL_MAJOR_VERSION == 1 && ACL_MINOR_VERSION >= 17))
-  if (device.type() == Type::kAscend) {
-    static auto query =
-        reinterpret_cast<decltype(&aclrtMemGetAllocationGranularity)>(
-            dlsym(RTLD_DEFAULT, "aclrtMemGetAllocationGranularity"));
-    if (!query) return 0;
-    aclrtPhysicalMemProp prop{};
-    prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
-    prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
-    prop.memAttr = ACL_HBM_MEM_HUGE;
-    prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = device.index();
-    std::size_t bytes = 0;
-    if (query(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &bytes) ==
-        ACL_SUCCESS)
-      return bytes;
-  }
-#endif
-  return 0;
+std::size_t PreferredAllocationGranularity(Device device) noexcept {
+  return device.type() == Native::kDeviceType
+             ? Native::PreferredAllocationGranularity(device.index())
+             : 0;
 }
 
 GraphContext AllocationContext(Device device) noexcept {
