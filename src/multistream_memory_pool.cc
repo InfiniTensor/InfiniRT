@@ -208,10 +208,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   // A bounded set of exact-size reuse slots. Never cache pointers in TLS:
   // the thread only chooses a stripe. A collision falls back to the index.
   struct alignas(64) Slot {
-#ifdef INFINI_RT_STRIPED_ADMISSION
     // Reuse the slot cache line for admission, without partitioning memory.
     detail::PoolActivity::Stripe activity;
-#endif
     std::mutex mutex;
     Block* block = nullptr;
   };
@@ -383,15 +381,11 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       std::optional<bool> owned_stream_capture = std::nullopt,
       bool* ready = nullptr, detail::RawPoolClient* client = nullptr) {
     if (!bytes) return nullptr;
-#ifdef INFINI_RT_STRIPED_ADMISSION
     // Slots are published exactly once, before enabling parallel access.
     auto* local =
         parallel.load(std::memory_order_acquire) ? &slots->local() : nullptr;
     detail::PoolActivity::Call call(activity,
                                     local ? &local->activity : nullptr);
-#else
-    detail::PoolActivity::Call call(activity);
-#endif
     if (lifetime != AllocationLifetime::Temporary &&
         lifetime != AllocationLifetime::Persistent)
       throw std::invalid_argument("invalid allocation lifetime");
@@ -422,14 +416,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     // A stream-owning client has already checked capture above its borrow.
     // Only active capture and service-stream readiness need the full index.
     const bool ordinary = !capture && !ready;
-#ifdef INFINI_RT_STRIPED_ADMISSION
     if (ordinary && local && lifetime == AllocationLifetime::Temporary) {
       Slot& slot = *local;
-#else
-    if (ordinary && parallel.load(std::memory_order_acquire) &&
-        lifetime == AllocationLifetime::Temporary) {
-      Slot& slot = slots->local();
-#endif
       std::lock_guard<std::mutex> guard(slot.mutex);
       auto* b = slot.block;
       if (b && !b->live && b->primary == stream && b->size == size) {
@@ -784,16 +772,12 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     const auto device = device_;
     RequireEager(device);
     detail::RequireExplicitStream(device, stream);
-#ifdef INFINI_RT_STRIPED_ADMISSION
     detail::PoolActivity::Stop stop(activity, [this] {
       if (parallel.load(std::memory_order_acquire))
         for (const auto& slot : slots->entries)
           if (slot.activity.calls.load()) return false;
       return true;
     });
-#else
-    detail::PoolActivity::Stop stop(activity);
-#endif
     detail::DeviceScope guard(device.type(), device.index(), true);
     validate(stream);
     // Calls that might be changing reader lists or rolling back a claim

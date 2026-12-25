@@ -27,10 +27,9 @@ void invalid(F f) {
   throw std::runtime_error("foreign allocation accepted");
 }
 
-#ifdef INFINI_RT_STRIPED_ADMISSION
-// Two overlapping workers can hash to the same stripe. Retirement must
-// wait for both, reject new checkouts and reopen admission after the stop.
-void retirement() {
+// Retirement must drain both colliding checkouts and calls admitted before
+// the switch to parallel mode, then reopen admission.
+void retirement(bool mixed) {
   using Activity = detail::PoolActivity;
   Activity pool;
   Activity::Stripe stripe;
@@ -38,7 +37,7 @@ void retirement() {
   std::atomic<bool> stopped{false};
   auto worker = [&](unsigned id) {
     {
-      Activity::Call call(pool, &stripe);
+      Activity::Call call(pool, mixed && id == 2 ? nullptr : &stripe);
       ++entered;
       while (release.load() < id) std::this_thread::yield();
     }
@@ -60,7 +59,7 @@ void retirement() {
   }
   release = 1;
   while (!exited.load()) std::this_thread::yield();
-  check(!stopped && stripe.calls.load() == 1);
+  check(!stopped && stripe.calls.load() == (mixed ? 0u : 1u));
   try {
     Activity::Call rejected(pool, &stripe);
     check(false);
@@ -73,7 +72,6 @@ void retirement() {
   check(stopped && !stripe.calls.load());
   Activity::Call reopened(pool, &stripe);
 }
-#endif
 
 void run(Device d, const std::array<r::Stream, workers>& streams) {
   MemoryPoolOptions options{MemoryPoolPolicy::Arena, capacity};
@@ -156,9 +154,8 @@ void run(Device d, const std::array<r::Stream, workers>& streams) {
 }
 }  // namespace
 int main() {
-#ifdef INFINI_RT_STRIPED_ADMISSION
-  retirement();
-#endif
+  retirement(false);
+  retirement(true);
   Device d(r::generated_detail::kDefaultDeviceType);
   if (int rc = test::ProbeDevices(d.type())) return rc;
   DeviceGuard guard(d.type(), d.index(), true);
