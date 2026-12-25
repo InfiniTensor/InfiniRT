@@ -76,15 +76,24 @@ void run(rt::Device device, rt::runtime::Stream stream) {
 
 ## 4. 同一份数据在多条流之间交接
 
+只用 Tensor 时可以省掉管理器。以下两种创建方式任选一种，后续读写代码相同。
+
+```cpp
+auto x = infini::rt::Tensor::empty(device, layout);  // 设备默认策略
+auto y = client.empty(layout);                     // 复用已绑定的流
+```
+
+默认创建的 Tensor 第一次显式指定流时才记录访问。第一次写也要使用带流入口。已绑定流的 client 可以在原流第一次写时省略流参数。不要从临时 Storage 借用指针，先保存 `auto s = client.allocate(bytes)`，再取 `s.data()`。
+
 只在读写阶段切换时登记。以下三行分别表示三个实际提交点。
 
 ```cpp
-auto* first = x.mutable_data();    // 在绑定流 a 上提交写入
+auto* first = x.mutable_data(a);    // 在绑定流 a 上提交写入
 const auto* input = x.data(b);     // 上一写入已提交，在 b 上提交读取
 auto* next = x.mutable_data(a);    // 读取已提交，在 a 上提交下一次写入
 ```
 
-同一读阶段可以有多个读流。下次写入前，所有读者都必须已提交。不同线程需要协调提交顺序。上述访问针对整个分配，包括其子视图，适用于流感知客户端分配的 Tensor。无参 `data()` 不建立依赖。对 Storage 使用 `record_stream`。外部地址和不支持跨流的自定义策略要由上层显式管理依赖。
+同一读阶段可以有多个读流。下次写入前，所有读者都必须已提交。不同线程需要协调提交顺序。上述访问针对整个分配，包括其子视图，适用于默认创建和内置客户端创建的 Tensor。默认创建不借用固定流，使用期间请保持所有登记流有效，直到最后一个别名释放并排空相关队列。频繁创建工作区时优先用 client，以便同流快速回收。无参 `data()` 不建立依赖。对 Storage 使用 `record_stream`。外部地址和不支持跨流的自定义策略要由上层显式管理依赖。
 
 ## 5. 何时配置内存策略
 

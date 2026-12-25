@@ -33,7 +33,10 @@ endfunction()
 
 set(_InfiniRT_VENDOR_BACKEND "@INFINI_RT_PACKAGE_VENDOR_BACKEND@")
 
-if(_InfiniRT_VENDOR_BACKEND STREQUAL "METAX")
+if(InfiniRT_WITH_NVIDIA)
+    # Runtime-only Ops providers use the same imported target on every device.
+    _infinirt_define_backend_runtime("" "CUDA::cudart")
+elseif(_InfiniRT_VENDOR_BACKEND STREQUAL "METAX")
     set(_InfiniRT_ROOT_HINTS "${InfiniRT_METAX_ROOT}")
     if(DEFINED ENV{MACA_PATH})
         list(APPEND _InfiniRT_ROOT_HINTS "$ENV{MACA_PATH}")

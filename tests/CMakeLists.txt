@@ -374,6 +374,16 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
     add_infini_rt_mixed_test(test_memory_policy)
     add_infini_rt_mixed_test(test_memory_manager)
     add_infini_rt_mixed_test(test_tensor_core)
+    set_tests_properties(test_tensor_core PROPERTIES ENVIRONMENT "INFINIRT_ARENA_BYTES=1048576")
+    if(_gpu_backend_count GREATER 0)
+        foreach(policy direct on_demand)
+            add_test(NAME test_tensor_default_${policy}
+                     COMMAND test_tensor_core --default-only)
+            set_tests_properties(test_tensor_default_${policy} PROPERTIES
+                TIMEOUT 120 SKIP_RETURN_CODE 77
+                ENVIRONMENT "INFINIRT_MEMORY_POLICY=${policy}")
+        endforeach()
+    endif()
     target_link_libraries(test_memory_manager PRIVATE Threads::Threads)
     set_tests_properties(test_memory_manager PROPERTIES
         FAIL_REGULAR_EXPRESSION "retains resources|resources retained|resources quarantined")

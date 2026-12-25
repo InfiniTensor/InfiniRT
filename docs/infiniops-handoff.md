@@ -77,6 +77,10 @@ ctx.acquire_workspace = [client](std::size_t bytes) mutable {
 
 ## 4. 跨流和执行生命周期
 
+提供 `<infini/ops/rt.h>` 的新版 Ops 可用 `ops::make_context(client)` 构造上下文，在提交时使用 `ops::read(ctx, x)` 和 `ops::write(ctx, y)`。默认创建的 Tensor 和 client 创建的 Tensor 都支持这种用法。读写入口不接管张量的所有权。先用 `rt::inspect_view` 验证外部实际数据描述符，规划时的空地址占位符除外。不要把复制出来的只读描述符当作写授权。
+
+在启用 `runtime/contiguous_cat` 的设备 SDK 上，按下方消费工程配置再加 `-DRT_OPS_DEVICE=ON`，可验证两条流、转置子视图、混合创建方式和工作区。
+
 同流只需按顺序提交，循环内可复用指针。跨流时在**提交该阶段的工作前**取一次指针。
 
 ```cpp

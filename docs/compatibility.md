@@ -50,6 +50,12 @@ default backend. They do not verify compiler flags, the standard library
 ABI or the complete managed object layout. An old executable passing a
 library swap test does not establish a permanent C++ ABI guarantee.
 
+Borrowing from a temporary Storage is now a compile error. Keep the
+Storage in a named variable for the entire use. Tensor assignment only
+changes the handle. Borrowed views must be reacquired after rebinding.
+The existing descriptor representation and allocation entry points are
+unchanged.
+
 ## Implementation-Facing Headers
 
 Installed headers under `infini/rt/detail/*` are generated to support the public

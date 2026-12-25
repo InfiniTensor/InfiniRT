@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -18,6 +20,7 @@
 #include "memory_policy.h"
 #include "native_memory.h"
 #include "reclamation.h"
+#include "stream_dependency.h"
 
 namespace infini::rt {
 namespace {
@@ -105,7 +108,74 @@ Layout layout(const TensorView& v) {
           v.dtype(),
           {v.strides().begin(), v.strides().end()}};
 }
+// Only unbound device storage needs this state, and only after a caller
+// explicitly names a stream. All regions and views share the same owner.
+struct DefaultAccess {
+  std::mutex mutex;
+  runtime::Stream writer{};
+  std::vector<runtime::Stream> readers;
+};
+
 struct DeviceAllocation : detail::ReadyStorage {
+  std::atomic<DefaultAccess*> access{nullptr};
+  ~DeviceAllocation() { delete access.load(std::memory_order_relaxed); }
+
+  struct Owner {
+    DeviceAllocation* allocation;
+    void operator()(DeviceAllocation* p) const noexcept { release(p); }
+  };
+
+  void order(runtime::Stream target, Access mode) {
+    if (detail::managed_capture_active())
+      throw std::logic_error("stream access during capture");
+    const auto d = context.device;
+    detail::DeviceScope guard(d.type(), d.index(), true);
+    // These three supported operations are backend-wide. Do not probe
+    // unrelated per-device attributes on each handoff.
+    static const auto caps = runtime::GetExtensionCapabilities();
+    auto validate = [&](runtime::Stream s) {
+      if (caps.current_context || caps.stream_context) {
+        const auto current = runtime::PoolContext(s);
+        if (!current.valid() || current.device != d ||
+            current.context != context.context)
+          throw std::invalid_argument("foreign storage context");
+      }
+      if (caps.capture_query) {
+        runtime::CaptureState capture;
+        detail::Check(runtime::StreamGetCaptureState(s, &capture),
+                      "query storage stream capture");
+        if (capture != runtime::CaptureState::Detached)
+          throw std::logic_error("stream access during capture");
+      }
+    };
+    validate(target);
+    auto* state = access.load(std::memory_order_acquire);
+    if (!state) {
+      auto first = std::make_unique<DefaultAccess>();
+      if (access.compare_exchange_strong(state, first.get()))
+        state = first.release();
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto& readers = state->readers;
+    auto after = [&](runtime::Stream s) {
+      if (!s || s == target) return;
+      validate(s);
+      detail::OrderAfter(target, s, caps.stream_query);
+    };
+    if (mode == Access::ReadOnly) {
+      if (target == state->writer ||
+          std::find(readers.begin(), readers.end(), target) != readers.end())
+        return;
+      after(state->writer);
+      readers.push_back(target);
+    } else {
+      after(state->writer);
+      for (auto s : readers) after(s);
+      readers.clear();
+      state->writer = target;
+    }
+  }
+
   explicit DeviceAllocation(Device d) {
     context.device = d;
     destroy = reclaim;
@@ -117,6 +187,14 @@ struct DeviceAllocation : detail::ReadyStorage {
       return;
     }
     if (detail::CaptureScope::defer(allocation)) return;
+    // One queue completion does not prove that all registered readers
+    // have finished. Keep such owners out of the completion-only cache.
+    if (allocation->access.load(std::memory_order_acquire)) {
+      if (!detail::Reclaimer::Scope::defer(
+              allocation, allocation->context.device, allocation->capacity))
+        reclaim(allocation);
+      return;
+    }
     // Confirmed slices must be available to all clients, not stranded
     // in a queue-local exact-size cache until the next drain.
     if (detail::Reclaimer::Scope::completed(allocation->context) &&
@@ -142,8 +220,16 @@ struct DeviceAllocation : detail::ReadyStorage {
         const auto current = runtime::AllocationContext(d);
         if (current.native_status)
           status = static_cast<runtime::Error>(current.native_status);
-        else if (owner.matches(current))
-          status = runtime::ReleaseStorage(allocation->address, attempted);
+        else if (owner.matches(current)) {
+          // Pooled synchronous release already fences unknown stream users.
+          status = runtime::kSuccess;
+          if (allocation->access.load(std::memory_order_relaxed) &&
+              detail::DefaultMemoryOptions(d.type()).policy ==
+                  MemoryPoolPolicy::Direct)
+            status = runtime::DeviceSynchronize();
+          if (status == runtime::kSuccess)
+            status = runtime::ReleaseStorage(allocation->address, attempted);
+        }
       } else if (!runtime::MemorySupport(d.type()).current_context) {
         status = runtime::ReleaseStorage(allocation->address, attempted);
       }
@@ -178,6 +264,25 @@ LayoutInfo inspect_layout(const Layout& layout) {
   normalize(l);
   return inspect(l);
 }
+LayoutInfo inspect_view(const TensorView& v) {
+  if (v.device().index() < 0 ||
+      static_cast<unsigned>(v.device().type()) >=
+          static_cast<unsigned>(Device::Type::kCount) ||
+      (v.device().type() == Device::Type::kCpu && v.device().index() != 0))
+    throw std::invalid_argument("invalid tensor device");
+  if (v.ndim() != v.strides().size())
+    throw std::invalid_argument("stride rank mismatch");
+  auto info = inspect(layout(v));
+  if (!info.elements) return info;
+  if (!v.data() || !aligned(v.data(), width(v.dtype())))
+    throw std::invalid_argument("null or misaligned tensor address");
+  auto p = address(v.data());
+  if (p <= info.bytes_before_origin ||
+      info.span_bytes > UINTPTR_MAX - (p - info.bytes_before_origin))
+    throw std::out_of_range("tensor address overflow");
+  return info;
+}
+
 bool aligned(const void* p, Size n) noexcept {
   return n && address(p) % n == 0;
 }
@@ -236,8 +341,9 @@ Storage Storage::allocate(Device d, Size n) {
   if (direct)
     recycled = static_cast<DeviceAllocation*>(
         detail::Reclaimer::take(runtime::AllocationContext(d), n));
-  std::shared_ptr<DeviceAllocation> allocation(
-      recycled ? recycled : new DeviceAllocation(d), DeviceAllocation::release);
+  auto* block = recycled ? recycled : new DeviceAllocation(d);
+  std::shared_ptr<DeviceAllocation> allocation(block,
+                                               DeviceAllocation::Owner{block});
   if (n && !recycled) {
     void* ptr = nullptr;
     auto e = accelerator && !direct
@@ -271,6 +377,18 @@ Storage Storage::allocate(Device d, Size n) {
       d.type() == Device::Type::kCpu ? MemoryKind::Host : MemoryKind::Device,
       Access::ReadWrite);
 }
+void Storage::order_default(runtime::Stream stream, Access mode) const {
+  auto* owner = std::get_deleter<DeviceAllocation::Owner>(owner_);
+  if (!owner || owner->allocation->context.device != device_)
+    throw std::invalid_argument("stream access requires a stream-aware owner");
+  auto& allocation = *owner->allocation;
+  const auto base = address(allocation.address);
+  if (address(base_) < base)
+    throw std::invalid_argument("storage outside default allocation");
+  validate_range(allocation.capacity, address(base_) - base, bytes_);
+  allocation.order(stream, mode);
+}
+
 Storage Storage::region(Size offset, Size n) const {
   if (!valid()) throw std::invalid_argument("empty storage owner");
   validate_range(bytes_, offset, n);
@@ -282,6 +400,16 @@ Storage Storage::region(Size offset, Size n) const {
 
 Tensor::Tensor(Storage s, TensorView v)
     : storage_(std::move(s)), view_(std::move(v)) {}
+Tensor& Tensor::operator=(Tensor other) noexcept {
+  // TensorView has immutable dtype. Prepare the complete replacement before
+  // releasing the old owner, including for self-assignment and subviews.
+  static_assert(std::is_nothrow_move_constructible_v<TensorView>);
+  std::swap(storage_, other.storage_);
+  view_.~TensorView();
+  ::new (static_cast<void*>(&view_)) TensorView(std::move(other.view_));
+  return *this;
+}
+
 Tensor Tensor::bind(Storage s, Size offset, Layout l, Access access) {
   normalize(l);
   return checked_bind(std::move(s), offset, l, inspect(l), access);

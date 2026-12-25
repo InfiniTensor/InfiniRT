@@ -21,11 +21,18 @@ struct LayoutInfo {
   Overlap internal_overlap;
 };
 LayoutInfo inspect_layout(const Layout&);
+// Validate an external descriptor once at the import boundary. Use bind
+// with a Storage to additionally check the backing allocation's bounds.
+LayoutInfo inspect_view(const TensorView&);
 Overlap overlap(const TensorView&, const TensorView&);
 bool aligned(const void*, std::size_t alignment) noexcept;
 
 class Tensor {
  public:
+  Tensor(const Tensor&) = default;
+  Tensor(Tensor&&) noexcept = default;
+  // Rebind the handle. No payload copy, no changes to other aliases.
+  Tensor& operator=(Tensor other) noexcept;
   static Tensor empty(Device, Layout, Allocator* = nullptr);
   static Tensor bind(Storage, std::size_t byte_offset, Layout,
                      Access = Access::ReadWrite);

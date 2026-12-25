@@ -1380,8 +1380,7 @@ void Storage::record_stream(runtime::Stream stream, Access access) const {
     pool.use(pool.base_of(*this), stream, access == Access::ReadWrite);
     return;
   }
-  if (device_.type() != Device::Type::kCpu)
-    throw std::invalid_argument("stream access requires a stream-aware owner");
+  if (device_.type() != Device::Type::kCpu) order_default(stream, access);
 }
 
 void MultiStreamMemoryPool::record_use(const Storage& s, Stream stream) {

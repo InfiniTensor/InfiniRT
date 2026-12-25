@@ -1,0 +1,21 @@
+name: CPU runtime
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        legacy: ["ON", "OFF"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DWITH_CPU=ON -DINFINI_RT_BUILD_TESTING=ON
+          -DINFINI_RT_BUILD_LEGACY=${{ matrix.legacy }}
+      - run: cmake --build build --parallel 3
+      - name: Test runtime, borrowing rules and installed consumer
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 180

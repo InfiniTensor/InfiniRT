@@ -86,7 +86,20 @@ allocation, including when called on a slice. The original strategy handles
 the transition. Use `storage.record_stream(stream, access)` for workspaces.
 Retain owners until all uses have been submitted and keep external owners
 through completion. A shared owner alone supplies no stream ordering.
-Device allocations without a stream-aware owner reject these transitions.
+Both `Tensor::empty(device, layout)` and `client.empty(layout)` support
+these transitions. On an unbound tensor start with `t.mutable_data(a)`
+even for the first write. Keep registered streams alive through the last
+alias and queue drain. Default device storage creates its dependency state
+on the first explicit access. Its ordinary release may synchronize the device.
+Prefer a bound client for repeated workspace allocation. An arbitrary
+import without a stream-aware owner rejects these transitions.
+
+Use `inspect_view(view)` once before consuming a foreign concrete descriptor.
+It checks device, rank, arithmetic, address span and alignment. It cannot
+prove the allocation capacity or lifetime. Bind a Storage for those bounds.
+Tensor assignment rebinds one handle, preserving all other owners and
+read-only restrictions. Reacquire borrowed descriptors and metadata after
+assignment. Keep a named Storage while borrowing a data pointer.
 Use explicit completion dependencies for externally managed buffers.
 See the [InfiniOps integration guide](../infiniops-handoff.md).
 

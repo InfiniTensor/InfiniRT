@@ -22,7 +22,8 @@ class Storage {
   Device device() const { return device_; }
   MemoryKind kind() const { return kind_; }
   Access access() const { return access_; }
-  const void* data() const { return base_; }
+  const void* data() const& { return base_; }
+  const void* data() const&& = delete;
   void* mutable_data() & {
     if (!valid() || access_ != Access::ReadWrite)
       throw std::invalid_argument("storage is not writable");
@@ -37,6 +38,7 @@ class Storage {
 
  private:
   friend class Tensor;
+  void order_default(runtime::Stream, Access) const;
   friend class MultiStreamMemoryPool;
   Storage(Device, void*, std::size_t, std::shared_ptr<void>, MemoryKind,
           Access);

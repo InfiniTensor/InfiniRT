@@ -61,6 +61,16 @@ endif()
 add_executable(infinirt_install_consumer "${INFINI_RT_CONSUMER_SOURCE}")
 target_link_libraries(infinirt_install_consumer PRIVATE InfiniRT::infinirt)
 
+if(InfiniRT_WITH_NVIDIA)
+    if(NOT TARGET InfiniRT::BackendRuntime)
+        message(FATAL_ERROR "Missing NVIDIA runtime target for device providers")
+    endif()
+    get_target_property(_runtime InfiniRT::BackendRuntime INTERFACE_LINK_LIBRARIES)
+    if(NOT "CUDA::cudart" IN_LIST _runtime)
+        message(FATAL_ERROR "NVIDIA BackendRuntime must link CUDA::cudart")
+    endif()
+endif()
+
 # glibc 2.34+ resolves dlopen even when the exported dependency is missing.
 if(InfiniRT_WITH_HYGON)
     get_target_property(_links InfiniRT::infinirt INTERFACE_LINK_LIBRARIES)

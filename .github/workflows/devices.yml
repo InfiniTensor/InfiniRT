@@ -1,0 +1,51 @@
+name: Device runtime
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 19 * * 6"
+
+permissions:
+  contents: read
+
+# Opt in only with isolated SDK runners reserved for the trusted branch.
+# Each label must expose two idle devices and the corresponding SDK.
+jobs:
+  test:
+    if: >-
+      vars.INFINIRT_DEVICE_CI == 'enabled' &&
+      (github.event_name == 'schedule' || github.ref == 'refs/heads/infinirt-next')
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [NVIDIA, METAX, CAMBRICON, ASCEND, HYGON]
+    runs-on: [self-hosted, linux, "infinirt-${{ matrix.backend }}"]
+    concurrency: infinirt-device-${{ matrix.backend }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: infinirt-next
+          persist-credentials: false
+      - name: Configure
+        run: |
+          git rev-parse HEAD > revision.txt
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DWITH_CPU=ON -DWITH_${{ matrix.backend }}=ON \
+            -DINFINI_RT_BUILD_TESTING=ON -DINFINI_RT_BUILD_PERFORMANCE_TESTING=ON
+      - run: cmake --build build --parallel 4
+      - name: Test and benchmark
+        shell: bash
+        run: |
+          set -eo pipefail
+          ctest --test-dir build -j1 -LE performance --no-tests=error --timeout 180 -V | tee functional.log
+          ctest --test-dir build -j1 -L performance --no-tests=error --timeout 420 -V | tee performance.log
+          if grep -Eq '\*\*\*Skipped|\(Skipped\)' functional.log performance.log; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-${{ matrix.backend }}
+          path: |
+            revision.txt
+            functional.log
+            performance.log
+            build/Testing/Temporary/LastTest.log
