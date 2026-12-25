@@ -76,6 +76,11 @@ class MemoryClient final : public StreamBoundAllocator {
 class MemoryManager {
  public:
   explicit MemoryManager(Device, MemoryPoolOptions = {});
+  // Policy selected by Tensor::empty without an allocator and runtime::Malloc.
+  static MemoryPoolPolicy default_policy(Device::Type);
+  // An injected strategy has no built-in policy identifier.
+  std::optional<MemoryPoolPolicy> policy() const noexcept;
+  bool supports_stream_handoff() const noexcept;
   static MemoryManager custom(Device, std::unique_ptr<MemoryStrategy>);
   MemoryClient bind(runtime::Stream stream) const {
     return bind("default", stream);

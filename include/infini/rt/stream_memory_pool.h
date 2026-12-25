@@ -18,6 +18,8 @@ namespace infini::rt {
 class StreamMemoryPool final : public StreamBoundAllocator {
   struct State;
   struct PinState;
+  struct Lease;
+  friend class Storage;
 
  public:
   using MemoryPressureHandler = std::function<void()>;

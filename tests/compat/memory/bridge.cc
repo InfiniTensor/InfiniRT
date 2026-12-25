@@ -2,7 +2,9 @@
 // guard borrows a single stream. No emulation of training kernels.
 #include <infini/rt/device_guard.h>
 #include <infini/rt/multistream_memory_pool.h>
+#ifndef INFINIRT_MODERN_BRIDGE
 #include <infini/rt/reusable_memory_pool.h>
+#endif
 #ifndef INFINIRT_BASELINE
 #include <infini/rt/memory_manager.h>
 #endif
@@ -90,7 +92,20 @@ void run(rt::Device d, r::Stream s) {
 #endif
   core::DeviceGuardImplRegistry::Instance().Register(td.type(),
                                                      std::move(impl));
+#ifdef INFINIRT_MODERN_BRIDGE
+  r::Stream lm_stream{};
+  check(r::StreamCreate(&lm_stream));
+  auto lm_client = manager.bind("InfiniLM", lm_stream);
+  auto lm = [&](size_t n) {
+    auto keep = lm_client.allocate_shared(n);
+    auto* p = keep.get();
+    return std::make_shared<Memory>(
+        p, n, d, [keep = std::move(keep)](std::byte*) mutable { keep.reset(); },
+        false, true);
+  };
+#else
   auto pool = std::make_shared<rt::ReusableMemoryPool>(d);
+  auto lm_stream = pool->stream();
   auto lm = [&](size_t n) {
     auto* p = pool->allocate(n);
     try {
@@ -102,6 +117,7 @@ void run(rt::Device d, r::Stream s) {
       throw;
     }
   };
+#endif
   auto tensor = [&](size_t n) {
     return std::make_unique<train::Tensor>(
         std::vector<int64_t>{static_cast<int64_t>(n / 4)},
@@ -129,7 +145,7 @@ void run(rt::Device d, r::Stream s) {
   require(manager.stats().largest_free == 3 * block);
   auto all = lm(3 * block);
   require(all->data() == base);
-  check(r::MemsetAsync(base, 71, 3 * block, pool->stream()));
+  check(r::MemsetAsync(base, 71, 3 * block, lm_stream));
   all.reset();
   auto train_all = tensor(3 * block);
   require(train_all->DataPtr() == base);
@@ -174,7 +190,14 @@ void run(rt::Device d, r::Stream s) {
 #else
   bridge->pool = nullptr;
 #endif
+#ifdef INFINIRT_MODERN_BRIDGE
+  require(!lm_client.stats().live_bytes);
+  manager.retire_stream(lm_stream);
+  check(r::StreamDestroy(lm_stream));
+  std::puts("MODERN_BRIDGE_OK");
+#else
   pool.reset();
+#endif
   manager.retire_stream(s);
 }
 }  // namespace

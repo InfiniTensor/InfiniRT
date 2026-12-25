@@ -1,5 +1,5 @@
 #pragma once
-#include <infini/rt/tensor.h>
+#include <infini/rt/memory_manager.h>
 
 #include <chrono>
 #include <functional>
@@ -36,8 +36,11 @@ inline constexpr AbiInfo header_abi{
 AbiInfo library_abi() noexcept;
 
 class Completion;
+class BoundExecutionContext;
 struct ExecutionContext {
   // Bind once per stream lifetime. Copies preserve the generation.
+  // Own a client binding, or explicitly borrow an allocator below.
+  static BoundExecutionContext on(MemoryClient);
   static ExecutionContext on(Device, runtime::Stream, Allocator* = nullptr);
   void wait(const Completion& producer) const;
   Device device;
@@ -50,6 +53,38 @@ struct ExecutionContext {
   // A host consumer blocks until completion on the producer device.
   void wait(Device source, runtime::Event producer) const;
 };
+
+// Keeps the client and its policy alive, without changing the layout or
+// cost of the borrowed ExecutionContext. The native stream is still borrowed.
+class BoundExecutionContext {
+ public:
+  Device device() const noexcept { return client_.device(); }
+  runtime::Stream stream() const noexcept {
+    return client_.allocation_stream();
+  }
+  ExecutionContext borrow() const& {
+    return {device(), stream(), generation_, &client_};
+  }
+  ExecutionContext borrow() const&& = delete;
+  Storage workspace(std::size_t bytes, std::size_t alignment = 1) const {
+    return borrow().workspace(bytes, alignment);
+  }
+  Tensor empty(Layout layout) const { return client_.empty(std::move(layout)); }
+  void wait(const Completion& done) const { borrow().wait(done); }
+  void wait(Device d, runtime::Event event) const { borrow().wait(d, event); }
+
+ private:
+  friend struct ExecutionContext;
+  explicit BoundExecutionContext(MemoryClient client)
+      : client_(std::move(client)),
+        generation_(ExecutionContext::on(device(), stream()).generation) {}
+  mutable MemoryClient client_;
+  std::uint64_t generation_;
+};
+
+inline BoundExecutionContext ExecutionContext::on(MemoryClient client) {
+  return BoundExecutionContext(std::move(client));
+}
 
 class Resources {
  public:
@@ -147,6 +182,8 @@ class CompletionQueue {
 
  private:
   friend class CapturedGraph;
+  friend class Tensor;
+  const runtime::GraphContext& copy_context() const;
   struct State;
   Completion submit_impl(Resources, const std::function<void()>&, bool);
   State& state() const;

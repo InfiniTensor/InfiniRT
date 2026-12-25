@@ -13,6 +13,7 @@
 #include "event_ops.h"
 #include "explicit_stream.h"
 #include "extension_capabilities.h"
+#include "memory_policy.h"
 #include "pool_space.h"
 
 namespace infini::rt {
@@ -20,7 +21,8 @@ namespace {
 using runtime::Stream;
 class PoolStrategy final : public MemoryStrategy {
  public:
-  PoolStrategy(Device d, MemoryPoolOptions options) : pool_(d, options) {}
+  PoolStrategy(Device d, MemoryPoolOptions options)
+      : pool_(d, options), policy_(options.policy) {}
   std::shared_ptr<std::byte> allocate(std::size_t bytes, Stream stream,
                                       AllocationLifetime lifetime) override {
     return pool_.allocate_shared(bytes, stream, lifetime);
@@ -33,6 +35,7 @@ class PoolStrategy final : public MemoryStrategy {
   void retire_stream(Stream stream) override { pool_.retire_stream(stream); }
 
   MultiStreamMemoryPool pool_;
+  MemoryPoolPolicy policy_;
 };
 }  // namespace
 
@@ -166,6 +169,19 @@ struct MemoryClient::State {
   std::unordered_map<void*, std::shared_ptr<std::byte>> raw;
 };
 
+MemoryPoolPolicy MemoryManager::default_policy(Device::Type type) {
+  return type == Device::Type::kCpu ? MemoryPoolPolicy::Direct
+                                    : detail::DefaultMemoryOptions(type).policy;
+}
+std::optional<MemoryPoolPolicy> MemoryManager::policy() const noexcept {
+  if (!state_->builtin) return std::nullopt;
+  return state_->builtin->policy_;
+}
+bool MemoryManager::supports_stream_handoff() const noexcept {
+  return state_->builtin ||
+         dynamic_cast<StreamOrderedStrategy*>(state_->strategy.get());
+}
+
 MemoryManager::MemoryManager(Device d, MemoryPoolOptions options)
     : state_(std::make_shared<State>(
           d, std::make_unique<PoolStrategy>(d, options))) {}
@@ -285,14 +301,16 @@ Storage MemoryClient::allocate(Device d, std::size_t bytes) {
             static_cast<State::Account*>(account)->retire(n);
           },
           [](void* account, Device device, std::byte* ptr, Stream s,
-             Access access) {
+             Access access, const runtime::GraphContext* copy) {
             auto& a = *static_cast<State::Account*>(account);
             auto& m = *a.manager;
             if (device != m.device)
               throw std::invalid_argument("foreign allocation device");
             if (m.builtin) {
               auto& pool = m.builtin->pool_;
-              if (access == Access::ReadWrite)
+              if (copy)
+                pool.use_for_copy(ptr, s, access, *copy);
+              else if (access == Access::ReadWrite)
                 pool.acquire(ptr, s);
               else
                 pool.record_use(ptr, s);

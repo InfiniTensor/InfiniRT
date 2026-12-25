@@ -1,12 +1,14 @@
 #include <infini/rt/device_guard.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/memory_manager.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -247,10 +249,82 @@ void sharing(Device d, MultiStreamMemoryPool& pool, MemoryClient& maker,
   std::printf("TENSOR verified=%zu readers=2 rounds=%zu\n", 2 * result.size(),
               rounds);
 }
+void managed_copies(Device d, MemoryManager& memory, r::Stream a, r::Stream b) {
+  auto src = memory.bind("input", a), dst = memory.bind("output", b);
+  auto client = src;
+  auto session = ExecutionContext::on(client);
+  client = dst;
+  auto retained = session;
+  CHECK(retained.borrow().generation == session.borrow().generation);
+  {
+    auto scratch = retained.workspace(64);
+    auto moved = std::move(scratch);
+    CHECK(!scratch.valid() && !scratch.data() && moved.valid());
+    CHECK(src.stats().live_bytes == 64 && dst.stats().live_bytes == 0);
+  }
+  const Layout l{{64, 64}, DataType::kUInt8, {}};
+  auto x = session.empty(l);
+  auto y = dst.empty(l);
+  auto region = x.storage().region(64, 128);
+  auto narrow = Tensor::bind(region, 64, {{64}, DataType::kUInt8, {}});
+  CHECK(narrow.byte_offset() == 64 && narrow.byte_offset(x.storage()) == 128);
+  reject([&] { narrow.byte_offset(y.storage()); });
+  reject([&] { x.storage().offset_from(region); });
+  reject([&] {
+    overlap(TensorView(x.mutable_data(), {64, 64}, DataType::kUInt8, d, {}),
+            x.view());
+  });
+  for (int i = 1; i <= 8; ++i) {
+    if (a) {
+      CHECK(r::MemsetAsync(x.mutable_data(a), i, x.nbytes(), a) == r::kSuccess);
+      CHECK(r::MemsetAsync(y.mutable_data(a), 0, y.nbytes(), a) == r::kSuccess);
+    } else
+      std::memset(x.mutable_data(), i, x.nbytes());
+    if (i % 2)
+      y.copy_from(x, b);
+    else
+      y.copy_from(x, dst);
+    std::array<unsigned char, 4096> out{};
+    CHECK(r::Memcpy(out.data(), y.data(), out.size(), r::kMemcpyDeviceToHost) ==
+          r::kSuccess);
+    for (auto v : out) CHECK(v == i);
+  }
+  auto copy = x.clone(dst);
+  auto same = copy.contiguous(src);
+  CHECK(copy.data() != x.data() && same.storage().id() == copy.storage().id());
+  auto t = x.narrow(0, 0, 2).narrow(1, 0, 2).transpose(0, 1).contiguous(dst);
+  CHECK(t.is_contiguous() && t.storage().id() != x.storage().id());
+  auto alias = x.to(d, dst);
+  CHECK(alias.storage().id() == x.storage().id());
+  // An arbitrary external owner still permits preordered blocking copies.
+  auto owner = std::make_shared<Tensor>(x);
+  auto imported = Storage::import(d, x.mutable_data(), x.nbytes(), owner,
+                                  a ? MemoryKind::Device : MemoryKind::Host);
+  y.copy_from(Tensor::bind(imported, 0, l), b);
+  if (a) reject([&] { imported.record_stream(b); });
+}
+void single_stream(Device d, r::Stream foreign, MemoryPoolPolicy policy) {
+  StreamMemoryPool pool(d, policy);
+  auto stream = pool.stream();
+  auto t = Tensor::empty(d, {{32}, DataType::kUInt8, {}}, &pool);
+  auto slice = t.narrow(0, 4, 8);
+  CHECK(slice.mutable_data(stream) == slice.data());
+  CHECK(slice.data(stream) == slice.data());
+  if (foreign) {
+    reject([&] { t.mutable_data(foreign); });
+    reject([&] { slice.data(foreign); });
+    auto fake = Storage::import(d, t.mutable_data(), 33, t.storage().retain(),
+                                MemoryKind::Device);
+    reject([&] { fake.record_stream(stream); });
+  }
+}
 void simple_api(Device d, r::Stream a, r::Stream b, MemoryPoolPolicy policy) {
   MemoryPoolOptions opts{policy};
   if (policy == MemoryPoolPolicy::Arena) opts.capacity_bytes = 1 << 20;
   MemoryManager memory(d, opts);
+  CHECK(memory.policy() == policy && memory.supports_stream_handoff());
+  managed_copies(d, memory, a, b);
+  single_stream(d, a, policy);
   auto maker = memory.bind(a);
   auto reader = memory.bind(b);
   auto producer = ExecutionContext::on(d, a, &maker);
@@ -341,7 +415,7 @@ void unbound(Device d, r::Stream a, r::Stream b, r::Stream c) {
   std::puts("DEFAULT_STREAM_API readers=2 verified=32768");
 }
 }  // namespace
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
   Device d(test::RunHostTests(argc, argv)
                ? Device::Type::kCpu
                : r::generated_detail::kDefaultDeviceType);
@@ -374,4 +448,14 @@ int main(int argc, char** argv) {
   CHECK(execution_diagnostics().last_issue == CleanupIssue::None);
   for (auto s : streams)
     if (s) CHECK(r::StreamDestroy(s) == r::kSuccess);
+  return 0;
+}
+int main(int argc, char** argv) {
+  if (argc != 3 || std::strcmp(argv[1], "--soak") != 0) return run(argc, argv);
+  const int rounds = std::stoi(argv[2]);
+  if (rounds < 1) return 2;
+  for (int i = 0; i < rounds; ++i) {
+    if (int status = run(1, argv)) return status;
+    std::printf("SOAK completed=%d\n", i + 1);
+  }
 }

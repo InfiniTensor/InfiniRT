@@ -99,3 +99,14 @@ This checks 64 changing 1 MiB inputs byte for byte. The last replay transfers
 the graph to its completion queue and waits from another thread. With two
 visible devices that thread selects device 1 and checks that waiting restores
 it. A zero timeout can report either pending or ready, depending on the SDK.
+
+### Memory bridge with legacy disabled
+
+The independent `memory` consumer selects its LM adapter from the installed
+RT package. With `INFINI_RT_BUILD_LEGACY=OFF` it binds a second MemoryClient
+to a separate LM stream and retains allocations through the LM Memory
+deleter. Check for `MODERN_BRIDGE_OK` and the framework PASS marker. With
+legacy enabled the same test exercises the ReusableMemoryPool adapter.
+Build in separate directories and verify the selected library path. Both
+variants use unmodified framework memory objects and test sharing, adjacent
+coalescing, handoff and final release. Neither runs a training step.

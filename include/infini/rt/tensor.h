@@ -77,10 +77,23 @@ class Tensor {
   Tensor permute(const std::vector<std::size_t>& axes) const;
   Tensor reshape_view(std::vector<std::size_t> shape) const;
   Tensor broadcast_to(std::vector<std::size_t> shape) const;
-  // Explicit materialization. Inputs must be ready. Device copies require
-  // an explicit, non-capturing stream. Strided copies submit one transfer
-  // per common contiguous run. These are not layout conversion kernels.
+  // Blocking copies order RT-managed device endpoints. External buffers must be
+  // ready. Device copies require an explicit, non-capturing stream. Strided
+  // copies submit one transfer per common contiguous run. These are not layout
+  // conversion kernels.
   void copy_from(const Tensor& source, runtime::Stream stream = nullptr);
+  void copy_from(const Tensor& source, const StreamBoundAllocator& a) {
+    copy_from(source, a.allocation_stream());
+  }
+  Tensor clone(StreamBoundAllocator& a) const {
+    return clone(&a, a.allocation_stream());
+  }
+  Tensor contiguous(StreamBoundAllocator& a) const {
+    return contiguous(&a, a.allocation_stream());
+  }
+  Tensor to(Device target, StreamBoundAllocator& a) const {
+    return to(target, &a, a.allocation_stream());
+  }
   Tensor clone(Allocator* allocator = nullptr,
                runtime::Stream stream = nullptr) const;
   Tensor contiguous(Allocator* allocator = nullptr,
@@ -96,6 +109,9 @@ class Tensor {
   const Storage& storage() const& noexcept { return storage_; }
   const Storage& storage() const&& = delete;
   std::size_t byte_offset() const noexcept;
+  std::size_t byte_offset(const Storage& root) const {
+    return storage_.offset_from(root) + byte_offset();
+  }
   void require(Access) const;
 
  private:

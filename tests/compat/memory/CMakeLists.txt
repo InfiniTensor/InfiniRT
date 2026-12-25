@@ -8,7 +8,9 @@ find_library(GLOG_LIBRARY glog REQUIRED PATHS "${GLOG_PREFIX}/lib" "${GLOG_PREFI
 add_executable(memory_bridge bridge.cc "${LM_ROOT}/csrc/runtime/memory.cc" ${train_objects})
 target_compile_features(memory_bridge PRIVATE cxx_std_20)
 target_compile_definitions(memory_bridge PRIVATE GLOG_USE_GLOG_EXPORT)
-if(BASELINE)
+if(NOT BASELINE AND DEFINED InfiniRT_WITH_LEGACY AND NOT InfiniRT_WITH_LEGACY)
+    target_compile_definitions(memory_bridge PRIVATE INFINIRT_MODERN_BRIDGE)
+elseif(BASELINE)
     target_compile_definitions(memory_bridge PRIVATE INFINIRT_BASELINE)
 endif()
 target_include_directories(memory_bridge PRIVATE "${LM_ROOT}/csrc" "${TRAIN_ROOT}"

@@ -44,7 +44,7 @@ rt::Tensor add_transposed(ops::Context& ctx, rt::MemoryClient& client,
 | narrow / slice / squeeze / unsqueeze | 对应的 Tensor 方法 | 只改元数据，slice 使用起点、长度和正步长 |
 | expand / broadcast | `x.broadcast_to(shape)` | 扩展维度可出现零步长，按只读输入处理 |
 | view / reshape | `x.reshape_view(shape)` | 可表达就共享，否则报错。允许拷贝的 reshape 在上层显式选择物化 |
-| contiguous / clone | `x.contiguous(&client, stream)` / `x.clone(&client, stream)` | 前者在连续时共享，后者产生独立副本。RT 拷贝为阻塞路径 |
+| contiguous / clone | `x.contiguous(client)` / `x.clone(client)` | 前者在连续时共享，后者产生独立副本。RT 拷贝为阻塞路径 |
 | copy / transpose.out | 先匹配输出契约，再选择 provider 或 `out.copy_from(src, stream)` | 独立输出必须写入。RT 要求相同形状、类型和受支持的设备路径，完全相同的视图可跳过 |
 | zeros / ones / full / cast | 分配输出后交给 Ops 的 fill 或转换实现 | 不假定任意标量都能按字节填充。RT 不隐式改变 dtype |
 
@@ -77,7 +77,7 @@ ctx.acquire_workspace = [client](std::size_t bytes) mutable {
 
 ## 4. 跨流和执行生命周期
 
-提供 `<infini/ops/rt.h>` 的新版 Ops 可用 `ops::make_context(client)` 构造上下文，在提交时使用 `ops::read(ctx, x)` 和 `ops::write(ctx, y)`。默认创建的 Tensor 和 client 创建的 Tensor 都支持这种用法。读写入口不接管张量的所有权。先用 `rt::inspect_view` 验证外部实际数据描述符，规划时的空地址占位符除外。不要把复制出来的只读描述符当作写授权。
+提供 `<infini/ops/rt.h>` 的新版 Ops 可用 `ops::make_context(client)` 构造上下文，在提交时使用 `ops::read(ctx, x)` 和 `ops::write(ctx, y)`。默认创建的 Tensor 和内置 client 创建的 Tensor 都支持这种用法。单流池创建的 Tensor 也支持在池自己的流上读写，不能直接交给其他流。实际发生的 RT 阻塞复制自动登记已知的设备读写，用户负责预先排好外部地址和未登记操作的依赖。`Resources::hold` 只做校验与保活，不安排依赖。读写入口不接管张量的所有权。先用 `rt::inspect_view` 验证外部实际数据描述符，规划时的空地址占位符除外。不要把复制出来的只读描述符当作写授权。
 
 在启用 `runtime/contiguous_cat` 的设备 SDK 上，按下方消费工程配置再加 `-DRT_OPS_DEVICE=ON`，可验证两条流、转置子视图、混合创建方式和工作区。
 
@@ -102,7 +102,9 @@ auto* next = x.mutable_data(a);   // 两路读取均已提交，再在 a 提交�
 
 ## 5. 验收和迁移顺序
 
-先用同一安装前缀构建 CPU 版 InfiniRT 和启用内置 CPU Add 的 InfiniOps，再从 InfiniRT 仓库根目录执行以下命令。示例仅依赖两个安装包，不使用仓库内部头文件。
+从 InfiniRT 仓库根目录执行以下命令。示例将 CPU 版 InfiniRT 和启用内置 CPU Add 的 InfiniOps 安装到同一个**全新前缀**，再通过安装包构建调用方。
+
+切换 Ops 版本时，请为每组版本使用独立构建目录和全新安装前缀，或分别使用只含 RT、只含 Ops 的两个前缀。若 RT 的安装目录还留有另一版 Ops 的头文件，即使 CMake 选中了正确的 Ops 库，编译器也可能先找到旧头文件。遇到注册表异常时，同时检查编译器的 include 顺序和运行时的动态库路径。
 
 ```sh
 prefix="$PWD/build/ops-prefix"
@@ -122,3 +124,29 @@ ctest --test-dir build/ops-bridge -V
 2. 接入框架入口的 empty、视图和工作区，保持已生成的算子签名。增加空轴、标量、广播、别名、非对齐子视图和拒绝负步长的用例。禁止通过复制 descriptor 给只读 Tensor 提权。
 3. 为目标设备的实际 provider 增加三流交接、图回放、释放和异常路径测试。对比直接 stride 读取、显式物化后复用和融合实现。分别记录分配次数、传输次数、提交耗时和设备完成耗时。
 4. 对外发布前用同一批运行库重新编译适配器。旧二进制中的内联模板不会自动获得新的借用检查。更多约束见 [托管接口](api/managed.md) 和 [兼容性说明](compatibility.md)。
+
+## 6. 后续产品接入计划
+
+本阶段只更新 RT。通用 Cat 或 Add 验证通过，只证明被测 SDK 和调用路径可用。正式产品仍需以配套的 RT、Ops、框架和厂商 SDK 做独立验收。
+
+### 第一步　建立可回退的候选组合
+
+1. 从干净提交安装 RT，在不同前缀保留现网版本和候选版本。分别记录源码提交、安装后的动态库 SHA-256、后端、厂商 SDK 版本、架构、编译器及标准库 ABI。核对 CMake 的 `InfiniRT_MANAGED_API_LEVEL` 至少为 2。不要把本地 dirty 版本或未提交归档当成发布提交。
+2. 在 Ops 仓库为 LM、InfiniTensor 和训练配置各增加一个候选组合。核对产品配置和 `RuntimeProvenance.cmake` 的约束，使用真实的 `INFINIOPS_PINNED_RT_REVISION` 和 `INFINIOPS_PINNED_RT_SHA256`。禁止只替换动态库、伪造修订号或关闭校验。固定版本的原有组合继续可用。
+3. 每个组合从新的构建目录安装，再由独立工程消费。检查实际加载的库路径，确认只有一个 RT 实例。先在 CPU 和 A100 验证，再按产品已经支持的后端扩展。所有新分配入口都使用同一原生上下文内的共享 Arena 或显式隔离策略。
+
+### 第二步　分别验证上层语义
+
+| 组件 | 下一阶段接入点 | 验收要求 |
+|---|---|---|
+| InfiniOps | 每条流绑定 client，普通算子使用 make_context、read、write；捕获前完成交接、计划选择与固定工作区分配 | 常规和单流池 Cat、Add、输出重用、只读输入、零工作区、捕获失败后重试；核对传输和额外分配次数 |
+| InfiniLM | 从真实执行器的权重、KV Cache、请求临时区开始；保留历史内存回调直到迁移通过 | 固定输入比对 prefill、逐 token 解码、请求取消与重建、图回放，检查结束后活跃字节回落 |
+| InfiniTensor | 根 Blob 保留 Storage，子 Blob 只应用一次偏移；按实际 stride 交给算子；图规划和复用需要明确完成点 | 走真实图执行器，覆盖重叠子视图、分支读者、重绑定、图生命周期和内存规划复用 |
+| InfiniTrain | 分配回调捕获 client，并在上层安排梯度和通信流的依赖 | 固定随机种子的前向、反向、梯度累积、一次优化器更新和回收。与原实现比较损失、梯度、参数及峰值显存 |
+| PyTorch | 在独立适配器里处理 dtype、stride、偏移、owner 和非默认流，按需提供 DLPack | 原对象先释放仍可读，最后一个别名只释放一次；双向非默认流可见性不依赖设备级同步。禁止导出期间换址，自动微分与版本计数由上层负责 |
+
+跨框架共享的前提是双方使用相同的 RT 管理存储并遵守读写顺序。普通外部指针导入不能恢复原有依赖或根容量。不得由原始地址反推写权限。只读别名、可写别名和映射范围应在框架边界检查。
+
+### 第三步　发布和回退
+
+候选组合需同时通过旧版兼容测试、关闭 legacy 的独立构建、框架短任务和持续负载。记录功能差异、分配次数、显存水位、吞吐和尾延迟，使用同机同数据的配对基准。先灰度替换完整组合，失败时整体回退 RT、Ops、框架插件与部署清单。只有当所有在用配置都有纯现代入口后，才移除历史调用。

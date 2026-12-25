@@ -40,6 +40,11 @@ jobs:
           ctest --test-dir build -j1 -LE performance --no-tests=error --timeout 180 -V | tee functional.log
           ctest --test-dir build -j1 -L performance --no-tests=error --timeout 420 -V | tee performance.log
           if grep -Eq '\*\*\*Skipped|\(Skipped\)' functional.log performance.log; then exit 1; fi
+      - name: Repeat stream, allocation and graph lifetimes in one process
+        shell: bash
+        run: |
+          set -eo pipefail
+          INFINIRT_ARENA_BYTES=1048576 timeout 900 build/tests/test_tensor_core --soak 20 | tee soak.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -48,4 +53,5 @@ jobs:
             revision.txt
             functional.log
             performance.log
+            soak.log
             build/Testing/Temporary/LastTest.log

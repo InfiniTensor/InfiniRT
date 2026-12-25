@@ -106,16 +106,48 @@ See the [InfiniOps integration guide](../infiniops-handoff.md).
 `clone` always creates a dense copy. `contiguous` aliases an already
 contiguous input and `to` aliases a same-device input. `copy_from`
 requires equal shape and dtype and rejects potential overlap except for an
-identical view. Copies are blocking. Order prior uses first, provide an
-explicit accelerator stream matching the bound allocator, and keep copies
-outside graph capture. The generic fallback transfers each joint contiguous
+identical view. Copies are blocking. Use `x.clone(client)`,
+`x.contiguous(client)`, `out.copy_from(x, client)` or `x.to(device, client)`
+to use a bound stream. For device-to-host copies, use
+`x.to(cpu, nullptr, source_stream)`. A same-device `to` or already contiguous
+`contiguous` returns an alias, without changing policy or ordering a new use.
+Use `clone` for independent storage.
+
+A real copy orders prior registered reads and writes on RT device endpoints
+once per endpoint. The copying stream must remain live like any registered
+stream. Use explicit streams outside graph capture. Submit producer work
+before starting the copy. An opaque import or an unregistered pointer use
+still requires the caller to order prior accesses. A single-stream pool
+accepts only its own stream. Custom strategies without stream ordering
+reject a foreign stream. The generic fallback transfers each joint contiguous
 run separately. Prefer a specialized kernel for large transposes. Peer
 device transfers and implicit conversions are unsupported.
 
+Subregions retain their parent's identity. `t.byte_offset()` is relative
+to the current Storage. Use `t.byte_offset(root)` for the cumulative offset
+or `s.offset_from(root)` for a region. Both check identity and containment.
+Bind slices of the original Storage instead of repeatedly importing pointers.
+Each independent import creates a distinct accounting identity, even with
+the same address or external lifetime token. Retained bytes count known
+bindings and do not measure the exact physical footprint of external owners.
+
 ## Execution and completion
 
-Prefer `auto ctx = ExecutionContext::on(device, stream, &client);` once per
-stream lifetime. Copy that context for its queues, capture and replay.
+For ordinary framework code keep a client binding by value. Reassigning
+the original client cannot redirect allocations through this binding.
+
+```cpp
+auto exec = ExecutionContext::on(client);
+auto temp = exec.workspace(4096);
+auto x = exec.empty({{4, 8}, DataType::kFloat32, {}});
+auto ctx = exec.borrow();
+CompletionQueue queue(ctx);
+```
+
+Keep `exec` in place for the lifetime of its borrowed contexts. Copies of
+the binding preserve its generation. The explicit borrowing alternative,
+`ExecutionContext::on(device, stream, &client)`, requires a stable allocator
+address and binding. Copy the same context for queues, capture and replay.
 Calling the factory again assigns a different generation.
 An execution context borrows its stream and allocator. Use an explicit stream
 on accelerators and increment the nonzero generation whenever its context or

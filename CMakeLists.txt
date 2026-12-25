@@ -473,6 +473,47 @@ foreach(_backend METAX MARS MOORE CAMBRICON ASCEND KUNLUN)
     endif()
 endforeach()
 
+# Archive builders can provide the source revision without shipping .git.
+set(INFINI_RT_SOURCE_REVISION "" CACHE STRING "Source commit or archive identifier")
+if(NOT INFINI_RT_SOURCE_REVISION AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE INFINI_RT_SOURCE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" status --porcelain --untracked-files=normal
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE _infinirt_status ERROR_QUIET)
+        if(_infinirt_status)
+            string(APPEND INFINI_RT_SOURCE_REVISION "-dirty")
+        endif()
+    endif()
+endif()
+if(NOT INFINI_RT_SOURCE_REVISION)
+    set(INFINI_RT_SOURCE_REVISION "unknown")
+endif()
+if(NOT INFINI_RT_SOURCE_REVISION MATCHES "^[A-Za-z0-9_.+-]+$")
+    message(FATAL_ERROR "Invalid InfiniRT source identifier")
+endif()
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("#include <string>
+#if !defined(_GLIBCXX_USE_CXX11_ABI) || !_GLIBCXX_USE_CXX11_ABI
+#error Not libstdc++ ABI 1
+#endif
+int main() {}" INFINI_RT_GLIBCXX_ABI_ONE)
+check_cxx_source_compiles("#include <string>
+#if !defined(_GLIBCXX_USE_CXX11_ABI) || _GLIBCXX_USE_CXX11_ABI
+#error Not libstdc++ ABI 0
+#endif
+int main() {}" INFINI_RT_GLIBCXX_ABI_ZERO)
+set(INFINI_RT_GLIBCXX_ABI "unknown")
+if(INFINI_RT_GLIBCXX_ABI_ONE)
+    set(INFINI_RT_GLIBCXX_ABI 1)
+elseif(INFINI_RT_GLIBCXX_ABI_ZERO)
+    set(INFINI_RT_GLIBCXX_ABI 0)
+endif()
+
 configure_package_config_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/InfiniRTConfig.cmake.in"
     "${CMAKE_CURRENT_BINARY_DIR}/InfiniRTConfig.cmake"

@@ -95,7 +95,29 @@ auto* next = x.mutable_data(a);    // 读取已提交，在 a 上提交下一次
 
 同一读阶段可以有多个读流。下次写入前，所有读者都必须已提交。不同线程需要协调提交顺序。上述访问针对整个分配，包括其子视图，适用于默认创建和内置客户端创建的 Tensor。默认创建不借用固定流，使用期间请保持所有登记流有效，直到最后一个别名释放并排空相关队列。频繁创建工作区时优先用 client，以便同流快速回收。无参 `data()` 不建立依赖。对 Storage 使用 `record_stream`。外部地址和不支持跨流的自定义策略要由上层显式管理依赖。
 
-## 5. 何时配置内存策略
+## 5. 复制和工作区
+
+```cpp
+#include <infini/rt/execution.h>
+namespace rt = infini::rt;
+
+void consume(rt::MemoryClient& dst, const rt::Tensor& input) {
+  auto exec = rt::ExecutionContext::on(dst);
+  auto scratch = exec.workspace(4096);
+  auto x = input.clone(dst);       // 独立分配，源和目标都按流交接
+  auto y = x.transpose(0, 1);      // 二维示例，保留 stride
+  auto z = y.contiguous(dst);      // 需要时才物化
+  x.copy_from(input, dst);         // 也可传原生流
+}
+```
+
+示例假设输入是同设备矩阵，所有生产任务已经提交。实际复制会等待已登记的依赖并阻塞到传输完成，无需再手动登记一次。未登记的裸指针操作及外部导入仍要由调用者先保证就绪。用于复制的流与其他登记流一样，需要保持有效。图捕获时请使用预分配的固定地址和可捕获的算子。
+
+同设备的 `to` 和已连续的 `contiguous` 直接共享原存储，传入另一个 client 不会转移计费。切换内存策略或要求独立副本时使用 `clone`。单流池持有自己的流，只能在其本流使用带流访问和复制。池负责销毁自己的流，调用者不要手动退役或销毁它。
+
+`exec` 按值保存 client 绑定。需要队列或图时使用 `auto ctx = exec.borrow()`，让 exec 在原地址一直存活到队列和图释放。高层只需要显式管理自己创建的原生流。使用 `Storage::region` 和 `Tensor::bind` 传递子区间，`x.byte_offset(root)` 计算相对祖先存储的偏移。若已经传递了偏移后的数据指针，不要再次叠加偏移。
+
+## 6. 何时配置内存策略
 
 | 需求 | 选择 |
 | --- | --- |
@@ -105,6 +127,8 @@ auto* next = x.mutable_data(a);    // 读取已提交，在 a 上提交下一次
 | 只有部分框架要独立策略、特殊对齐或额度 | 显式配置 `MemoryManager`，其选项独立于环境默认值 |
 | 多框架共用同一个对齐要求 | 宿主在首次分配前配置 Arena，后续客户端加入兼容配置。视图有偏移时复查实际指针对齐 |
 | 捕获和回放图 | 预分配固定地址，由图持有对应 Storage。捕获期间不调用裸分配接口 |
+
+排查配置时使用 `MemoryManager::default_policy(device.type())` 查询普通 Tensor 与 Malloc 的默认策略。显式管理器的 `policy()` 对自定义策略返回空值，`supports_stream_handoff()` 表示策略是否实现跨流交接，`alignment_bytes()` 与 `stats()` 可查看对齐和预留量。诊断查询不需要放在每次分配前。
 
 默认 Arena 的目标容量为初始化时可用内存的 80%，可按部署情况配置。显式管理器与默认接口只有在都选用兼容 Arena 时才共享。销毁用户原生上下文前，完成在途任务、归还所有地址并释放持有者，按需退役借用流，调用 `runtime::ReleaseMemoryPool()` 释放原始接口保留的池引用。
 

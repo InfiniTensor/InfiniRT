@@ -27,7 +27,8 @@ struct ClientLease {
   std::shared_ptr<std::byte> owner;
   std::size_t bytes;
   void (*retire)(void*, std::size_t) noexcept;
-  void (*order)(void*, Device, std::byte*, runtime::Stream, Access);
+  void (*order)(void*, Device, std::byte*, runtime::Stream, Access,
+                const runtime::GraphContext*);
   void operator()(std::byte*) noexcept {
     owner.reset();  // Release the allocation before taking the account lock.
     retire(account.get(), bytes);

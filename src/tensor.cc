@@ -288,7 +288,9 @@ bool aligned(const void* p, Size n) noexcept {
 }
 
 Overlap overlap(const TensorView& a, const TensorView& b) {
-  auto x = inspect_layout(layout(a)), y = inspect_layout(layout(b));
+  if (a.ndim() != a.strides().size() || b.ndim() != b.strides().size())
+    throw std::invalid_argument("stride rank mismatch");
+  auto x = inspect(layout(a)), y = inspect(layout(b));
   if (!x.elements || !y.elements) return Overlap::No;
   if (a.device() != b.device() || !a.data() || !b.data())
     return Overlap::Unknown;
@@ -323,6 +325,10 @@ Storage Storage::import(Device d, void* p, Size n, std::shared_ptr<void> owner,
       (d.type() == Device::Type::kCpu && d.index() != 0) ||
       ((kind == MemoryKind::Device) == (d.type() == Device::Type::kCpu)))
     throw std::invalid_argument("invalid memory device");
+  if ((kind != MemoryKind::Device && kind != MemoryKind::Host &&
+       kind != MemoryKind::PinnedHost) ||
+      (a != Access::ReadOnly && a != Access::ReadWrite))
+    throw std::invalid_argument("invalid storage kind or access");
   if ((n && !p) || owner.use_count() == 0 || n > UINTPTR_MAX - address(p))
     throw std::invalid_argument("invalid external storage");
   return Storage(d, p, n, std::move(owner), kind, a);
@@ -378,15 +384,30 @@ Storage Storage::allocate(Device d, Size n) {
       Access::ReadWrite);
 }
 void Storage::order_default(runtime::Stream stream, Access mode) const {
-  auto* owner = std::get_deleter<DeviceAllocation::Owner>(owner_);
-  if (!owner || owner->allocation->context.device != device_)
+  if (!try_order_default(stream, mode))
     throw std::invalid_argument("stream access requires a stream-aware owner");
+}
+bool Storage::try_order_default(runtime::Stream stream, Access mode) const {
+  auto* owner = std::get_deleter<DeviceAllocation::Owner>(owner_);
+  if (!owner) return check_single_stream(stream);
+  if (owner->allocation->context.device != device_)
+    throw std::invalid_argument("foreign allocation device");
   auto& allocation = *owner->allocation;
   const auto base = address(allocation.address);
   if (address(base_) < base)
     throw std::invalid_argument("storage outside default allocation");
   validate_range(allocation.capacity, address(base_) - base, bytes_);
   allocation.order(stream, mode);
+  return true;
+}
+
+Size Storage::offset_from(const Storage& parent) const {
+  if (!valid() || !parent.valid() || id_ != parent.id_ ||
+      address(base_) < address(parent.base_))
+    throw std::invalid_argument("unrelated storage region");
+  const Size offset = address(base_) - address(parent.base_);
+  validate_range(parent.bytes_, offset, bytes_);
+  return offset;
 }
 
 Storage Storage::region(Size offset, Size n) const {
@@ -417,6 +438,8 @@ Tensor Tensor::bind(Storage s, Size offset, Layout l, Access access) {
 Tensor Tensor::checked_bind(Storage s, Size offset, const Layout& l,
                             const LayoutInfo& info, Access access) {
   if (!s.valid()) throw std::invalid_argument("empty storage owner");
+  if (access != Access::ReadOnly && access != Access::ReadWrite)
+    throw std::invalid_argument("invalid tensor access");
   if (access == Access::ReadWrite &&
       (s.access() != Access::ReadWrite || info.internal_overlap != Overlap::No))
     throw std::invalid_argument("cannot guarantee exclusive writes");
@@ -447,6 +470,8 @@ Size Tensor::byte_offset() const noexcept {
 }
 void Tensor::require(Access a) const {
   if (!storage_.valid()) throw std::invalid_argument("moved-from tensor");
+  if (a != Access::ReadOnly && a != Access::ReadWrite)
+    throw std::invalid_argument("invalid tensor access");
   if (a == Access::ReadWrite && storage_.access() != a)
     throw std::invalid_argument("read-only tensor");
 }
@@ -682,6 +707,12 @@ void Tensor::copy_from(const Tensor& src, runtime::Stream stream) {
   holds.hold(storage_.retain());
   holds.hold(src.storage().retain());
   queue.submit(std::move(holds), [&] {
+    // Order once per endpoint, never per run. A host endpoint is ready by
+    // caller contract. Cross-device dependencies require a separate API.
+    const auto& context = queue.copy_context();
+    if (!host_src)
+      src.storage_.record_access(stream, Access::ReadOnly, &context);
+    if (!host_dst) storage_.record_access(stream, Access::ReadWrite, &context);
     // A pageable host allocation is not a legal async endpoint on every
     // backend. Finish preceding work and use the blocking transfer API.
     if (host_dst || host_src)

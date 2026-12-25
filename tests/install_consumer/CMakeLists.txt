@@ -13,6 +13,12 @@ endif()
 
 find_package(InfiniRT ${INFINI_RT_REQUIRED_VERSION} EXACT CONFIG REQUIRED)
 
+if(NOT InfiniRT_MANAGED_API_LEVEL EQUAL 2 OR NOT InfiniRT_SOURCE_REVISION
+   OR NOT InfiniRT_CXX_COMPILER_ID OR NOT InfiniRT_CXX_COMPILER_VERSION
+   OR NOT InfiniRT_POINTER_BYTES EQUAL CMAKE_SIZEOF_VOID_P
+   OR NOT InfiniRT_GLIBCXX_USE_CXX11_ABI MATCHES "^(unknown|0|1)$")
+    message(FATAL_ERROR "Incomplete or incompatible InfiniRT build metadata")
+endif()
 if(NOT TARGET InfiniRT::infinirt)
     message(FATAL_ERROR "The InfiniRT::infinirt target was not imported.")
 endif()

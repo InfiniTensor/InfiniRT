@@ -500,12 +500,22 @@ struct CompletionQueue::State {
     }
   };
 };
+const r::GraphContext& CompletionQueue::copy_context() const {
+  return state().native;
+}
+
 CompletionQueue::CompletionQueue(ExecutionContext ctx, std::size_t batches,
                                  std::size_t bytes) {
   validate(ctx);
-  if (!batches || !bytes || !capabilities(ctx.device).events)
+  // Every enabled device supports completion events. Do not query unrelated
+  // allocator and graph attributes twice for each short-lived copy queue.
+  int count = 0;
+  const auto type = ctx.device.type();
+  if (!batches || !bytes || !enabled(type, AllDeviceTypes{}) ||
+      r::GetDeviceCount(type, &count) != r::kSuccess ||
+      ctx.device.index() < 0 || ctx.device.index() >= count)
     throw std::invalid_argument("completion queue unavailable");
-  detail::DeviceScope guard(ctx.device.type(), ctx.device.index(), true);
+  detail::DeviceScope guard(type, ctx.device.index(), true);
   const auto features = r::GetExtensionCapabilities();
   require_eager(features.capture_query, ctx);
   state_.reset(new State{ctx, batches, bytes});

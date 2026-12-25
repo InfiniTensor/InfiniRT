@@ -138,6 +138,9 @@ class MultiStreamMemoryPool {
 
  private:
   friend class Storage;
+  friend class MemoryClient;
+  void use_for_copy(std::byte*, runtime::Stream, Access,
+                    const runtime::GraphContext&);
   friend class StreamMemoryPool;
   friend struct detail::RuntimeMemory;
   friend struct detail::RawPoolClient;

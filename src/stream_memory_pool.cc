@@ -545,14 +545,38 @@ runtime::Stream StreamMemoryPool::allocation_stream() const noexcept {
   return state_->stream_;
 }
 
+struct StreamMemoryPool::Lease {
+  std::shared_ptr<State> state;
+  void* base;
+  std::size_t bytes;
+  void operator()(void* p) noexcept {
+    state->deallocate(static_cast<std::byte*>(p));
+    state.reset();
+  }
+};
+
+bool Storage::check_single_stream(runtime::Stream stream) const {
+  auto* lease = std::get_deleter<StreamMemoryPool::Lease>(owner_);
+  if (!lease) return false;
+  auto& pool = *lease->state;
+  const auto start = reinterpret_cast<std::uintptr_t>(lease->base);
+  const auto p = reinterpret_cast<std::uintptr_t>(data());
+  if (device_ != pool.device_ || p < start || p - start > lease->bytes ||
+      bytes_ > lease->bytes - (p - start))
+    throw std::invalid_argument("storage outside single-stream allocation");
+  if (stream != pool.stream_)
+    throw std::invalid_argument("StreamMemoryPool requires its own stream");
+  detail::DeviceScope guard(device_.type(), device_.index(), true);
+  pool.check_growth_();  // Same eager-only contract as other managed handoffs.
+  return true;
+}
+
 Storage StreamMemoryPool::allocate(Device d, std::size_t bytes) {
   if (d != device()) throw std::invalid_argument("allocator device mismatch");
   auto* ptr = allocate(bytes);
   // A zero-byte allocation still needs a live control block. Constructing
   // shared_ptr also invokes the deleter if control block allocation fails.
-  std::shared_ptr<void> owner(ptr, [state = state_](void* address) noexcept {
-    state->deallocate(static_cast<std::byte*>(address));
-  });
+  std::shared_ptr<void> owner(ptr, Lease{state_, ptr, bytes});
   auto kind =
       d.type() == Device::Type::kCpu ? MemoryKind::Host : MemoryKind::Device;
   return Storage::import(d, ptr, bytes, std::move(owner), kind);

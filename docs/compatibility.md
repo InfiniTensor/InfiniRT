@@ -56,6 +56,33 @@ changes the handle. Borrowed views must be reacquired after rebinding.
 The existing descriptor representation and allocation entry points are
 unchanged.
 
+## Managed source API level 2
+
+The supported integration path uses Tensor, Storage, MemoryManager,
+MemoryClient, ExecutionContext, CompletionQueue and CapturedGraph where
+available. Use the CMake variable `InfiniRT_MANAGED_API_LEVEL` to require
+the bound copy and context helpers. Explicit pool internals and provider
+extensions require testing against the selected backend. Existing raw
+entry points and explicit allocator/stream overloads remain available.
+Prefer inferred overloads on bound clients. Disambiguate pointer-to-member
+expressions that refer to an overloaded method.
+
+Installed CMake packages also report `InfiniRT_SOURCE_REVISION`,
+`InfiniRT_CXX_COMPILER_ID`, `InfiniRT_CXX_COMPILER_VERSION`,
+`InfiniRT_GLIBCXX_USE_CXX11_ABI` (0, 1 or unknown), and
+`InfiniRT_POINTER_BYTES`. Archive builds may set
+`-DINFINI_RT_SOURCE_REVISION=<id>`. A local Git revision describes the
+checkout at configure time. Reconfigure from a clean checkout for releases.
+A dirty or unknown source identifier is insufficient for a product pin.
+Record the installed runtime digest and actual SDK version separately.
+The managed level indicates source features only. It does not promise
+binary compatibility or automatic acceptance by a pinned provider profile.
+
+Changes to an existing supported call should first ship a replacement and
+a migration example. Mark the old spelling deprecated for a release before
+removal. Keep the compatibility layer optional and exercise both build
+modes with an independent installed consumer.
+
 ## Implementation-Facing Headers
 
 Installed headers under `infini/rt/detail/*` are generated to support the public

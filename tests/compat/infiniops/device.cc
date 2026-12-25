@@ -2,6 +2,7 @@
 #include <infini/ops/contracts/cat.h>
 #include <infini/ops/rt.h>
 #include <infini/rt/device_guard.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <array>
 #include <cstdio>
@@ -61,6 +62,27 @@ int main() {
                 result[i * 4 + 2] == values[9 + i] && result[i * 4 + 3] == 0);
         }
       }
+    }
+    {
+      rt::StreamMemoryPool pool(device, rt::MemoryPoolPolicy::Arena);
+      auto ctx = ops::make_context(arena.bind(pool.stream()));
+      rt::Layout layout{{3, 2}, rt::DataType::kInt32, {}};
+      auto x = rt::Tensor::empty(device, layout, &pool);
+      auto y =
+          rt::Tensor::empty(device, {{3, 4}, rt::DataType::kInt32, {}}, &pool);
+      auto out = ops::write(ctx, x);
+      check(r::MemsetAsync(out.data(), 1, x.nbytes(), pool.stream()) ==
+            r::kSuccess);
+      const ops::Policy policy{std::string("runtime.contiguous.cat:") +
+                               ops::contracts::Cat::hash};
+      ops::functional::cat(ctx, {ops::read(ctx, x), ops::read(ctx, x)},
+                           ops::write(ctx, y), {-1}, policy);
+      check(r::StreamSynchronize(pool.stream()) == r::kSuccess);
+      std::array<int, 12> data{};
+      check(r::Memcpy(data.data(), y.data(), y.nbytes(),
+                      r::kMemcpyDeviceToHost) == r::kSuccess);
+      for (int v : data) check(v == 0x01010101);
+      std::puts("OPS_SINGLE_STREAM_OK cat=12");
     }
     check(!arena.stats().active_allocations);
     arena.retire_stream(consumer);

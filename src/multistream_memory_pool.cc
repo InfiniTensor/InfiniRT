@@ -659,7 +659,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   std::shared_ptr<std::byte> lease(std::shared_ptr<Cache>, std::size_t, Stream,
                                    AllocationLifetime);
 
-  void use(std::byte* ptr, Stream stream, bool exclusive) {
+  void use(std::byte* ptr, Stream stream, bool exclusive,
+           const runtime::GraphContext* copy = nullptr) {
     if (!ptr) return;
     detail::PoolActivity::Call call(activity);
     auto device = device_;
@@ -669,6 +670,13 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     auto& block = find(ptr);
     Handoff handoff(*this, block, lock);
     std::lock_guard<std::mutex> order(block.order);
+    // Only inside a validated copy submission. The queue already verified
+    // stream identity, active context and capture. Never skip a reader join.
+    if (copy && stream == block.primary &&
+        (!exclusive || block.readers.empty()) &&
+        (context.matches(*copy) ||
+         (!caps.current_context && !caps.stream_context)))
+      return;
     {
       detail::DeviceScope guard(device.type(), device.index(), true);
       validate(stream);
@@ -1358,7 +1366,18 @@ std::shared_ptr<std::byte> MultiStreamMemoryPool::State::Cache::lease(
   return {ptr, Owner{std::move(cache), ptr, bytes}};
 }
 
+void MultiStreamMemoryPool::use_for_copy(std::byte* ptr, runtime::Stream stream,
+                                         Access access,
+                                         const runtime::GraphContext& context) {
+  state_->cache->use(ptr, stream, access == Access::ReadWrite, &context);
+}
+
 void Storage::record_stream(runtime::Stream stream, Access access) const {
+  record_access(stream, access, nullptr);
+}
+
+void Storage::record_access(runtime::Stream stream, Access access,
+                            const runtime::GraphContext* copy) const {
   if (!valid() || (access != Access::ReadOnly && access != Access::ReadWrite) ||
       (access == Access::ReadWrite && access_ != Access::ReadWrite))
     throw std::invalid_argument("invalid storage access");
@@ -1366,21 +1385,27 @@ void Storage::record_stream(runtime::Stream stream, Access access) const {
   if (!bytes_) return;
   if (auto* lease = std::get_deleter<detail::ClientLease>(owner_)) {
     auto base = reinterpret_cast<std::uintptr_t>(lease->owner.get());
-    auto ptr = reinterpret_cast<std::uintptr_t>(base_);
+    auto ptr = reinterpret_cast<std::uintptr_t>(data());
     if (ptr < base || ptr - base > lease->bytes ||
         bytes_ > lease->bytes - (ptr - base))
       throw std::invalid_argument("storage outside client allocation");
     lease->order(lease->account.get(), device_, lease->owner.get(), stream,
-                 access);
+                 access, copy);
     return;
   }
   using Owner = MultiStreamMemoryPool::State::Cache::Owner;
   if (auto* lease = std::get_deleter<Owner>(owner_)) {
     auto& pool = *lease->cache;
-    pool.use(pool.base_of(*this), stream, access == Access::ReadWrite);
+    pool.use(pool.base_of(*this), stream, access == Access::ReadWrite, copy);
     return;
   }
-  if (device_.type() != Device::Type::kCpu) order_default(stream, access);
+  if (device_.type() == Device::Type::kCpu) return;
+  // Opaque imports have no RT ordering authority. Their existing blocking
+  // copy contract requires the caller to make both endpoints ready.
+  if (copy)
+    (void)try_order_default(stream, access);
+  else
+    order_default(stream, access);
 }
 
 void MultiStreamMemoryPool::record_use(const Storage& s, Stream stream) {

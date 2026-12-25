@@ -139,3 +139,26 @@ python3 -m http.server 8000 --directory build/docs/reference/html
 The Documentation Pages workflow uses the same `infinirt_docs` target. Pull
 requests build and upload the generated HTML as a Pages artifact for
 validation; pushes to `master` deploy it to GitHub Pages.
+
+## Repeated lifetime checks
+
+Use a test build on an idle device with a matching SDK. This mode reuses
+one process and exercises stream creation, Tensor copies, queue completion,
+graph replay where available, all built-in policies and pool teardown.
+Start with a short run and check the final completed count and exit code.
+
+```sh
+INFINIRT_ARENA_BYTES=1048576 build/tests/test_tensor_core --soak 20
+```
+
+The optional trusted device workflow runs this check after functional and
+performance tests. It requires dedicated runners with two free devices and
+the repository variable `INFINIRT_DEVICE_CI=enabled`. Set up those runners
+outside this build. The scheduled job must be present on the default branch.
+
+A short run cannot establish 24-hour stability. For a release, size the
+iteration count to exceed the target duration on the selected device,
+record host RSS and SDK-reported memory periodically, and keep the complete
+log and process exit status. Check post-warmup growth, pending and quarantined
+owners, cleanup failures, and recovery after graph or allocation errors.
+Repeat with application workloads and the actual production pool sizes.
