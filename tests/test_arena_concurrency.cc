@@ -27,7 +27,7 @@ void invalid(F f) {
   throw std::runtime_error("foreign allocation accepted");
 }
 
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
 // Two overlapping workers can hash to the same stripe. Retirement must
 // wait for both, reject new checkouts and reopen admission after the stop.
 void retirement() {
@@ -156,7 +156,7 @@ void run(Device d, const std::array<r::Stream, workers>& streams) {
 }
 }  // namespace
 int main() {
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
   retirement();
 #endif
   Device d(r::generated_detail::kDefaultDeviceType);

@@ -5,13 +5,19 @@
 #include <mutex>
 #include <stdexcept>
 
+// Keep the implementation and its retirement test on the same path.
+// Stripes are used only after a shared Arena switches to parallel mode.
+#if defined(WITH_ASCEND) || defined(WITH_HYGON)
+#define INFINI_RT_STRIPED_ADMISSION 1
+#endif
+
 namespace infini::rt::detail {
 // Stop admission only for explicit stream retirement. A normal trim can
 // overlap every checkout or handoff. Releases never have to wait for a
 // caller that might itself be waiting for a completion callback.
 class PoolActivity {
  public:
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
   // A parallel Arena already has one cache line per reuse slot. Keep
   // admission traffic on that line instead of bouncing the pool-wide
   // word between workers on every checkout. Slot collisions are allowed.
@@ -22,7 +28,7 @@ class PoolActivity {
 #endif
   class Call {
    public:
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     explicit Call(PoolActivity& pool, Stripe* stripe = nullptr)
         : pool_(pool), previous_(current_), stripe_(stripe) {
 #else
@@ -31,7 +37,7 @@ class PoolActivity {
       for (auto* p = previous_; p; p = p->previous_)
         if (&p->pool_ == &pool)
           throw std::logic_error("recursive pool operation");
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
       // Sequential consistency pairs this increment + gate check with
       // stop's gate close + stripe scan. Either the scan observes us or
       // we see a closed gate before touching any borrowed stream.
@@ -42,7 +48,7 @@ class PoolActivity {
 #endif
       concurrent_ = previous != 0;
       if (previous & 1) {
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
         pool_.leave(stripe_);
 #else
         pool_.leave();
@@ -54,7 +60,7 @@ class PoolActivity {
     bool concurrent() const noexcept { return concurrent_; }
     ~Call() {
       current_ = previous_;
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
       pool_.leave(stripe_);
 #else
       pool_.leave();
@@ -68,7 +74,7 @@ class PoolActivity {
     inline static thread_local Call* current_ = nullptr;
     PoolActivity& pool_;
     Call* previous_;
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     Stripe* stripe_;
 #endif
     bool concurrent_;
@@ -76,7 +82,7 @@ class PoolActivity {
 
   class Stop {
    public:
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     template <class Idle>
     Stop(PoolActivity& pool, Idle stripes_idle) : pool_(pool) {
       pool.stop(stripes_idle);
@@ -93,7 +99,7 @@ class PoolActivity {
   };
 
  private:
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
   template <class Idle>
   void stop(Idle stripes_idle) {
 #else
@@ -105,14 +111,14 @@ class PoolActivity {
     std::unique_lock<std::mutex> lock(mutex_);
     if (state_.fetch_or(1) & 1)
       throw std::logic_error("pool already retiring a stream");
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     idle_.wait(lock, [&] { return state_.load() == 1 && stripes_idle(); });
 #else
     idle_.wait(lock, [&] { return state_.load() == 1; });
 #endif
   }
 
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
   void leave(Stripe* stripe) {
     const bool wake =
         stripe ? stripe->calls.fetch_sub(1) == 1 && (state_.load() & 1)

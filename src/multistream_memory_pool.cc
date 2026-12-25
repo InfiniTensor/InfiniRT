@@ -208,9 +208,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   // A bounded set of exact-size reuse slots. Never cache pointers in TLS:
   // the thread only chooses a stripe. A collision falls back to the index.
   struct alignas(64) Slot {
-#ifdef WITH_ASCEND
-    // The ACL checkout path benefits from striped admission. Other backends
-    // keep the original slot layout and pool-wide counter.
+#ifdef INFINI_RT_STRIPED_ADMISSION
+    // Reuse the slot cache line for admission, without partitioning memory.
     detail::PoolActivity::Stripe activity;
 #endif
     std::mutex mutex;
@@ -384,7 +383,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       std::optional<bool> owned_stream_capture = std::nullopt,
       bool* ready = nullptr, detail::RawPoolClient* client = nullptr) {
     if (!bytes) return nullptr;
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     // Slots are published exactly once, before enabling parallel access.
     auto* local =
         parallel.load(std::memory_order_acquire) ? &slots->local() : nullptr;
@@ -423,7 +422,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     // A stream-owning client has already checked capture above its borrow.
     // Only active capture and service-stream readiness need the full index.
     const bool ordinary = !capture && !ready;
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     if (ordinary && local && lifetime == AllocationLifetime::Temporary) {
       Slot& slot = *local;
 #else
@@ -785,7 +784,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     const auto device = device_;
     RequireEager(device);
     detail::RequireExplicitStream(device, stream);
-#ifdef WITH_ASCEND
+#ifdef INFINI_RT_STRIPED_ADMISSION
     detail::PoolActivity::Stop stop(activity, [this] {
       if (parallel.load(std::memory_order_acquire))
         for (const auto& slot : slots->entries)
