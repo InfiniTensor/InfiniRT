@@ -112,9 +112,12 @@ std::optional<r::Error> Completion::State::finish(bool block, bool collecting,
     detail::DeviceScope restore(ctx.device.type(), ctx.device.index());
     retired.reset();
   }
-  keeper = shared_from_this();
   close = destroy;
-  auto status = detail::Reclaimer::Scope::retire(this);
+  auto status = detail::Reclaimer::Scope::retire(
+      this, [](detail::HandleNode* node) noexcept {
+        auto& state = *static_cast<State*>(node);
+        state.keeper = state.shared_from_this();
+      });
   lock.lock();
   // Deferred cleanup can have completed on another thread by now.
   if (!cleanup) cleanup = status;

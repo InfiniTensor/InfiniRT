@@ -61,6 +61,43 @@ void failed(F operation) {
   throw std::runtime_error("expected backend error");
 }
 
+void deferred_handle_pin() {
+  struct Node : detail::HandleNode {
+    int pins = 0;
+    int closes = 0;
+  };
+  auto pin = [](detail::HandleNode* handle) noexcept {
+    ++static_cast<Node*>(handle)->pins;
+  };
+  for (bool defer : {false, true}) {
+    Node node;
+    node.close = [](detail::HandleNode* handle) noexcept {
+      ++static_cast<Node*>(handle)->closes;
+      return r::kSuccess;
+    };
+    detail::Reclaimer reclaimer(Device{});
+    {
+      detail::Reclaimer::Scope scope(&reclaimer);
+      auto retire = [&] {
+        check(detail::Reclaimer::Scope::retire(&node, pin) == r::kSuccess,
+              "retire SDK handle");
+      };
+      if (defer) {
+        detail::PhysicalPhase phase;
+        retire();
+      } else {
+        retire();
+      }
+    }
+    check(reclaimer.has_handles() == defer && node.pins == int(defer) &&
+              node.closes == int(!defer),
+          "pin only queued handles before collection");
+    check(reclaimer.collect_handles(false) == r::kSuccess &&
+              !reclaimer.has_handles() && node.closes == 1,
+          "close SDK handle exactly once");
+  }
+}
+
 void empty_handle() {
   Completion empty;
   check(!empty.valid(), "default handle");
@@ -796,6 +833,7 @@ int main(int argc, char** argv) {
   if (type == Device::Type::kCpu ||
       (argc == 2 && std::strcmp(argv[1], "--host") == 0)) {
     empty_handle();
+    deferred_handle_pin();
     destroy_in_callback();
     submissions({Device{}, nullptr, 1}, 1);
     return 0;

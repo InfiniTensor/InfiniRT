@@ -201,9 +201,13 @@ void Reclaimer::check_pressure(std::size_t batches, std::size_t bytes) const {
         "retirement limit exceeded, drain the queue at a safe boundary");
 }
 
-runtime::Error Reclaimer::Scope::retire(HandleNode* node) noexcept {
+runtime::Error Reclaimer::Scope::retire(HandleNode* node, Pin pin) noexcept {
   if (!active_) return node->close(node);
-  return active_->submit_handle(node);
+  SdkPhase phase;
+  if (phase.active) return node->close(node);
+  if (pin) pin(node);
+  active_->enqueue_handle(node);
+  return runtime::kSuccess;
 }
 
 void Reclaimer::Scope::retire_graph(HandleNode* node) noexcept {
@@ -215,13 +219,6 @@ void Reclaimer::Scope::retire_graph(HandleNode* node) noexcept {
   }
   auto expected = runtime::kSuccess;
   active_->graph_error_.compare_exchange_strong(expected, status);
-}
-
-runtime::Error Reclaimer::submit_handle(HandleNode* node) noexcept {
-  SdkPhase phase;
-  if (phase.active) return node->close(node);
-  enqueue_handle(node);
-  return runtime::kSuccess;
 }
 
 runtime::Error Reclaimer::retire_unobserved(HandleNode* node) noexcept {

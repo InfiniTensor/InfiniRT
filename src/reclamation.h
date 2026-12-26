@@ -102,7 +102,10 @@ class Reclaimer {
     static bool completed(const runtime::GraphContext& context) noexcept {
       return active_ && active_->context_.matches(context);
     }
-    static runtime::Error retire(HandleNode*) noexcept;
+    // Inline cleanup is covered by the caller's reference. Pin only when
+    // the node will outlive this call, before publishing it to the queue.
+    using Pin = void (*)(HandleNode*) noexcept;
+    static runtime::Error retire(HandleNode*, Pin = nullptr) noexcept;
     static void retire_graph(HandleNode*) noexcept;
 
    private:
@@ -111,7 +114,6 @@ class Reclaimer {
   };
 
  private:
-  runtime::Error submit_handle(HandleNode*) noexcept;
   void enqueue_handle(HandleNode*) noexcept;
   const Device device_;
   const runtime::GraphContext context_;
