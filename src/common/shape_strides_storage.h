@@ -295,6 +295,7 @@ class ShapeStridesStorage {
                   IsForwardRange<StridesRange>::value) {
       const std::size_t shape_size = RangeSize(shape);
       const std::size_t strides_size = RangeSize(strides);
+      if (shape_size == 0 && strides_size == 0) return;
       if constexpr (std::is_same_v<RangeIterator<ShapeRange>, const Size*> &&
                     std::is_same_v<RangeIterator<StridesRange>,
                                    const Stride*>) {
@@ -388,6 +389,30 @@ class ShapeStridesStorage {
   void InitializeDefaultStrides(const ShapeRange& shape) {
     if constexpr (IsForwardRange<ShapeRange>::value) {
       const std::size_t shape_size = RangeSize(shape);
+      if constexpr (std::is_same_v<RangeIterator<ShapeRange>, const Size*>) {
+        if (shape_size <= inline_capacity) {
+          // Copy from the tail so each pair can also produce its strides.
+          // The odd leading axis only needs the remaining product.
+          auto& out = storage_.inline_storage;
+          Stride step = 1;
+          const auto* dims = std::begin(shape);
+          std::size_t i = shape_size;
+          while (i > 1) {
+            i -= 2;
+            std::copy_n(dims + i, 2, out.shape + i);
+            out.strides[i + 1] = step;
+            step *= dims[i + 1];
+            out.strides[i] = step;
+            if (i) step *= dims[i];
+          }
+          if (i) {
+            out.shape[0] = dims[0];
+            out.strides[0] = step;
+          }
+          shape_size_ = strides_size_ = NarrowSize(shape_size);
+          return;
+        }
+      }
       Initialize(shape_size, shape_size,
                  [&](Size* shape_destination, Stride* strides_destination) {
                    CopyRange(shape, shape_destination);

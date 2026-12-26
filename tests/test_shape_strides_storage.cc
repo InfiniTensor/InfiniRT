@@ -219,6 +219,23 @@ void TestMixedOwnership(TestContext* context) {
 }
 
 void TestDefaultStrides(TestContext* context) {
+  const Shape scalar;
+  const ShapeStridesStorage empty{scalar, DefaultStridesTag{}};
+  context->Expect(empty.shape().empty() && empty.strides().empty(),
+                  "A scalar has no default strides.");
+
+  Shape odd{7, 0, 5};
+  const ShapeStridesStorage zero{odd, DefaultStridesTag{}};
+  odd[2] = 9;
+  ExpectView(context, zero.shape(), {7, 0, 5},
+             "Inline metadata must own the copied shape.");
+  ExpectView(context, zero.strides(), {0, 5, 1},
+             "A zero extent must propagate to earlier axes.");
+
+  const Shape vector{9};
+  const ShapeStridesStorage one{vector, DefaultStridesTag{}};
+  ExpectView(context, one.strides(), {1}, "A vector has unit stride.");
+
   const ShapeStridesStorage inline_metadata{Shape{2, 3, 4, 5},
                                             DefaultStridesTag{}};
   ExpectView(context, inline_metadata.strides(), {60, 20, 5, 1},

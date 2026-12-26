@@ -11,6 +11,13 @@ template <class Shape, class Strides>
 bool IsContiguousLayout(const Shape& shape, const Strides& strides) {
   if (shape.size() != strides.size()) return false;
   if (shape.size() == 0 || !shape[0]) return true;
+  // A reversed or strided last axis still admits an empty outer layout.
+  const auto last = shape.size() - 1;
+  if (shape[last] > 1 && strides[last] != 1) {
+    for (std::size_t i = 1; i < last; ++i)
+      if (!shape[i]) return true;
+    return false;
+  }
   std::size_t expected = 1;
   for (auto i = shape.size(); i-- > 0;) {
     const auto n = shape[i];
