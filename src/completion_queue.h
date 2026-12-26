@@ -25,8 +25,9 @@ class CompletionQueue {
  public:
   explicit CompletionQueue(Ops ops = Ops{}) : ops_(std::move(ops)) {}
 
-  void retire(Stream stream, const Resource& resource) {
-    lanes_[stream].open.push_back(resource);
+  template <class... Args>
+  void retire(Stream stream, Args&&... args) {
+    lanes_[stream].open.emplace_back(std::forward<Args>(args)...);
     pending_ = true;
   }
 
@@ -67,6 +68,7 @@ class CompletionQueue {
   template <class Validate>
   void collect_known(bool wait, bool force, Validate validate) {
     if (!wait && !force && !deferred_ && ++ticks_ % kPollInterval != 0) return;
+    if (!wait && !pending_) return;
     std::exception_ptr failure;
     // Preflight every affected lane before recording or querying any event.
     // A temporarily captured stream can be retried after capture ends.
@@ -113,6 +115,12 @@ class CompletionQueue {
           break;
         }
         reusable_.push_back(event);
+        // Recycle one buffer per lane without displacing a failed seal.
+        auto& resources = lane.sealed.front().resources;
+        if (lane.open.empty() && lane.open.capacity() < resources.capacity()) {
+          resources.clear();
+          lane.open.swap(resources);
+        }
         lane.sealed.pop_front();
       }
       // If a physical release prevented recording, first retire all prior

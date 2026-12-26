@@ -308,6 +308,12 @@ Reclaimer::~Reclaimer() {
 CleanupResult Reclaimer::drain() noexcept {
   Scope boundary(nullptr);
   const auto close = collect_handles(true);
+  const CleanupResult result{
+      close, static_cast<std::size_t>(close != runtime::kSuccess), 0};
+  // Both storage lists charge each published node. The last cache hit
+  // unlinks the queue before dropping its charge. Avoid both mutexes when
+  // there is no storage to detach, even after a failed handle close.
+  if (!pending_count_.load()) return result;
   ReclaimNode* batch;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -320,8 +326,7 @@ CleanupResult Reclaimer::drain() noexcept {
     blocks = std::exchange(ready_, nullptr);
     if (blocks) unlink();
   }
-  if (!batch && !blocks)
-    return {close, static_cast<std::size_t>(close != runtime::kSuccess), 0};
+  if (!batch && !blocks) return result;
   PhysicalPhase phase;
   PhysicalPhase::report(close, 0);
   for (auto* list : {batch, blocks}) {
