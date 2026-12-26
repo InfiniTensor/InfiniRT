@@ -72,7 +72,8 @@ void concurrent_reclamation() {
     entered.set_value();
     check(resume.wait_for(15s) == std::future_status::ready, "close stalled");
   });
-  entered.get_future().get();
+  check(entered.get_future().wait_for(5s) == std::future_status::ready,
+        "peer close did not start");
 
   std::atomic<int> freeing{0};
   std::promise<void> finish;
@@ -108,6 +109,52 @@ void concurrent_reclamation() {
   first.get();
   second.get();
   check(detail::SdkPhase{}.active, "close admission did not reopen");
+}
+
+// Observers may publish to the same reclaimer while a physical free on
+// another thread excludes SDK closes. Report the failed close just once.
+void concurrent_deferred_cleanup() {
+  struct Node : detail::HandleNode {
+    int pins = 0, closes = 0;
+    r::Error status = r::kSuccess;
+  };
+  Node nodes[4];
+  const auto failure = static_cast<r::Error>(1);
+  nodes[1].status = failure;
+  detail::Reclaimer reclaimer(Device{});
+  {
+    detail::PhysicalPhase freeing;
+    std::future<void> observers[4];
+    for (int i = 0; i < 4; ++i) {
+      observers[i] = std::async(std::launch::async, [&, i] {
+        auto& node = nodes[i];
+        node.close = [](detail::HandleNode* p) noexcept {
+          auto& item = *static_cast<Node*>(p);
+          ++item.closes;
+          return item.status;
+        };
+        detail::Reclaimer::Scope scope(&reclaimer);
+        auto pin = [](detail::HandleNode* p) noexcept {
+          ++static_cast<Node*>(p)->pins;
+        };
+        check(detail::Reclaimer::Scope::retire(&node, pin) == r::kSuccess,
+              "deferred close reported before collection");
+      });
+    }
+    for (auto& observer : observers) observer.get();
+    check(reclaimer.collect_handles(false) == r::kSuccess &&
+              reclaimer.has_handles(),
+          "poll lost deferred handles");
+    for (const auto& node : nodes)
+      check(node.pins == 1 && !node.closes, "premature close");
+  }
+  check(reclaimer.collect_handles(false) == failure,
+        "lost deferred close error");
+  check(!reclaimer.has_handles() &&
+            reclaimer.collect_handles(true) == r::kSuccess,
+        "retried a consumed handle");
+  for (const auto& node : nodes)
+    check(node.closes == 1, "deferred close count");
 }
 
 void deferred_handle_pin() {
@@ -884,6 +931,7 @@ int main(int argc, char** argv) {
     empty_handle();
     deferred_handle_pin();
     concurrent_reclamation();
+    concurrent_deferred_cleanup();
     destroy_in_callback();
     submissions({Device{}, nullptr, 1}, 1);
     return 0;
