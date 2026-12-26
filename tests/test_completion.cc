@@ -61,6 +61,55 @@ void failed(F operation) {
   throw std::runtime_error("expected backend error");
 }
 
+// Independent queues may close concurrently. Announcing a physical free
+// must stop new closes and wait for the last existing close on every thread.
+void concurrent_reclamation() {
+  std::promise<void> entered, release;
+  auto resume = release.get_future();
+  auto peer = std::async(std::launch::async, [&] {
+    detail::SdkPhase close;
+    check(close.active, "peer close not admitted");
+    entered.set_value();
+    check(resume.wait_for(15s) == std::future_status::ready, "close stalled");
+  });
+  entered.get_future().get();
+
+  std::atomic<int> freeing{0};
+  std::promise<void> finish;
+  auto gate = finish.get_future().share();
+  auto reclaim = [&] {
+    detail::PhysicalPhase phase;
+    detail::PhysicalPhase nested;
+    ++freeing;
+    check(gate.wait_for(15s) == std::future_status::ready, "free stalled");
+  };
+  std::future<void> first, second;
+  {
+    detail::SdkPhase last;
+    check(last.active, "independent close not admitted");
+    first = std::async(std::launch::async, reclaim);
+    second = std::async(std::launch::async, reclaim);
+    const auto limit = std::chrono::steady_clock::now() + 5s;
+    while (detail::SdkPhase{}.active) {
+      check(std::chrono::steady_clock::now() < limit, "free not announced");
+      std::this_thread::yield();
+    }
+    release.set_value();
+    peer.get();
+    check(!freeing.load(), "free overlapped an outstanding close");
+  }
+  const auto limit = std::chrono::steady_clock::now() + 5s;
+  while (freeing.load() != 2) {
+    check(std::chrono::steady_clock::now() < limit, "lost free wakeup");
+    std::this_thread::yield();
+  }
+  check(!detail::SdkPhase{}.active, "close admitted during free");
+  finish.set_value();
+  first.get();
+  second.get();
+  check(detail::SdkPhase{}.active, "close admission did not reopen");
+}
+
 void deferred_handle_pin() {
   struct Node : detail::HandleNode {
     int pins = 0;
@@ -834,6 +883,7 @@ int main(int argc, char** argv) {
       (argc == 2 && std::strcmp(argv[1], "--host") == 0)) {
     empty_handle();
     deferred_handle_pin();
+    concurrent_reclamation();
     destroy_in_callback();
     submissions({Device{}, nullptr, 1}, 1);
     return 0;
