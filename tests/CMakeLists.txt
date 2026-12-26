@@ -404,6 +404,8 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
             target_compile_definitions(test_stream_reuse PRIVATE INFINI_RT_TEST_CPU_FAULTS)
             add_infini_rt_test(test_event_dependencies test_event_dependencies.cc)
             set_target_properties(test_event_dependencies PROPERTIES ENABLE_EXPORTS ON)
+            add_infini_rt_test(test_pool_pressure test_pool_pressure.cc)
+            set_target_properties(test_pool_pressure PROPERTIES ENABLE_EXPORTS ON)
         endif()
         if(WITH_HYGON)
             set_target_properties(test_hygon_boundaries test_hygon_extensions
