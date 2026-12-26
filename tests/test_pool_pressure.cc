@@ -2,6 +2,7 @@
 // OnDemand spatial index, error classification, drain and shared leases.
 #include <infini/rt/multistream_memory_pool.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -136,6 +137,68 @@ void pinned_tails() {
   pool.trim();
   check(!pool.stats().fragments, "retained empty segment");
 }
+
+void split_boundary() {
+  check(setenv("INFINIRT_ON_DEMAND_SPLIT_BYTES", "4096", 1) == 0,
+        "cannot set split boundary");
+  {
+    MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::OnDemand});
+    auto large = pool.allocate_shared(root, nullptr);
+    auto* base = large.get();
+    large.reset();
+    auto small = pool.allocate_shared(unit - 1, nullptr);
+    check(small.get() != base && pool.stats().largest_free == root,
+          "small lease pinned an idle segment");
+    const auto start = sdk.attempts;
+    large = pool.allocate_shared(root - 1, nullptr);
+    check(large.get() == base && sdk.attempts == start,
+          "aligned boundary lost exact reuse");
+    small.reset();
+    large.reset();
+    pool.trim();
+    check(!sdk.used, "retained split classes");
+    auto warm = pool.allocate_shared(10 * unit, nullptr);
+    warm.reset();
+    auto next = pool.allocate_shared(12 * unit, nullptr);
+    check(sdk.last == 12 * unit, "growth crossed split boundary");
+  }
+  {
+    sdk.limit = root;
+    MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::OnDemand});
+    pool.release(pool.allocate(root, nullptr));
+    const auto start = sdk.attempts;
+    auto small = pool.allocate_shared(unit, nullptr);
+    check(sdk.attempts == start + 2 && sdk.used == unit,
+          "protected segment could not be evicted on pressure");
+  }
+  for (auto* value : {"", "0", "-1", "1k", "18446744073709551616"}) {
+    check(setenv("INFINIRT_ON_DEMAND_SPLIT_BYTES", value, 1) == 0,
+          "cannot set invalid split boundary");
+    try {
+      MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::OnDemand});
+      check(false, "accepted invalid split boundary");
+    } catch (const std::invalid_argument&) {
+    }
+  }
+  // An invalid OnDemand setting cannot affect other allocation policies.
+  for (auto reuse : {StreamReuse::LocalFirst, StreamReuse::AllowHandoff}) {
+    MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};
+    options.reuse = reuse;
+    MultiStreamMemoryPool pool(Device{}, options);
+    pool.release(pool.allocate(unit, nullptr));
+  }
+  {
+    MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::Direct});
+    pool.release(pool.allocate(unit, nullptr));
+  }
+  {
+    MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::Arena, root / 2});
+    pool.release(pool.allocate(unit, nullptr));
+  }
+  check(unsetenv("INFINIRT_ON_DEMAND_SPLIT_BYTES") == 0,
+        "cannot clear split boundary");
+}
+
 }  // namespace
 
 int main() {
@@ -144,4 +207,7 @@ int main() {
   sdk = {};
   pinned_tails();
   check(!sdk.used && sdk.frees == 2, "pinned segment leak");
+  sdk = {};
+  split_boundary();
+  check(!sdk.used, "protected segment leak");
 }
