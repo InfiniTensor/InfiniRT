@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <list>
 #include <map>
@@ -10,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "capture_scope.h"
@@ -30,6 +33,17 @@
 namespace infini::rt {
 namespace {
 using runtime::Stream;
+
+std::size_t SplitBoundary() {
+  const auto* value = std::getenv("INFINIRT_ON_DEMAND_SPLIT_BYTES");
+  if (!value) return 0;
+  const auto end = value + std::string_view(value).size();
+  std::size_t bytes = 0;
+  const auto parsed = std::from_chars(value, end, bytes);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || !bytes)
+    throw std::invalid_argument("invalid INFINIRT_ON_DEMAND_SPLIT_BYTES");
+  return bytes;
+}
 
 void RequireEager(Device device) {
   if (device.type() != Device::Type::kCpu && detail::managed_capture_active())
@@ -149,6 +163,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     if (plan->policy == MemoryPoolPolicy::OnDemand)
       segments.emplace(device_, backing->stream(), caps.async_allocation,
                        caps.last_error);
+    if (segments && options.reuse == StreamReuse::Automatic &&
+        detail::CanRecoverAllocation(device.type()))
+      split_boundary = SplitBoundary();
     general.keep_local = plan->keep_local;
     if (plan->capacity) {
       // The reservation has a single owner. Do not bury its release
@@ -492,6 +509,12 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       };
       auto* block = plan->small(bytes, lifetime) ? available(small) : nullptr;
       if (!block) block = available(general);
+      // A small live slice can pin a large segment across many drains.
+      // Keep whole segments reusable or evictable. A miss still follows
+      // the normal attributed OOM path, including its single exact retry.
+      if (size < split_boundary && block && block->size >= split_boundary &&
+          !block->before && !block->after)
+        block = nullptr;
       if (block) {
         // A single ready extent needs neither a service-stream fence nor
         // a dependency event. A composite claim can include pending lanes.
@@ -559,7 +582,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         validate(backing->stream());
         const auto growth = detail::PlanGrowth(device_, size, segment, layout);
         if (growth.reclaim_idle) drain();
-        segment = growth.bytes;
+        // Avoid a speculative tail that could pin a new large segment.
+        segment = split_boundary && growth.bytes >= split_boundary
+                      ? size
+                      : growth.bytes;
         try {
           data = segments->allocate(physical, segment, layout, true);
         } catch (const detail::Exhausted&) {
@@ -1137,6 +1163,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   const Device device_;
   const detail::PoolLayout layout;
   std::size_t page = 0;
+  std::size_t split_boundary = 0;
   std::optional<ServiceStream> backing;
   std::optional<detail::SegmentProvider> segments;
   detail::StreamDependencies dependencies;
