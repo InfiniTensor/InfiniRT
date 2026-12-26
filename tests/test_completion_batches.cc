@@ -49,6 +49,51 @@ void batched_cleanup() {
   check(destroyed == 3, "destroyed event retried");
 }
 
+void move_only_batches() {
+  struct Ops {
+    int& created;
+
+    bool& ready_now;
+
+    int create() { return ++created; }
+
+    void record(int, int) {}
+
+    bool ready(int) { return ready_now; }
+
+    void wait(int) {}
+
+    void destroy(int) {}
+  };
+
+  struct Owner {
+    int& released;
+
+    explicit Owner(int& count) : released(count) {}
+
+    ~Owner() { ++released; }
+  };
+  int created = 0, released = 0;
+  bool ready = false;
+  detail::CompletionQueue<int, int, std::unique_ptr<Owner>, Ops> queue(
+      Ops{created, ready});
+  for (int round = 0; round < 3; ++round) {
+    ready = false;
+    for (int size : {1, 16}) {
+      for (int i = 0; i < size; ++i)
+        queue.retire(1, std::make_unique<Owner>(released));
+      queue.collect(false, true);
+    }
+    check(released == round * 17, "pending batch released an owner");
+    ready = true;
+    queue.collect(false, true);
+    check(released == (round + 1) * 17 && created == 2 && queue.empty(),
+          "completed batch retained owners or lost reusable events");
+  }
+  queue.collect(true);
+  check(queue.drained() && released == 51, "drain released owners twice");
+}
+
 void deferred_checkpoint() {
   struct Permit {
     bool active = false;
@@ -137,6 +182,7 @@ void recover_marker(bool create_failure, int failures) {
 
 int main() {
   batched_cleanup();
+  move_only_batches();
   deferred_checkpoint();
   for (int failures : {1, 3, 32})
     for (bool create : {true, false}) recover_marker(create, failures);

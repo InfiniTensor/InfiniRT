@@ -7,6 +7,7 @@
 #include <deque>
 #include <optional>
 #include <thread>
+#include <utility>
 
 #include "capture_scope.h"
 #include "completion_queue.h"
@@ -277,24 +278,34 @@ struct CompletionQueue::State {
   }
   std::size_t count = 0, bytes = 0;
   struct Entry {
-    State& state;
+    State* state;
+
     Resources resources;
-    Entry(State& s, Resources&& r) : state(s), resources(std::move(r)) {
-      ++state.count;
-      state.bytes += resources.bytes_;
+
+    Entry(State& s, Resources&& r) noexcept
+        : state(&s), resources(std::move(r)) {
+      ++state->count;
+      state->bytes += resources.bytes_;
     }
+
+    // Growing the batch transfers the charge along with the owners.
+    Entry(Entry&& other) noexcept
+        : state(std::exchange(other.state, nullptr)),
+          resources(std::move(other.resources)) {}
+
     ~Entry() {
-      --state.count;
-      state.bytes -= resources.bytes_;
+      if (!state) return;
+      --state->count;
+      state->bytes -= resources.bytes_;
       // An external deleter can select another device. Restore the queue
       // backend before inspecting or destroying the next event.
-      detail::DeviceScope guard(state.ctx.device.type(),
-                                state.ctx.device.index());
+      detail::DeviceScope guard(state->ctx.device.type(),
+                                state->ctx.device.index());
       resources.owners_.clear();
     }
   };
-  detail::CompletionQueue<r::Stream, r::Event, std::shared_ptr<Entry>,
-                          detail::EventOps, BatchMarker>
+  detail::CompletionQueue<r::Stream, r::Event, Entry, detail::EventOps,
+                          BatchMarker>
       queue;
   struct Checkpoint {
     Completion completion;
@@ -350,7 +361,9 @@ struct CompletionQueue::State {
   }
 
   void scan(CollectionPass& pass, bool block) {
-    for (auto it = tracked.begin(); it != tracked.end();) {
+    auto keep = tracked.begin();
+    auto it = keep;
+    while (it != tracked.end()) {
       auto* checkpoint = it->completion.state_.get();
       bool confirmed = false;
       try {
@@ -361,25 +374,35 @@ struct CompletionQueue::State {
           // Seal a failed submission even behind a pending event. Otherwise
           // a FIFO wait may block on a marker placed after later work.
           if (!pass.force && !unrecorded && !pass.failure) break;
-          ++it;
-          continue;
+        } else {
+          if (checkpoint == unrecorded) unrecorded = nullptr;
+          confirmed = true;
+          Check(*result, "destroy completion event");
         }
-        if (checkpoint == unrecorded) unrecorded = nullptr;
-        confirmed = true;
-        Check(*result, "destroy completion event");
       } catch (...) {
         if (!pass.failure) pass.failure = std::current_exception();
-        if (!confirmed) {
-          ++it;
-          continue;
-        }
+      }
+      // A forced scan can finish many entries behind a busy observer.
+      // Compact survivors once, preserving their submission order.
+      if (!confirmed) {
+        if (keep != it) *keep = std::move(*it);
+        ++keep;
+        ++it;
+        continue;
       }
       // Even a destroy error consumes a confirmed event.
       --count;
       if (it->retirement) --retirements;
       bytes -= it->bytes;
-      it = tracked.erase(it);
+      if (it == tracked.begin()) {
+        tracked.pop_front();
+        keep = it = tracked.begin();
+      } else {
+        it->completion.release();
+        ++it;
+      }
     }
+    if (keep != it) tracked.erase(keep, it);
   }
 
   // Graph events and ordinary batches can precede each other and even
@@ -561,8 +584,7 @@ Completion CompletionQueue::submit_impl(Resources incoming,
     throw std::runtime_error(
         "checkpoint temporarily unavailable, retry submission");
   if (!track) {
-    s.queue.retire(s.ctx.stream,
-                   std::make_shared<State::Entry>(s, std::move(resources)));
+    s.queue.retire(s.ctx.stream, s, std::move(resources));
     work();
     return {};
   }
