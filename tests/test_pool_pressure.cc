@@ -137,6 +137,7 @@ void pinned_tails() {
   pool.trim();
   check(!pool.stats().fragments, "retained empty segment");
 }
+
 void split_boundary() {
   check(setenv("INFINIRT_ON_DEMAND_SPLIT_BYTES", "4096", 1) == 0,
         "cannot set split boundary");
@@ -179,9 +180,25 @@ void split_boundary() {
     } catch (const std::invalid_argument&) {
     }
   }
+  // An invalid OnDemand setting cannot affect other allocation policies.
+  for (auto reuse : {StreamReuse::LocalFirst, StreamReuse::AllowHandoff}) {
+    MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};
+    options.reuse = reuse;
+    MultiStreamMemoryPool pool(Device{}, options);
+    pool.release(pool.allocate(unit, nullptr));
+  }
+  {
+    MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::Direct});
+    pool.release(pool.allocate(unit, nullptr));
+  }
+  {
+    MultiStreamMemoryPool pool(Device{}, {MemoryPoolPolicy::Arena, root / 2});
+    pool.release(pool.allocate(unit, nullptr));
+  }
   check(unsetenv("INFINIRT_ON_DEMAND_SPLIT_BYTES") == 0,
         "cannot clear split boundary");
 }
+
 }  // namespace
 
 int main() {
