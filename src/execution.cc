@@ -160,10 +160,11 @@ Storage ExecutionContext::workspace(std::size_t bytes,
 }
 void ExecutionContext::wait(const Completion& producer) const {
   validate(*this);
-  auto state = producer.state_;
-  if (!state) throw std::logic_error("empty completion");
+  if (!producer.state_) throw std::logic_error("empty completion");
   if (detail::managed_capture_active())
     throw std::logic_error("external completion during capture");
+  if (producer.state_->succeeded.load(std::memory_order_acquire)) return;
+  auto state = producer.state_;
   // A CPU producer has already completed inline. A CPU consumer performs
   // the normal host wait. Never pass a managed event across backend types.
   if (device.type() == Type::kCpu || state->ctx.device.type() == Type::kCpu) {

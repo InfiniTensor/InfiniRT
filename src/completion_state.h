@@ -2,6 +2,7 @@
 
 #include <infini/rt/execution.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -45,6 +46,9 @@ struct Completion::State : detail::HandleNode,
   std::thread::id publishing;
   std::condition_variable finalized;
   std::optional<runtime::Error> cleanup = runtime::kSuccess;
+  // Eventless checkpoints are complete. An event-backed checkpoint can
+  // publish success only after the actual close, which may be deferred.
+  std::atomic<bool> succeeded{true};
   std::shared_ptr<detail::Reclaimer> reclaimer;
   std::shared_ptr<void> owner;
 };

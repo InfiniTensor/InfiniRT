@@ -28,9 +28,11 @@ struct EventOps {
   }
 
   bool ready(runtime::Event event) {
-    auto status = runtime::EventQuery(event);
-    if (runtime::IsEventNotReady(status)) return false;
-    Check(status, "query completion event");
+    const auto status = runtime::EventQuery(event);
+    if (status != runtime::kSuccess) {
+      if (runtime::IsEventNotReady(status)) return false;
+      Check(status, "query completion event");
+    }
     return true;
   }
 

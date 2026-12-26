@@ -125,6 +125,7 @@ void submissions(ExecutionContext ctx, int devices) {
     done.release();
     check(!done.valid() && copy.valid(), "release affected another handle");
     rejected([&] { done.wait(); });
+    rejected([&] { ctx.wait(done); });
     std::thread consumer([&] {
       const int prior = devices > 1 ? 1 : 0;
       DeviceGuard guard(ctx.device.type(), prior, true);
@@ -138,6 +139,10 @@ void submissions(ExecutionContext ctx, int devices) {
     check(token.expired() && copy.query() && copy.wait_for(0ns),
           "wait must retire the submitted owner");
     copy.wait();
+    ctx.wait(copy);
+    auto invalid = ctx;
+    invalid.generation = 0;
+    rejected([&] { invalid.wait(copy); });
 
     auto polled = queue.submit_async(tracked(token), [] {});
     if (!cpu)
@@ -411,6 +416,8 @@ void publication(ExecutionContext ctx) {
   check(r::published && !r::observing && token.expired(),
         "readiness unavailable inside SDK cleanup");
   failed([&] { copy.query(); });
+  failed([&] { copy.wait(); });
+  failed([&] { ctx.wait(copy); });
   failed([&] { queue.poll(); });
   queue.drain();
   check(r::events_destroyed == before + 1, "retried SDK destruction");

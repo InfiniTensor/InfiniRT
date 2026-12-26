@@ -39,7 +39,11 @@ void Completion::State::dispose_replay(State* state) noexcept {
     std::fputs("InfiniRT replay event destruction failed\n", stderr);
 }
 
-void Completion::State::prepare() { event = detail::EventOps{}.create(); }
+void Completion::State::prepare() {
+  event = detail::EventOps{}.create();
+  // No handle has escaped yet.
+  succeeded.store(false, std::memory_order_relaxed);
+}
 
 // Record on the original device even when the submission callback changed it.
 // Until this succeeds the queue owns the entry and no handle escapes.
@@ -124,7 +128,9 @@ r::Error Completion::State::destroy(detail::HandleNode* node) noexcept {
   auto& state = *static_cast<State*>(node);
   auto owner = std::move(state.keeper);
   auto status = r::EventDestroy(std::exchange(state.consumed, nullptr));
-  if (status != r::kSuccess) {
+  if (status == r::kSuccess) {
+    state.succeeded.store(true, std::memory_order_release);
+  } else {
     detail::ReportEventClose(state.ctx, status);
     std::lock_guard<std::mutex> lock(state.observer);
     state.cleanup = status;
@@ -133,8 +139,10 @@ r::Error Completion::State::destroy(detail::HandleNode* node) noexcept {
 }
 
 bool Completion::finish(bool block) const {
+  if (!state_) throw std::logic_error("empty completion");
+  if (state_->succeeded.load(std::memory_order_acquire)) return true;
+  // A user deleter can release this handle during observation.
   auto state = state_;
-  if (!state) throw std::logic_error("empty completion");
   auto result = state->finish(block);
   if (!result) return false;
   detail::Check(*result, "destroy completion event");
