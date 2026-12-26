@@ -1,4 +1,5 @@
 #include <infini/rt.h>
+#include <infini/rt/tensor.h>
 
 #include <array>
 #include <cstddef>
@@ -303,6 +304,22 @@ void TestValueAndDerivedViewAllocations(
                         0, "Transposing rank-2 metadata should stay inline.");
 }
 
+void TestCopyMetadataAllocations(infini::rt::test::TestContext* context) {
+  std::array<float, 24> data{};
+  const Device cpu{Device::Type::kCpu};
+  const TensorView src{data.data() + 4, {2, 3, 2}, DataType::kFloat32, cpu,
+                       {6, -2, 1}};
+  const TensorView dst{data.data() + 12, {2, 3, 2}, DataType::kFloat32, cpu,
+                       {6, 2, 1}};
+
+  infini::rt::Overlap result{};
+  ExpectAllocationCount(
+      context, CountAllocations([&] { result = overlap(dst, src); }), 0,
+      "Checking copy overlap should borrow existing view metadata.");
+  context->Expect(result == infini::rt::Overlap::No,
+                  "Adjacent ranges with a reversed axis should be disjoint.");
+}
+
 void TestDefaultMetadataAllocations(infini::rt::test::TestContext* context) {
   std::array<float, 32> data{};
   const Device cpu{Device::Type::kCpu};
@@ -362,6 +379,7 @@ int main() {
   TestConstructionAllocationMatrix(&context);
   TestValueAndDerivedViewAllocations(&context);
   TestDefaultMetadataAllocations(&context);
+  TestCopyMetadataAllocations(&context);
 
   return context.ExitCode();
 }

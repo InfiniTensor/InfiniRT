@@ -147,6 +147,25 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
   CHECK(r::Memcpy(result.data(), dense.data(), 64, r::kMemcpyDeviceToHost) ==
         r::kSuccess);
   for (int i = 0; i < 16; i++) CHECK(result[i] == 1 + i / 4 + 6 * (i % 4));
+  // Copy pairs across two groups, reversing the middle axis and preserving
+  // the gaps in the destination. A broadcast input repeats each group's pair.
+  auto pairs = Tensor::bind(x.storage(), 4 * sizeof(float),
+                            {{2, 3, 2}, f32, {12, -2, 1}});
+  auto padded = maker.empty({{2, 3, 4}, f32, {}});
+  auto middle = padded.narrow(2, 1, 2);
+  CHECK(r::Memcpy(padded.mutable_data(), data.data(), padded.nbytes(),
+                  r::kMemcpyHostToDevice) == r::kSuccess);
+  for (bool repeat : {false, true}) {
+    auto input = repeat ? pairs.narrow(1, 0, 1).broadcast_to({2, 3, 2}) : pairs;
+    middle.copy_from(input, s);
+    CHECK(r::Memcpy(data.data(), padded.data(), padded.nbytes(),
+                    r::kMemcpyDeviceToHost) == r::kSuccess);
+    for (int i = 0; i < 6; ++i) {
+      int first = 12 * (i / 3) + 4 - (repeat ? 0 : 2 * (i % 3));
+      CHECK(data[4 * i] == 4 * i && data[4 * i + 3] == 4 * i + 3);
+      CHECK(data[4 * i + 1] == first && data[4 * i + 2] == first + 1);
+    }
+  }
   auto reverse = rev.clone(&maker, s);
   CHECK(r::Memcpy(data.data(), reverse.data(), 96, r::kMemcpyDeviceToHost) ==
         r::kSuccess);
