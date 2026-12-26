@@ -425,8 +425,15 @@ Storage Storage::region(Size offset, Size n) const {
   return result;
 }
 
-Tensor::Tensor(Storage s, TensorView v)
-    : storage_(std::move(s)), view_(std::move(v)) {}
+// Only for validated bindings and derived views. Construct the descriptor
+// in place: moving an inline TensorView would copy its metadata again.
+template <class Shape, class Strides>
+Tensor::Tensor(Storage s, Size offset, DataType type, Shape&& dims,
+               Strides&& steps)
+    : storage_(std::move(s)),
+      view_(reinterpret_cast<void*>(address(storage_.data()) + offset),
+            std::forward<Shape>(dims), type, storage_.device(),
+            std::forward<Strides>(steps)) {}
 Tensor& Tensor::operator=(Tensor other) noexcept {
   // TensorView has immutable dtype. Prepare the complete replacement before
   // releasing the old owner, including for self-assignment and subviews.
@@ -457,8 +464,7 @@ Tensor Tensor::checked_bind(Storage s, Size offset, const Layout& l,
   if (info.elements && !aligned(p, width(l.dtype)))
     throw std::invalid_argument("misaligned data");
   s.access_ = access;
-  TensorView v(p, l.shape, l.dtype, s.device(), l.strides);
-  return Tensor(std::move(s), std::move(v));
+  return Tensor(std::move(s), offset, l.dtype, l.shape, l.strides);
 }
 Tensor Tensor::empty(Device d, Layout l, Allocator* a) {
   normalize(l);
@@ -501,15 +507,6 @@ Size Tensor::span_bytes() const {
   return extent * element_size();
 }
 
-// Only for transforms that preserve the validated set of addresses or
-// select a subset. No new overlap or out-of-bounds access can be introduced.
-Tensor Tensor::derive(TensorView::Shape dims, TensorView::Strides steps,
-                      Size offset) const {
-  auto* origin = reinterpret_cast<void*>(address(storage_.data()) + offset);
-  return Tensor(storage_, TensorView(origin, std::move(dims), dtype(), device(),
-                                     std::move(steps)));
-}
-
 Tensor Tensor::slice(Size axis, Size first, Size count, Size step) const {
   if (axis >= ndim()) throw std::out_of_range("invalid slice axis");
   TensorView::Shape dims(shape());
@@ -529,7 +526,7 @@ Tensor Tensor::slice(Size axis, Size first, Size count, Size step) const {
     auto delta = mul(mul(first, magnitude(s)), element_size());
     offset = s < 0 ? offset - delta : offset + delta;
   }
-  return derive(std::move(dims), std::move(steps), offset);
+  return Tensor(storage_, offset, dtype(), std::move(dims), std::move(steps));
 }
 
 Tensor Tensor::transpose(Size a, Size b) const {
@@ -538,7 +535,8 @@ Tensor Tensor::transpose(Size a, Size b) const {
   TensorView::Strides steps(strides());
   std::swap(dims[a], dims[b]);
   std::swap(steps[a], steps[b]);
-  return derive(std::move(dims), std::move(steps), byte_offset());
+  return Tensor(storage_, byte_offset(), dtype(), std::move(dims),
+                std::move(steps));
 }
 
 Tensor Tensor::permute(const std::vector<Size>& axes) const {
@@ -553,7 +551,8 @@ Tensor Tensor::permute(const std::vector<Size>& axes) const {
     dims[i] = shape()[a];
     steps[i] = strides()[a];
   }
-  return derive(std::move(dims), std::move(steps), byte_offset());
+  return Tensor(storage_, byte_offset(), dtype(), std::move(dims),
+                std::move(steps));
 }
 
 Tensor Tensor::squeeze(Size axis) const {
@@ -566,7 +565,8 @@ Tensor Tensor::squeeze(Size axis) const {
     dims.push_back(shape()[i]);
     steps.push_back(strides()[i]);
   }
-  return derive(std::move(dims), std::move(steps), byte_offset());
+  return Tensor(storage_, byte_offset(), dtype(), std::move(dims),
+                std::move(steps));
 }
 
 Tensor Tensor::unsqueeze(Size axis) const {
@@ -588,7 +588,8 @@ Tensor Tensor::unsqueeze(Size axis) const {
       steps.push_back(strides()[i]);
     }
   }
-  return derive(std::move(dims), std::move(steps), byte_offset());
+  return Tensor(storage_, byte_offset(), dtype(), std::move(dims),
+                std::move(steps));
 }
 
 Tensor Tensor::reshape_view(std::vector<Size> dims) const {
@@ -596,7 +597,12 @@ Tensor Tensor::reshape_view(std::vector<Size> dims) const {
   // A reshape may split a run but cannot cross a gap or transpose boundary.
   auto old = shape();
   auto step = strides();
-  TensorView::Strides result(dims.size(), 1);
+  // The reverse pass writes every stride, including across zero extents.
+  // Only allocate an owning vector when its buffer can be transferred.
+  constexpr auto capacity = tensor_view_detail::kInlineMetadataCapacity;
+  Stride local[capacity];
+  TensorView::Strides heap(dims.size() > capacity ? dims.size() : 0);
+  auto* result = dims.size() <= capacity ? local : heap.data();
   Size count = 1;
   for (Size j = dims.size(); j-- > 0;) {
     result[j] = static_cast<Stride>(count);
@@ -630,7 +636,13 @@ Tensor Tensor::reshape_view(std::vector<Size> dims) const {
       if (used != run) throw std::invalid_argument("reshape requires a copy");
     }
   }
-  return derive(TensorView::Shape(dims), std::move(result), byte_offset());
+  if (dims.size() <= capacity) {
+    return Tensor(storage_, byte_offset(), dtype(),
+                  TensorView::ShapeView{dims.data(), dims.size()},
+                  TensorView::StridesView{local, dims.size()});
+  }
+  return Tensor(storage_, byte_offset(), dtype(), TensorView::Shape(dims),
+                std::move(heap));
 }
 
 Tensor Tensor::broadcast_to(std::vector<Size> dims) const {
@@ -646,8 +658,8 @@ Tensor Tensor::broadcast_to(std::vector<Size> dims) const {
     Size bytes = element_size();
     for (auto n : dims) bytes = mul(bytes, n);
   }
-  auto result =
-      derive(TensorView::Shape(dims), std::move(steps), byte_offset());
+  auto result = Tensor(storage_, byte_offset(), dtype(), TensorView::Shape(dims),
+                       std::move(steps));
   result.storage_.access_ = Access::ReadOnly;
   return result;
 }

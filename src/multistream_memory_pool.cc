@@ -169,6 +169,10 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                       "initialize arena");
       auto add = [&](Region& region, std::byte* start, std::size_t bytes) {
         region.init(start, bytes);
+        // The CPU's null stream lives as long as the Arena. Keep one
+        // reference so returning its last slice need not erase and rebuild
+        // the lane on the next request, including variable-size misses.
+        if (device.type() == Device::Type::kCpu) retain(region, nullptr);
         publish(blocks.try_emplace(start, start, bytes, region).first->second);
       };
       if (device.type() != Device::Type::kCpu && !plan->small_bytes)
@@ -253,6 +257,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     for (unsigned i = 0; i < recent_count; ++i) {
       auto* b = recent[i];
       b->parked = false;
+      // A CPU Arena normally returns a ready range at retirement. Restore
+      // that state before any general selection, trim or observation.
+      if (plan->capacity && device_.type() == Device::Type::kCpu) drop(*b);
       publish(*b);
     }
     recent_count = 0;
@@ -427,7 +434,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     }
     std::unique_lock<std::mutex> lock(mutex);
     if (!slots && recent_count && ordinary && recent[0]->size == size &&
-        recent[0]->primary == stream) {
+        recent[0]->primary == stream &&
+        (!plan->capacity || lifetime == AllocationLifetime::Temporary)) {
       auto* b = recent[--recent_count];
       b->parked = false;
       activate(*b, shared, bytes, client);
@@ -727,6 +735,17 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     if (!parallel.load(std::memory_order_relaxed))
       usage.active_bytes -= block.size;
     --usage.active_allocations;
+    // A synchronous Arena with just a free suffix will choose this same
+    // prefix again for a temporary of equal rounded size. Defer coalescing
+    // until a miss. Keep the lane and both address nodes for a hit.
+    if (plan->capacity && device_.type() == Device::Type::kCpu &&
+        !plan->small_bytes && block.ptr == general.base && block.lane &&
+        !block.handoffs && block.readers.empty() &&
+        block.size + general.ready_bytes == plan->capacity) {
+      block.parked = true;
+      recent[recent_count++] = &block;
+      return requested;
+    }
     // With a single whole OnDemand segment there is no alternative fit
     // or neighbour. Defer indexing until a miss, trim or inspection.
     if (plan->policy == MemoryPoolPolicy::OnDemand && blocks.size() == 1 &&

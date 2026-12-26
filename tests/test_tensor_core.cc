@@ -127,6 +127,27 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
   reject([&] { broad.mutable_data(); });
   auto empty = x.narrow(0, 4, 0).reshape_view({0, 5});
   CHECK(!empty.numel() && !empty.span_bytes());
+  // A zero cuts off products to its left, never an overflowing suffix.
+  const auto max_dim = std::size_t(std::numeric_limits<std::ptrdiff_t>::max());
+  auto zero = empty.reshape_view({max_dim, 2, 0, 5});
+  CHECK(zero.strides() == (TensorView::Strides{0, 0, 5, 1}));
+  try {
+    (void)empty.reshape_view({0, 2, max_dim});
+    CHECK(false);
+  } catch (const std::length_error&) {
+  }
+  for (std::size_t rank : {8, 9}) {
+    std::vector<std::size_t> dims(rank, 1);
+    dims.front() = 4;
+    dims.back() = 6;
+    auto derived = rev.read_only().reshape_view(dims);
+    dims.back() = 0;
+    CHECK(derived.ndim() == rank && derived.shape().back() == 6);
+    CHECK(derived.storage().id() == x.storage().id() &&
+          derived.byte_offset() == 92 && derived.data() == rev.data());
+    CHECK(derived.strides().front() == -6 && derived.strides().back() == -1);
+    reject([&] { derived.mutable_data(); });
+  }
   auto scalar = Tensor::bind(x.storage(), 0, {{}, f32, {}});
   CHECK(scalar.unsqueeze(0).squeeze(0).ndim() == 0);
   auto high =

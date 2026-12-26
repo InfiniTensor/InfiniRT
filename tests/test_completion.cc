@@ -61,6 +61,102 @@ void failed(F operation) {
   throw std::runtime_error("expected backend error");
 }
 
+// Independent queues may close concurrently. Announcing a physical free
+// must stop new closes and wait for the last existing close on every thread.
+void concurrent_reclamation() {
+  std::promise<void> entered, release;
+  auto resume = release.get_future();
+  auto peer = std::async(std::launch::async, [&] {
+    detail::SdkPhase close;
+    check(close.active, "peer close not admitted");
+    entered.set_value();
+    check(resume.wait_for(15s) == std::future_status::ready, "close stalled");
+  });
+  check(entered.get_future().wait_for(5s) == std::future_status::ready,
+        "peer close did not start");
+
+  std::atomic<int> freeing{0};
+  std::promise<void> finish;
+  auto gate = finish.get_future().share();
+  auto reclaim = [&] {
+    detail::PhysicalPhase phase;
+    detail::PhysicalPhase nested;
+    ++freeing;
+    check(gate.wait_for(15s) == std::future_status::ready, "free stalled");
+  };
+  std::future<void> first, second;
+  {
+    detail::SdkPhase last;
+    check(last.active, "independent close not admitted");
+    first = std::async(std::launch::async, reclaim);
+    second = std::async(std::launch::async, reclaim);
+    const auto limit = std::chrono::steady_clock::now() + 5s;
+    while (detail::SdkPhase{}.active) {
+      check(std::chrono::steady_clock::now() < limit, "free not announced");
+      std::this_thread::yield();
+    }
+    release.set_value();
+    peer.get();
+    check(!freeing.load(), "free overlapped an outstanding close");
+  }
+  const auto limit = std::chrono::steady_clock::now() + 5s;
+  while (freeing.load() != 2) {
+    check(std::chrono::steady_clock::now() < limit, "lost free wakeup");
+    std::this_thread::yield();
+  }
+  check(!detail::SdkPhase{}.active, "close admitted during free");
+  finish.set_value();
+  first.get();
+  second.get();
+  check(detail::SdkPhase{}.active, "close admission did not reopen");
+}
+
+// Observers may publish to the same reclaimer while a physical free on
+// another thread excludes SDK closes. Report the failed close just once.
+void concurrent_deferred_cleanup() {
+  struct Node : detail::HandleNode {
+    int pins = 0, closes = 0;
+    r::Error status = r::kSuccess;
+  };
+  Node nodes[4];
+  const auto failure = static_cast<r::Error>(1);
+  nodes[1].status = failure;
+  detail::Reclaimer reclaimer(Device{});
+  {
+    detail::PhysicalPhase freeing;
+    std::future<void> observers[4];
+    for (int i = 0; i < 4; ++i) {
+      observers[i] = std::async(std::launch::async, [&, i] {
+        auto& node = nodes[i];
+        node.close = [](detail::HandleNode* p) noexcept {
+          auto& item = *static_cast<Node*>(p);
+          ++item.closes;
+          return item.status;
+        };
+        detail::Reclaimer::Scope scope(&reclaimer);
+        auto pin = [](detail::HandleNode* p) noexcept {
+          ++static_cast<Node*>(p)->pins;
+        };
+        check(detail::Reclaimer::Scope::retire(&node, pin) == r::kSuccess,
+              "deferred close reported before collection");
+      });
+    }
+    for (auto& observer : observers) observer.get();
+    check(reclaimer.collect_handles(false) == r::kSuccess &&
+              reclaimer.has_handles(),
+          "poll lost deferred handles");
+    for (const auto& node : nodes)
+      check(node.pins == 1 && !node.closes, "premature close");
+  }
+  check(reclaimer.collect_handles(false) == failure,
+        "lost deferred close error");
+  check(!reclaimer.has_handles() &&
+            reclaimer.collect_handles(true) == r::kSuccess,
+        "retried a consumed handle");
+  for (const auto& node : nodes)
+    check(node.closes == 1, "deferred close count");
+}
+
 void deferred_handle_pin() {
   struct Node : detail::HandleNode {
     int pins = 0;
@@ -834,6 +930,8 @@ int main(int argc, char** argv) {
       (argc == 2 && std::strcmp(argv[1], "--host") == 0)) {
     empty_handle();
     deferred_handle_pin();
+    concurrent_reclamation();
+    concurrent_deferred_cleanup();
     destroy_in_callback();
     submissions({Device{}, nullptr, 1}, 1);
     return 0;
