@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -242,6 +243,33 @@ void TestTensorViewRanks(infini::rt::test::TestContext* context) {
   }
 }
 
+void TestTensorViewContiguity(infini::rt::test::TestContext* context) {
+  const Device cpu{Device::Type::kCpu};
+  constexpr auto dtype = DataType::kFloat32;
+  constexpr auto max = std::numeric_limits<TensorView::Size>::max();
+
+  const TensorView odd{nullptr, {2, 1, 3}, dtype, cpu, {3, -1, 1}};
+  context->Expect(odd.IsContiguous(),
+                  "A singleton axis should ignore its negative stride.");
+  context->ExpectEqual(odd.strides(), TensorView::Strides{3, -1, 1},
+                       "Odd ranks should preserve all strides.");
+
+  const TensorView mismatch{nullptr, {0, 2}, dtype, cpu, {1}};
+  context->Expect(!mismatch.IsContiguous(),
+                  "A rank mismatch should take precedence over emptiness.");
+  const TensorView empty{nullptr, {2, 0, 3}, dtype, cpu, {3, 0, -1}};
+  context->Expect(empty.IsContiguous(),
+                  "An empty outer axis should override an invalid stride.");
+
+  const TensorView overflow{nullptr, {max, 2}, dtype, cpu, {2, 1}};
+  context->Expect(!overflow.IsContiguous(),
+                  "A nonempty stride product must fit in the size type.");
+  const TensorView empty_overflow{
+      nullptr, {2, 0, max, 2}, dtype, cpu, {0, 0, 2, 1}};
+  context->Expect(empty_overflow.IsContiguous(),
+                  "An empty outer axis should override product overflow.");
+}
+
 void TestTensorLikeValueAccessors(infini::rt::test::TestContext* context) {
   std::array<double, 6> data{};
   const VectorTensorLike tensor_like{data.data(),
@@ -444,6 +472,7 @@ int main() {
   TestDevice(&context);
   TestDataType(&context);
   TestTensorViewRanks(&context);
+  TestTensorViewContiguity(&context);
   TestTensorLikeValueAccessors(&context);
   TestTensorViewOperations(&context);
   TestTensorViewHeapRepresentations(&context);
