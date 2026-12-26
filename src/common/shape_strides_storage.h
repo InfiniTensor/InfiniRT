@@ -1,6 +1,7 @@
 #ifndef INFINI_RT_COMMON_SHAPE_STRIDES_STORAGE_H_
 #define INFINI_RT_COMMON_SHAPE_STRIDES_STORAGE_H_
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -270,22 +271,53 @@ class ShapeStridesStorage {
     }
   }
 
+  // Copy both arrays in one pass using fixed-size pairs and an odd tail.
+  void InitializeInline(const Size* shape, const Stride* strides,
+                        std::size_t rank) {
+    const auto size = NarrowSize(rank);
+    auto& out = storage_.inline_storage;
+    std::size_t i = 0;
+    for (; i + 1 < rank; i += 2) {
+      std::copy_n(shape + i, 2, out.shape + i);
+      std::copy_n(strides + i, 2, out.strides + i);
+    }
+    if (i < rank) {
+      out.shape[i] = shape[i];
+      out.strides[i] = strides[i];
+    }
+    shape_size_ = size;
+    strides_size_ = size;
+  }
+
   template <typename ShapeRange, typename StridesRange>
   void InitializeRanges(const ShapeRange& shape, const StridesRange& strides) {
     if constexpr (IsForwardRange<ShapeRange>::value &&
                   IsForwardRange<StridesRange>::value) {
       const std::size_t shape_size = RangeSize(shape);
       const std::size_t strides_size = RangeSize(strides);
-      Initialize(shape_size, strides_size,
-                 [&](Size* shape_destination, Stride* strides_destination) {
-                   CopyRange(shape, shape_destination);
-                   CopyRange(strides, strides_destination);
-                 });
+      if constexpr (std::is_same_v<RangeIterator<ShapeRange>, const Size*> &&
+                    std::is_same_v<RangeIterator<StridesRange>,
+                                   const Stride*>) {
+        if (shape_size == strides_size && shape_size <= inline_capacity) {
+          InitializeInline(std::begin(shape), std::begin(strides), shape_size);
+          return;
+        }
+      }
+      CopyRanges(shape, strides, shape_size, strides_size);
     } else {
       Shape owned_shape{std::begin(shape), std::end(shape)};
       Strides owned_strides{std::begin(strides), std::end(strides)};
       InitializeOwned(std::move(owned_shape), std::move(owned_strides));
     }
+  }
+
+  template <typename ShapeRange, typename StridesRange>
+  void CopyRanges(const ShapeRange& shape, const StridesRange& strides,
+                  std::size_t shape_size, std::size_t strides_size) {
+    Initialize(shape_size, strides_size, [&](Size* dims, Stride* steps) {
+      CopyRange(shape, dims);
+      CopyRange(strides, steps);
+    });
   }
 
   template <typename Writer>
@@ -312,13 +344,8 @@ class ShapeStridesStorage {
     const std::size_t shape_size = shape.size();
     const std::size_t strides_size = strides.size();
 
-    if (shape_size <= inline_capacity && strides_size <= inline_capacity) {
-      InitializeRanges(shape, strides);
-
-      return;
-    }
-
-    if (shape.capacity() > inline_capacity &&
+    if ((shape_size > inline_capacity || strides_size > inline_capacity) &&
+        shape.capacity() > inline_capacity &&
         strides.capacity() > inline_capacity) {
       const std::uint32_t narrowed_shape_size = NarrowSize(shape_size);
       const std::uint32_t narrowed_strides_size = NarrowSize(strides_size);
@@ -330,7 +357,7 @@ class ShapeStridesStorage {
       return;
     }
 
-    InitializeRanges(shape, strides);
+    CopyRanges(shape, strides, shape_size, strides_size);
   }
 
   void InitializeMixed(Shape&& shape, const Strides& strides) {
