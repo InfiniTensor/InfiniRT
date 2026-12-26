@@ -166,19 +166,22 @@ class ShapeStridesStorage {
       const std::size_t shape_bytes = CheckedMultiply(shape_size, sizeof(Size));
       const std::size_t strides_bytes =
           CheckedMultiply(strides_size, sizeof(Stride));
-      const std::size_t padding = alignof(Stride) - 1;
+      // operator new covers both alignments. Only reserve slack if some
+      // shape lengths can leave the next array misaligned.
+      constexpr bool aligned = sizeof(Size) % alignof(Stride) == 0;
+      constexpr std::size_t padding = aligned ? 0 : alignof(Stride) - 1;
       const std::size_t bytes =
           CheckedAdd(CheckedAdd(shape_bytes, padding), strides_bytes);
 
       RawAllocation allocation{::operator new(bytes)};
       void* stride_storage = static_cast<void*>(
           static_cast<unsigned char*>(allocation.get()) + shape_bytes);
-      std::size_t stride_space = bytes - shape_bytes;
-
-      const void* const aligned_stride_storage = std::align(
-          alignof(Stride), strides_bytes, stride_storage, stride_space);
-      if (aligned_stride_storage == nullptr) {
-        std::abort();
+      if constexpr (!aligned) {
+        std::size_t stride_space = bytes - shape_bytes;
+        if (!std::align(alignof(Stride), strides_bytes, stride_storage,
+                        stride_space)) {
+          std::abort();
+        }
       }
 
       shape_ = shape_size == 0 ? static_cast<Size*>(allocation.get())

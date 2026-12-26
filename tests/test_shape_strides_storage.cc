@@ -1,5 +1,6 @@
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <iterator>
 #include <sstream>
@@ -278,6 +279,30 @@ void TestIndependentViewLengths(TestContext* context) {
                        "Direct longer strides size should be preserved.");
 }
 
+void TestCombinedAlignment(TestContext* context) {
+  using Compact = infini::rt::detail::ShapeStridesStorage<
+      std::uint8_t, std::int64_t, 2>;
+  const std::array<std::uint8_t, 3> shape{2, 3, 4};
+  const std::array<std::int64_t, 3> strides{12, -4, 1};
+  const Compact mixed{shape, strides};
+  context->Expect(reinterpret_cast<std::uintptr_t>(mixed.strides_data()) %
+                          alignof(std::int64_t) ==
+                      0,
+                  "Odd byte shapes should preserve stride alignment.");
+  ExpectView(context, mixed.shape(), {2, 3, 4},
+             "Shape values should precede any padding.");
+  ExpectView(context, mixed.strides(), {12, -4, 1},
+             "Signed strides should survive alignment.");
+
+  const std::array<std::size_t, 5> dimensions{1, 2, 3, 4, 5};
+  const std::array<std::ptrdiff_t, 0> empty{};
+  const ShapeStridesStorage no_steps{dimensions, empty};
+  ExpectView(context, no_steps.shape(), {1, 2, 3, 4, 5},
+             "Empty strides should not truncate a heap shape.");
+  context->Expect(no_steps.strides().empty(),
+                  "A zero-length tail needs no extra storage.");
+}
+
 void TestInputRanges(TestContext* context) {
   std::istringstream shape_stream{"2 3 4 5 6"};
   std::istringstream strides_stream{"360 120 30 6 1"};
@@ -304,6 +329,7 @@ int main() {
   TestMixedOwnership(&context);
   TestDefaultStrides(&context);
   TestIndependentViewLengths(&context);
+  TestCombinedAlignment(&context);
   TestInputRanges(&context);
 
   return context.ExitCode();
