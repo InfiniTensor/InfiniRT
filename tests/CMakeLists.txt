@@ -402,6 +402,8 @@ if(INFINI_RT_TEST_HAS_RUNTIME_BACKEND)
         set_target_properties(test_completion test_stream_reuse PROPERTIES ENABLE_EXPORTS ON)
         if(WITH_CPU AND _gpu_backend_count EQUAL 0)
             target_compile_definitions(test_stream_reuse PRIVATE INFINI_RT_TEST_CPU_FAULTS)
+            add_infini_rt_test(test_event_dependencies test_event_dependencies.cc)
+            set_target_properties(test_event_dependencies PROPERTIES ENABLE_EXPORTS ON)
         endif()
         if(WITH_HYGON)
             set_target_properties(test_hygon_boundaries test_hygon_extensions
