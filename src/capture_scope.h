@@ -31,9 +31,7 @@ struct CaptureRetirements {
 
 inline thread_local CaptureRetirements* recording = nullptr;
 
-inline bool managed_capture_active() noexcept {
-  return recording != nullptr;
-}
+inline bool managed_capture_active() noexcept { return recording != nullptr; }
 
 class CaptureScope {
  public:

@@ -633,7 +633,9 @@ def _write_runtime_dispatch(source_path, source_root, devices):
             for device in _devices_for_function(event_query, devices, source_root)
             if re.search(
                 r"\bkEventNotReady\b",
-                _runtime_header_for_device(source_root, device).read_text(encoding="utf-8"),
+                _runtime_header_for_device(source_root, device).read_text(
+                    encoding="utf-8"
+                ),
             )
         )
         event_not_ready_dispatch = f"""

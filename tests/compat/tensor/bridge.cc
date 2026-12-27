@@ -1,6 +1,6 @@
-#include <infini/rt/tensor.h>
 #include <infini/rt/device_guard.h>
 #include <infini/rt/memory_manager.h>
+#include <infini/rt/tensor.h>
 
 #include <array>
 #include <cstdio>
