@@ -30,8 +30,8 @@ cmake --install build
 /path/to/infini-rt-prefix/lib
 ```
 
-On Linux, use the optional [worker affinity launcher](docs/worker-affinity.md)
-to assign physical CPU cores automatically to each accelerator worker.
+On Linux, [worker affinity](docs/worker-affinity.md) supports warmup-based
+selection for compute threads and a launcher for process-level placement.
 
 ## Build Options
 

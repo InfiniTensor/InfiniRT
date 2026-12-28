@@ -1,10 +1,105 @@
 # CPU affinity for Linux workers
 
-The Linux install includes `bin/infinirt-bind`, a Python 3 launcher that runs
-before the worker imports the framework or creates thread pools. Installing
-InfiniRT alone leaves the host's scheduling policy unchanged.
+Use `infini::rt::WorkerAffinity` for a persistent group of compute threads.
+It selects between inherited scheduling and disjoint CPU groups using
+existing warmup timings. The separate `bin/infinirt-bind` command places an
+entire worker process at launch. Its `auto` flag selects a topology layout
+without timing the workload. Use one mechanism per worker.
 
-## Enable once in the worker command
+## Select a policy during normal warmup
+
+Include `<infini/rt/worker_affinity.h>` and link `InfiniRT::infinirt`.
+Create one scope on the controller after worker initialization and before
+the comparable part of warmup. The application supplies the following data.
+
+- `workers` lists each dedicated compute thread's Linux TID and physical
+  slot. Record the TID inside the worker. Exclude control, I/O and collective
+  helper threads. Do not pass a process-local rank as a physical slot when
+  device visibility is remapped.
+- `slot_nodes` lists the NUMA node for every slot in host inventory order.
+  Use the device's PCI NUMA node when available and `-1` for unknown
+  locality. Include unoccupied slots so subsets and concurrent processes
+  get the same partition. Skip selection if the slot mapping is ambiguous.
+- `signature` is a nonempty stable workload identifier. Include the model
+  and software revisions, device identity, precision, shapes, batch size,
+  execution mode, and local concurrency. Use a new signature for a new
+  workload or when the external scheduler changes the allocation.
+- `warmup_count` is the number of comparable timing windows already in the
+  application. Exclude compilation, initial loading, lazy allocation and
+  other tuning. A window may be one operation or a batch of operations.
+
+```cpp
+#include <infini/rt/worker_affinity.h>
+
+using infini::rt::WorkerAffinity;
+
+// The engine owns the workers and the timing boundaries.
+WorkerAffinity placement(workers, slot_nodes, signature, warmup_count);
+for (std::size_t i = 0; i < warmup_count; ++i) {
+  const auto elapsed = engine.WarmupWindow();  // Completed work, in nanoseconds.
+  if (placement.state() == WorkerAffinity::State::kSampling) {
+    placement.Observe(elapsed);
+  }
+}
+placement.Finish();  // Cancel an incomplete trial before serving requests.
+engine.Serve();
+if (!placement.Restore()) {
+  engine.ReportAffinityChange();
+}
+```
+
+The scope never submits work, reads a clock, calls a device fence or
+modifies the device-selection path. Pass existing end-to-end timings as
+`std::chrono::nanoseconds`. Keep initialization and measurement comparable
+between the two policies. If the caller has no suitable timing boundaries,
+pass zero to allow only a cache hit. Do not extend warmup to fill the budget.
+Keep the scope alive through serving. No per-request calls are required.
+
+### Selection and reuse
+
+On a cache miss, fewer than eight windows leave scheduling unchanged.
+Otherwise, the first eight windows follow `ABBA BAAB`. A uses the initial
+CPU mask and B uses one hardware thread per allowed physical core, split by
+the host inventory. Each adjacent pair contributes the fraction of time
+saved relative to A. Select B only if all of these checks pass.
+
+- At least three pairs save at least 1% each.
+- Median saving is at least 2%.
+- After clipping each pair to ±10%, both orders have positive savings
+  and the average saving is at least 2%.
+- Total elapsed time is lower with B.
+
+These are noise filters for a short warmup, not a guarantee of improvement.
+Use comparable inputs and a common window length. A nonpositive observation
+or early `Finish()` cancels the trial without publishing a decision.
+
+Both decisions are cached in process memory, up to 128 entries. The key
+includes the signature, ordered worker slots, host NUMA inventory, allowed
+CPU mask and physical core layout. A new scope validates the workers and
+topology before reusing a decision. In-flight scopes keep their own result.
+Concurrent trials for the same key keep the first published cache entry.
+The cache has no disk files or cross-process dependencies.
+
+### Ownership and fallback
+
+Use the scope from one controller. Keep workers alive and quiescent during
+construction, policy transitions and teardown. Do not share a worker
+between scopes. Create the scope after any worker subprocess has started.
+After forking a multithreaded process, exec before using this API.
+
+The runtime only considers threads in the current process that share the
+controller's initial mask. It rejects the controller itself, duplicate
+threads or slots, out-of-range slots and hosts with too few physical cores.
+Unsupported systems, unavailable Linux topology, and affinity masks larger
+than the host `cpu_set_t` interface leave the scope unavailable.
+
+On a failed transition, the runtime tries to restore every mask it owns.
+It preserves masks changed by another scheduler. On a restoration failure,
+`state()` returns `kRestoreFailed` and `policy()` returns `kUnknown`. Call
+`Restore()` before destroying the worker pool to check the result and
+handle any external changes. The destructor also attempts cleanup.
+
+## Place a worker process at launch
 
 Put the install prefix's `bin` directory on `PATH`. Prefix the command for
 **each worker** with `infinirt-bind --`. Keep the original device selection
