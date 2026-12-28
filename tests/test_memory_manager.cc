@@ -47,6 +47,60 @@ struct Slot final : MemoryStrategy {
   }
 };
 
+// Pre-automatic callers passed 80 by value, including MemoryManager(d).
+void mixed_defaults(Device d, r::Stream stream) {
+  MemoryPoolOptions previous;
+  previous.free_percent = 80;
+  auto verify = [&](MemoryManager& manager, MultiStreamMemoryPool& pool) {
+    auto client = manager.bind(stream);
+    const auto before = pool.stats();
+    auto* p = client.allocate_raw(4096);
+    check(pool.stats().active_allocations == 1 &&
+          manager.stats().device_reserved_bytes ==
+              before.device_reserved_bytes);
+    client.release(p);
+    check(!pool.stats().active_allocations);
+  };
+  {
+    MultiStreamMemoryPool pool(d, {});
+    MemoryManager manager(d, previous);
+    verify(manager, pool);
+    auto conflict = [&](MemoryPoolOptions o) {
+      rejects<std::invalid_argument>([&] { MemoryManager bad(d, o); });
+    };
+    auto o = previous;
+    o.free_percent = 75;
+    conflict(o);
+    o = previous;
+    o.reserve_bytes = 1024;
+    conflict(o);
+    o = previous;
+    o.alignment_bytes = 512;
+    conflict(o);
+    o = previous;
+    o.device_budget_bytes = 65536;
+    conflict(o);
+    o = previous;
+    o.capacity_bytes = 65536;
+    conflict(o);
+  }
+  {
+    MemoryManager manager(d, previous);
+    MultiStreamMemoryPool pool(d, {});
+    verify(manager, pool);
+  }
+  {
+    MemoryManager manager(d);
+    MultiStreamMemoryPool pool(d, previous);
+    verify(manager, pool);
+  }
+  {
+    MemoryManager manager(d, {MemoryPoolPolicy::Arena, 65536});
+    rejects<std::invalid_argument>(
+        [&] { MultiStreamMemoryPool bad(d, previous); });
+  }
+}
+
 void isolation(Device d, r::Stream s, r::Stream other) {
   constexpr std::size_t n = 4096;
   MemoryPoolOptions options;
@@ -229,6 +283,7 @@ int main(int argc, char** argv) {
   // No explicit policy may depend on parsing implicit defaults.
   setenv("INFINIRT_MEMORY_POLICY", "invalid-default", 1);
 #endif
+  if (d.type() == Device::Type::kCpu) mixed_defaults(d, a);
   isolation(d, a, b);
   {
     MemoryManager bounded(d, {MemoryPoolPolicy::Arena, 65536});

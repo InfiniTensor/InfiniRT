@@ -57,6 +57,21 @@ class ArenaReservation {
            a.reuse == b.reuse;
   }
 
+  // Older callers passed 80 even when no options were specified. Accept that
+  // exact request when joining an automatic Arena, never when sizing a new
+  // reservation or overriding another explicit configuration.
+  static bool joins_automatic(const MemoryPoolOptions& existing,
+                              const MemoryPoolOptions& request) {
+    if (request.free_percent != 80 || request.alignment_bytes ||
+        request.device_budget_bytes ||
+        request.small_request_limit != MemoryPoolOptions{}.small_request_limit)
+      return false;
+    auto previous = MemoryPoolOptions{};
+    previous.free_percent = 80;
+    return compatible(existing, MemoryPoolOptions{}) &&
+           compatible(request, previous);
+  }
+
   std::shared_ptr<Budget> budget_;
   std::size_t bytes_ = 0;
   void* key_ = nullptr;
@@ -138,7 +153,8 @@ class ArenaReservation {
       if (auto existing = entry->second.pool.lock()) {
         const bool match =
             (compatible(o, MemoryPoolOptions{}) ||
-             compatible(entry->second.options, o)) &&
+             compatible(entry->second.options, o) ||
+             joins_automatic(entry->second.options, o)) &&
             (!o.alignment_bytes ||
              *o.alignment_bytes == existing->layout.alignment) &&
             (!o.device_budget_bytes || o.device_budget_bytes == budget->limit);

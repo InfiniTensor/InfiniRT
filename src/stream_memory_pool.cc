@@ -155,17 +155,13 @@ struct StreamMemoryPool::State : detail::ReclaimNode,
     }
   }
   std::byte* borrow_(std::size_t size, bool allow_retry) {
-    bool capture = detail::managed_capture_active();
-    if (query_capture_ && !capture) {
-      runtime::CaptureState status;
-      detail::Check(runtime::StreamGetCaptureState(stream_, &status),
-                    "query pool stream capture");
-      capture = status != runtime::CaptureState::Detached;
-    }
     try {
-      return arena_->borrow_(size, stream_, capture);
+      return arena_->borrow_(size, stream_, detail::managed_capture_active());
     } catch (const std::bad_alloc&) {
-      if (allow_retry && !capture) throw detail::Exhausted{};
+      if (allow_retry) {
+        check_growth_();  // Never reclaim or retry inside native capture.
+        throw detail::Exhausted{};
+      }
       throw;
     }
   }

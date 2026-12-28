@@ -32,6 +32,19 @@ using Policy = MemoryPoolPolicy;
   } while (false)
 
 void contracts() {
+  const auto automatic = MemoryPoolOptions{}.free_percent;
+  CHECK(detail::ArenaTarget(1000, 1000, automatic) == 900);
+  CHECK(detail::ArenaTarget(970, 1000, automatic) == 900);
+  CHECK(detail::ArenaTarget(800, 1000, automatic) == 760);
+  CHECK(detail::ArenaTarget(800, 1000, 80) == 640);
+  CHECK(detail::ArenaTarget(SIZE_MAX, SIZE_MAX, 100) == SIZE_MAX);
+  CHECK(detail::ArenaTarget(SIZE_MAX, SIZE_MAX, automatic) ==
+        SIZE_MAX / 10 * 9 + SIZE_MAX % 10 * 9 / 10);
+  try {
+    detail::ArenaTarget(1000, 1000, 101);
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
+  }
   detail::ActiveRanges live;
   CHECK(!live.insert(1024, 256).second);
   CHECK(!live.insert(1280, 256).second);
@@ -109,6 +122,12 @@ void lifecycle(Device d) {
     auto stats = peer.stats();
     if (pooled) {
       CHECK(stats.active_allocations == 3 && stats.requested_bytes == 1024);
+      MemoryPoolOptions previous;
+      previous.free_percent = 80;
+      MultiStreamMemoryPool joined(d, previous);
+      CHECK(joined.stats().active_allocations == 3 &&
+            joined.stats().device_reserved_bytes ==
+                stats.device_reserved_bytes);
     } else if (!host) {
       CHECK(!stats.capacity_bytes && !stats.device_reserved_bytes);
     }
