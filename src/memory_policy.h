@@ -13,6 +13,9 @@
 #include "stream_dependency.h"
 
 namespace infini::rt::detail {
+// A missing setting returns zero. An explicit value must be positive.
+std::size_t ConfiguredBytes(const char* name);
+
 // Read once before the first implicit allocation in this runtime.
 const MemoryPoolOptions& ConfiguredMemoryOptions();
 const MemoryPoolOptions& DefaultMemoryOptions(Device::Type type);

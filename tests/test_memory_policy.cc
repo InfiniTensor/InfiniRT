@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -452,6 +453,24 @@ int main(int argc, char** argv) {
     fragmentation(MemoryPoolPolicy::Arena);
     fragmentation(MemoryPoolPolicy::OnDemand);
     exercise({}, nullptr, nullptr);
+#ifndef _WIN32
+    // Only automatic OnDemand pools preserve whole segments. The rounded
+    // boundary itself remains an exact hit, even with a live small slice.
+    constexpr auto key = "INFINIRT_ON_DEMAND_SPLIT_BYTES";
+    check(setenv(key, "4096", 1) == 0);
+    for (auto reuse : {StreamReuse::Automatic, StreamReuse::LocalFirst}) {
+      MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};
+      options.reuse = reuse;
+      MultiStreamMemoryPool pool({}, options);
+      auto* large = pool.allocate(4096, nullptr);
+      pool.release(large);
+      auto small = pool.allocate_shared(1, nullptr);
+      check((small.get() != large) == (reuse == StreamReuse::Automatic));
+      if (reuse == StreamReuse::Automatic)
+        check(pool.allocate_shared(4095, nullptr).get() == large);
+    }
+    check(unsetenv(key) == 0);
+#endif
     return 0;
   }
   Device d(r::generated_detail::kDefaultDeviceType);
