@@ -101,6 +101,8 @@ struct Runtime<Device::Type::kAscend>
 
   static constexpr auto GetDevice = aclrtGetDevice;
 
+  static bool PciBusId(int device, char* id, int capacity);
+
   static auto GetDeviceCount(int* count) {
     assert(count != nullptr);
     const auto initialized = EnsureInitialized();
@@ -522,6 +524,7 @@ struct Runtime<Device::Type::kAscend>
   }
 
   struct OptionalApi {
+    Error (*LogicDeviceId)(std::int32_t, std::int32_t*) = nullptr;
     Error (*PeekAtLastError)(LastErrorLevel) = nullptr;
     Error (*GetLastError)(LastErrorLevel) = nullptr;
     Error (*PriorityRange)(std::int32_t*, std::int32_t*) = nullptr;
@@ -575,6 +578,7 @@ struct Runtime<Device::Type::kAscend>
             *fn = reinterpret_cast<Fn>(dlsym(lib, symbol));
           }
         };
+        load(&api->LogicDeviceId, "aclrtGetLogicDevIdByUserDevId");
         load(&api->PeekAtLastError, "aclrtPeekAtLastError");
         load(&api->GetLastError, "aclrtGetLastError");
         load(&api->PriorityRange, "aclrtDeviceGetStreamPriorityRange");

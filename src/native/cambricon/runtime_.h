@@ -43,6 +43,10 @@ struct Runtime<Device::Type::kCambricon>
 
   static constexpr auto SetDevice = cnrtSetDevice;
 
+  static bool PciBusId(int device, char* id, int capacity) {
+    return cnrtDeviceGetPCIBusId(id, capacity, device) == kSuccess;
+  }
+
   static constexpr auto GetDevice = cnrtGetDevice;
 
   static auto GetDeviceCount(int* count) {

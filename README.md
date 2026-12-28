@@ -30,8 +30,10 @@ cmake --install build
 /path/to/infini-rt-prefix/lib
 ```
 
-On Linux, [worker affinity](docs/worker-affinity.md) supports warmup-based
-selection for compute threads and a launcher for process-level placement.
+On Linux, [worker affinity](docs/worker-affinity.md) defaults to automatic
+CPU placement on the first successful accelerator `runtime::SetDevice` call
+per thread. Launch applications normally. Set `INFINIRT_CPU_AFFINITY=inherit`
+before startup to keep the scheduler's placement.
 
 ## Build Options
 

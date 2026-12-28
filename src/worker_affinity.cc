@@ -1,5 +1,7 @@
 #include <infini/rt/worker_affinity.h>
 
+#include "automatic_affinity.h"
+
 #if defined(__linux__)
 #include <dirent.h>
 #include <sched.h>
@@ -8,7 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -149,7 +154,97 @@ bool Matches(int tid, const cpu_set_t& mask) noexcept {
          CPU_EQUAL(&actual, &mask);
 }
 
+// Resolve the selected PCI function through the SDK, then include hidden
+// peers in the same PCI vendor/class so separate jobs agree on slot numbers.
+bool Plan(int device, detail::PciBusQuery query, const std::string& inventory,
+          const cpu_set_t& original, cpu_set_t& target) {
+  char id[32]{};
+  if (!query(device, id, sizeof(id))) return false;
+  unsigned domain, bus, dev, fn;
+  char extra;
+  if (std::sscanf(id, "%8x:%2x:%2x.%1x%c", &domain, &bus, &dev, &fn, &extra) !=
+          4 ||
+      domain > 0xffff || dev > 31 || fn > 7)
+    return false;
+  std::snprintf(id, sizeof(id), "%04x:%02x:%02x.%x", domain, bus, dev, fn);
+  const auto kind = [&](const std::string& path) {
+    std::string vendor, code;
+    if (!(std::ifstream(path + "/vendor") >> vendor) ||
+        !(std::ifstream(path + "/class") >> code))
+      return std::string{};
+    return vendor + "/" + code;
+  };
+  const auto selected = kind(inventory + "/" + id);
+  if (selected.empty()) return false;
+  std::unique_ptr<DIR, int (*)(DIR*)> dir(opendir(inventory.c_str()), closedir);
+  if (!dir) return false;
+  std::map<std::string, int> devices;
+  while (auto* entry = readdir(dir.get())) {
+    if (entry->d_name[0] == '.') continue;
+    const auto path = inventory + "/" + entry->d_name;
+    if (kind(path) != selected) continue;
+    int node = -1;
+    if (!(std::ifstream(path + "/numa_node") >> node)) node = -1;
+    devices.emplace(entry->d_name, node);
+  }
+  const auto current = devices.find(id);
+  if (current == devices.end()) return false;
+  std::vector<int> slots, cpus;
+  for (const auto& slot : devices) slots.push_back(slot.second);
+  for (int i = 0; i < CPU_SETSIZE; ++i)
+    if (CPU_ISSET(i, &original)) cpus.push_back(i);
+  const auto masks = Partition(PhysicalCores(cpus), slots);
+  if (masks.empty()) return false;
+  target = masks[std::distance(devices.begin(), current)];
+  return true;
+}
+
+struct Placement {
+  static constexpr int kNew = -1;
+  static constexpr int kInherit = -2;
+  int device = kNew;
+  cpu_set_t original{};
+  cpu_set_t target{};
+
+  void Select(int index, detail::PciBusQuery query, const char* inventory) {
+    if (device != kNew) {
+      // A thread serving multiple devices should not bounce between nodes.
+      device = kInherit;
+      if (Matches(0, target)) sched_setaffinity(0, sizeof(original), &original);
+      return;
+    }
+    device = kInherit;
+    const char* policy = std::getenv("INFINIRT_CPU_AFFINITY");
+    if (policy && std::strcmp(policy, "auto") != 0) return;
+    const auto online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online <= 0 || sched_getaffinity(0, sizeof(original), &original) ||
+        CPU_COUNT(&original) < online ||
+        !Plan(index, query, inventory, original, target) ||
+        !Matches(0, original) || sched_setaffinity(0, sizeof(target), &target))
+      return;
+    if (Matches(0, target)) {
+      device = index;
+    } else {
+      sched_setaffinity(0, sizeof(original), &original);
+    }
+  }
+};
+
 }  // namespace
+
+void detail::OnDeviceSelected(int device, PciBusQuery query,
+                              const char* inventory) noexcept {
+  static thread_local Placement placement;
+  if (placement.device == device || placement.device == Placement::kInherit)
+    return;
+  const int saved = errno;
+  try {
+    placement.Select(device, query, inventory);
+  } catch (...) {
+    // Placement is optional even when topology discovery runs out of memory.
+  }
+  errno = saved;
+}
 
 struct WorkerAffinity::Impl {
   struct Worker {

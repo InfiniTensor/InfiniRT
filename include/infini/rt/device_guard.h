@@ -35,7 +35,8 @@ class DeviceGuard {
       return;
     }
     set_runtime_device_type(target_type);
-    const auto status = runtime::SetDevice(target_index);
+    const auto status =
+        runtime::generated_detail::NativeSetDevice(target_index);
     active_ = status == runtime::kSuccess;
     warn(status, "select target device");
     if (!active_) restore();
@@ -72,7 +73,8 @@ class DeviceGuard {
     restored_ = true;
     set_runtime_device_type(previous_type_);
     if (restore_index_)
-      warn(runtime::SetDevice(previous_index_), "restore previous device");
+      warn(runtime::generated_detail::NativeSetDevice(previous_index_),
+           "restore previous device");
   }
 
   Device::Type previous_type_;

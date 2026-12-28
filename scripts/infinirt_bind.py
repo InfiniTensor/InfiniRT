@@ -269,6 +269,8 @@ def main(argv=None):
             parser.error(str(exc))
     if args.verbose or "reason" in plan:
         print(json.dumps(plan), file=sys.stderr, flush=True)
+    # Preserve an explicit launcher choice, including an inherited mask.
+    os.environ["INFINIRT_CPU_AFFINITY"] = "inherit"
     os.execvp(command[0], command)
 
 

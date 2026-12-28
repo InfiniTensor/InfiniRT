@@ -1,10 +1,50 @@
 # CPU affinity for Linux workers
 
-Use `infini::rt::WorkerAffinity` for a persistent group of compute threads.
-It selects between inherited scheduling and disjoint CPU groups using
-existing warmup timings. The separate `bin/infinirt-bind` command places an
-entire worker process at launch. Its `auto` flag selects a topology layout
-without timing the workload. Use one mechanism per worker.
+## Default placement
+
+Launch the application normally. On Linux the first successful call to
+`infini::rt::runtime::SetDevice` for an accelerator tries to bind the calling
+thread to a group of physical CPU cores. No launcher, rank environment,
+benchmark or extra warmup is required. Set the policy before starting the
+process. Each thread makes a single placement decision.
+
+| `INFINIRT_CPU_AFFINITY` | Runtime behavior |
+| --- | --- |
+| Unset or `auto` | Use the selected device's PCI address and Linux CPU topology. |
+| `inherit` or `off` | Preserve the scheduler's mask and skip discovery. |
+| Any other value | Leave the thread unchanged. |
+
+The runtime asks the backend for the PCI address of the selected visible
+ordinal. NVIDIA, Hygon, MetaX and Cambricon use the SDK's PCI query. Ascend
+translates the user device ID to a logical ID before querying the driver
+HAL. Visibility remapping stays with the driver. The host inventory includes
+hidden devices of the same PCI vendor and class in PCI address order.
+Partitioning uses one hardware thread per physical core and balances slots
+by NUMA capacity, favoring local cores where possible. Separate jobs need
+the same host inventory and distinct devices for disjoint placement.
+
+- A restricted CPU mask, missing PCI information, insufficient cores,
+  unsupported systems and failed affinity calls leave placement to the
+  scheduler. Placement never changes the device operation's return status.
+- A failed device selection leaves the first placement attempt available.
+  Selecting the same device again does no additional topology or timing
+  work. On an explicit switch to another accelerator the runtime tries to
+  restore the initial mask if it still owns the current one, then stops
+  binding this thread. Temporary `DeviceGuard` scopes and internal context
+  recovery bypass placement.
+- CPU selection, loading the library, querying a device and direct vendor
+  calls do not initiate placement. Applications using only an implicit
+  default device can select it explicitly once from each compute thread.
+- Existing sibling threads keep their masks. New Linux threads inherit the
+  creator's mask. For a multi-device thread pool, create the workers from
+  an unrestricted controller before they select their devices. Use
+  `inherit` for externally managed placement or for the explicit warmup
+  API below.
+
+For example, compare a normal invocation with
+`INFINIRT_CPU_AFFINITY=inherit ./application` using the same device
+visibility and workload. Inspect the worker's `Cpus_allowed_list` in
+`/proc/<pid>/task/<tid>/status` after device selection.
 
 ## Select a policy during normal warmup
 
@@ -99,7 +139,12 @@ It preserves masks changed by another scheduler. On a restoration failure,
 `Restore()` before destroying the worker pool to check the result and
 handle any external changes. The destructor also attempts cleanup.
 
-## Place a worker process at launch
+## Optional placement before process startup
+
+Use the separate launcher only when placement is needed before application
+initialization. It sets `INFINIRT_CPU_AFFINITY=inherit` for the child,
+including when `--policy inherit` is requested. This keeps the launcher's
+decision in effect when the worker selects a device.
 
 Put the install prefix's `bin` directory on `PATH`. Prefix the command for
 **each worker** with `infinirt-bind --`. Keep the original device selection
@@ -122,7 +167,7 @@ worker environment before invoking the prefix. Leave the supervisor unbound.
 The prefix preserves arguments, PID, device visibility, thread counts and
 memory policy. Use `--verbose` to log a single placement record to stderr.
 
-## How placement works
+### How the launcher places workers
 
 1. Read the process's Linux CPU affinity and NUMA topology. Keep one allowed
    hardware thread per physical core.
@@ -142,7 +187,7 @@ the same host inventory, permitted CPU mask and policy across jobs, and
 distinct physical devices. An external scheduler still owns reservations.
 A worker or a threaded library can change its affinity after startup.
 
-## Device numbering
+### Launcher device numbering
 
 The launcher recognizes the `*_VISIBLE_DEVICES` variables of CUDA, HIP, ROCR,
 MACA, ASCEND_RT, ASCEND, CNRT, CN, MLU and CAMBRICON. Set only the variables
@@ -164,7 +209,7 @@ When no list is set, local ranks index the host inventory.
   renumbers every assigned device to zero needs a host mapping from the
   scheduler to separate jobs.
 
-## Controls and fallback
+### Launcher controls and fallback
 
 | Policy | Behavior |
 | --- | --- |

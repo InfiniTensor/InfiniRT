@@ -265,6 +265,9 @@ using DefaultErrorRuntime = Runtime<{default_device_type}>;
 
 inline constexpr Device::Type kDefaultDeviceType = {default_device_type};
 
+// Temporary resource guards must not trigger worker placement.
+DefaultErrorRuntime::Error NativeSetDevice(int device);
+
 }}  // namespace generated_detail
 
 using Error = typename generated_detail::DefaultErrorRuntime::Error;
@@ -535,6 +538,8 @@ def _write_runtime_dispatch_function(function, devices):
     # Device malloc/free enter the shared allocator. The private dispatch
     # endpoints below are reserved for physical allocations and Direct.
     signature = function.signature()
+    if function.name == "SetDevice":
+        signature = signature.replace("SetDevice", "generated_detail::NativeSetDevice")
     if function.name in {"Malloc", "MallocAsync", "Free", "FreeAsync"}:
         signature = signature.replace(function.name, "Native" + function.name, 1)
     return f"""{signature} {{

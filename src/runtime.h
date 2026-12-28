@@ -40,6 +40,9 @@ struct Runtime;
 /// Every Runtime must provide `static constexpr Device::Type kDeviceType`.
 template <typename Derived>
 struct RuntimeBase {
+  // Resolve an ordinal in this process's device namespace, including remaps.
+  static bool PciBusId(int, char*, int) { return false; }
+
   // Managed operations opt in only to guarantees supplied by the backend.
   // Query support alone does not promise visibility on a different stream.
   static constexpr bool SupportsStreamQuery() { return false; }
