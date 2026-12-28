@@ -115,10 +115,10 @@ class Tensor {
   void require(Access) const;
 
  private:
-  Tensor(Storage, TensorView);
+  template <class Shape, class Strides>
+  Tensor(Storage, std::size_t, DataType, Shape&&, Strides&&);
   static Tensor checked_bind(Storage, std::size_t, const Layout&,
                              const LayoutInfo&, Access);
-  Tensor derive(TensorView::Shape, TensorView::Strides, std::size_t) const;
   Storage storage_;
   TensorView view_;
 };

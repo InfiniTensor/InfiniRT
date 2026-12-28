@@ -120,6 +120,27 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
   reject([&] { broad.mutable_data(); });
   auto empty = x.narrow(0, 4, 0).reshape_view({0, 5});
   CHECK(!empty.numel() && !empty.span_bytes());
+  // A zero cuts off products to its left, never an overflowing suffix.
+  const auto max_dim = std::size_t(std::numeric_limits<std::ptrdiff_t>::max());
+  auto zero = empty.reshape_view({max_dim, 2, 0, 5});
+  CHECK(zero.strides() == (TensorView::Strides{0, 0, 5, 1}));
+  try {
+    (void)empty.reshape_view({0, 2, max_dim});
+    CHECK(false);
+  } catch (const std::length_error&) {
+  }
+  for (std::size_t rank : {8, 9}) {
+    std::vector<std::size_t> dims(rank, 1);
+    dims.front() = 4;
+    dims.back() = 6;
+    auto derived = rev.read_only().reshape_view(dims);
+    dims.back() = 0;
+    CHECK(derived.ndim() == rank && derived.shape().back() == 6);
+    CHECK(derived.storage().id() == x.storage().id() &&
+          derived.byte_offset() == 92 && derived.data() == rev.data());
+    CHECK(derived.strides().front() == -6 && derived.strides().back() == -1);
+    reject([&] { derived.mutable_data(); });
+  }
   auto scalar = Tensor::bind(x.storage(), 0, {{}, f32, {}});
   CHECK(scalar.unsqueeze(0).squeeze(0).ndim() == 0);
   auto high =
@@ -140,6 +161,25 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
   CHECK(r::Memcpy(result.data(), dense.data(), 64, r::kMemcpyDeviceToHost) ==
         r::kSuccess);
   for (int i = 0; i < 16; i++) CHECK(result[i] == 1 + i / 4 + 6 * (i % 4));
+  // Copy pairs across two groups, reversing the middle axis and preserving
+  // the gaps in the destination. A broadcast input repeats each group's pair.
+  auto pairs = Tensor::bind(x.storage(), 4 * sizeof(float),
+                            {{2, 3, 2}, f32, {12, -2, 1}});
+  auto padded = maker.empty({{2, 3, 4}, f32, {}});
+  auto middle = padded.narrow(2, 1, 2);
+  CHECK(r::Memcpy(padded.mutable_data(), data.data(), padded.nbytes(),
+                  r::kMemcpyHostToDevice) == r::kSuccess);
+  for (bool repeat : {false, true}) {
+    auto input = repeat ? pairs.narrow(1, 0, 1).broadcast_to({2, 3, 2}) : pairs;
+    middle.copy_from(input, s);
+    CHECK(r::Memcpy(data.data(), padded.data(), padded.nbytes(),
+                    r::kMemcpyDeviceToHost) == r::kSuccess);
+    for (int i = 0; i < 6; ++i) {
+      int first = 12 * (i / 3) + 4 - (repeat ? 0 : 2 * (i % 3));
+      CHECK(data[4 * i] == 4 * i && data[4 * i + 3] == 4 * i + 3);
+      CHECK(data[4 * i + 1] == first && data[4 * i + 2] == first + 1);
+    }
+  }
   auto reverse = rev.clone(&maker, s);
   CHECK(r::Memcpy(data.data(), reverse.data(), 96, r::kMemcpyDeviceToHost) ==
         r::kSuccess);
