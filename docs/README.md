@@ -17,7 +17,7 @@ Start with these pages:
   consumer.
 - [Build and Test](build.md): CMake options for CPU, NVIDIA, and other
   backends.
-- [Worker CPU affinity](worker-affinity.md) covers automatic Linux worker placement.
+- [Worker CPU affinity](worker-affinity.md) covers runtime selection and process-level placement.
 - [Runtime API](api/runtime.md): the runtime namespace and backend dispatch
   model.
 - [Core Types](api/core-types.md): `Device`, `DataType`, and `TensorView`.

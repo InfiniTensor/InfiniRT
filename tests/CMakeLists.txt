@@ -107,6 +107,10 @@ add_test(NAME test_generate_public_headers
 add_test(NAME test_worker_affinity
          COMMAND ${Python_EXECUTABLE} -B
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_worker_affinity.py)
+find_package(Threads REQUIRED)
+add_infini_rt_test(test_worker_affinity_native test_worker_affinity.cc)
+target_link_libraries(test_worker_affinity_native PRIVATE Threads::Threads)
+set_tests_properties(test_worker_affinity_native PROPERTIES SKIP_RETURN_CODE 77)
 add_infini_rt_test(test_core test_core.cc)
 add_infini_rt_device_test(test_device_guard test_device_guard.cc)
 add_infini_rt_test(test_small_vector test_small_vector.cc)
