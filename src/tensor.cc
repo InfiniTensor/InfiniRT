@@ -678,7 +678,8 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
                runtime::Stream device_stream = nullptr) {
   auto dims = src.shape();
   auto a = dst.strides(), b = src.strides();
-  const auto [rank, run] = copy_layout::suffix(src.view(), src.view(), dst.view());
+  const auto [rank, run] =
+      copy_layout::suffix(src.view(), src.view(), dst.view());
   auto* out = static_cast<std::byte*>(dst.mutable_data());
   auto* in = static_cast<const std::byte*>(src.data());
   auto width = Stride(src.element_size());
@@ -724,11 +725,10 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
     }
     if constexpr (pitched) {
       if (batch) {
-        detail::Check(
-            copy_layout::submit_rows<Native>(device_stream, out + x * width,
-                                             a[inner] * width, in + y * width,
-                                             b[inner] * width, bytes, rows),
-            "tensor device copy");
+        detail::Check(copy_layout::submit_rows<Native>(
+                          device_stream, out + x * width, a[inner] * width,
+                          in + y * width, b[inner] * width, bytes, rows),
+                      "tensor device copy");
         continue;
       }
     }

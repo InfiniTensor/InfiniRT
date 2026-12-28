@@ -19,10 +19,9 @@ inline Suffix suffix(const TensorView& extent, const TensorView& src,
   std::size_t run = 1;
   while (rank) {
     const auto i = rank - 1;
-    if (extent.size(i) != 1 &&
-        (i < pad || src.size(i - pad) == 1 ||
-         src.stride(i - pad) != std::ptrdiff_t(run) ||
-         dst.stride(i) != std::ptrdiff_t(run)))
+    if (extent.size(i) != 1 && (i < pad || src.size(i - pad) == 1 ||
+                                src.stride(i - pad) != std::ptrdiff_t(run) ||
+                                dst.stride(i) != std::ptrdiff_t(run)))
       break;
     run *= extent.size(i);
     --rank;
@@ -44,9 +43,10 @@ inline bool pitchable(std::size_t rows, std::size_t run, std::size_t width,
 // Submit one validated region on a borrowed stream. The caller owns
 // ordering, endpoint lifetimes and completion, including on errors.
 template <class Native = runtime::generated_detail::DefaultErrorRuntime>
-inline auto submit_rows(runtime::Stream stream, void* dst, std::size_t dst_pitch,
-                        const void* src, std::size_t src_pitch,
-                        std::size_t bytes, std::size_t rows) {
+inline auto submit_rows(runtime::Stream stream, void* dst,
+                        std::size_t dst_pitch, const void* src,
+                        std::size_t src_pitch, std::size_t bytes,
+                        std::size_t rows) {
   return Native::Memcpy2DAsync(dst, dst_pitch, src, src_pitch, bytes, rows,
                                Native::kMemcpyDeviceToDevice, stream);
 }
