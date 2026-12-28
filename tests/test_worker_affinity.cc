@@ -94,7 +94,18 @@ void TestAutomatic(TestContext& test, std::array<cpu_set_t, 2>& bound) {
       test.Expect(!queries && Same(original, Mask(0)), "Opt-out ignored.");
     }).join();
   }
+  // Initializing device zero on the controller must not constrain children.
   unsetenv("INFINIRT_CPU_AFFINITY");
+  OnDeviceSelected(0, Query, root);
+  test.Expect(!queries && Same(original, Mask(0)),
+              "Default placement changed.");
+  for (int index : {0, 1}) {
+    std::thread([&] {
+      OnDeviceSelected(index, Query, root);
+      test.Expect(!queries && Same(original, Mask(0)), "Child mask changed.");
+    }).join();
+  }
+  setenv("INFINIRT_CPU_AFFINITY", "auto", 1);
   std::thread([&] {
     OnDeviceSelected(99, Query, root);
     test.Expect(Same(original, Mask(0)), "Failed discovery changed affinity.");
@@ -125,7 +136,6 @@ void TestAutomatic(TestContext& test, std::array<cpu_set_t, 2>& bound) {
       OnDeviceSelected(index, Query, root);
       test.Expect(Same(original, Mask(0)), "Multi-device thread stayed bound.");
     }).join();
-    setenv("INFINIRT_CPU_AFFINITY", "auto", 1);
   }
   if (!Same(bound[0], original) || !Same(bound[1], original)) {
     cpu_set_t overlap;
@@ -139,6 +149,46 @@ void TestAutomatic(TestContext& test, std::array<cpu_set_t, 2>& bound) {
       OnDeviceSelected(1, Query, root);
       test.Expect(Same(narrow, Mask(0)), "External placement was overwritten.");
     }).join();
+  }
+  // Exercise real thread masks even in a container with a restricted cpuset.
+  std::vector<int> cpus;
+  for (int i = 0; i < CPU_SETSIZE && cpus.size() < 8; ++i)
+    if (CPU_ISSET(i, &original)) cpus.push_back(i);
+  if (cpus.size() >= 2) {
+    const auto cpu_root = fs::path(root) / "cpus";
+    cpu_set_t all{}, local{};
+    std::string online;
+    const auto count = cpus.size() / 2;
+    for (std::size_t i = 0; i < 2 * count; ++i) {
+      const int cpu = cpus[i];
+      const auto path = cpu_root / ("cpu" + std::to_string(cpu));
+      fs::create_directories(path / "topology");
+      fs::create_directory(path / (i < count ? "node0" : "node1"));
+      std::ofstream(path / "topology/thread_siblings_list") << cpu;
+      CPU_SET(cpu, &all);
+      if (i >= count) CPU_SET(cpu, &local);
+      if (i) online += ",";
+      online += std::to_string(cpu);
+    }
+    fs::remove_all(fs::path(root) / "0000:a0:00.0");
+    std::ofstream(fs::path(root) / "0000:e0:00.0/numa_node") << 1;
+    auto check = [&](const cpu_set_t& initial, const cpu_set_t& expected,
+                     int calls) {
+      std::thread([&] {
+        if (!test.Expect(sched_setaffinity(0, sizeof(initial), &initial) == 0,
+                         "Cannot set test mask."))
+          return;
+        OnDeviceSelected(0, Query, root, cpu_root.c_str());
+        test.Expect(queries == calls && Same(Mask(0), expected),
+                    "Incorrect NUMA or online mask decision.");
+      }).join();
+    };
+    check(all, all, 0);  // Missing online list.
+    std::ofstream(cpu_root / "online") << online << ",bad";
+    check(all, all, 0);
+    std::ofstream(cpu_root / "online") << online << "\n";
+    check(narrow, narrow, 0);
+    check(all, local, 1);
   }
   test.Expect(Same(original, Mask(0)), "Controller mask changed.");
   fs::remove_all(root);
@@ -275,6 +325,7 @@ int main() {
 #if defined(__linux__)
   std::array<cpu_set_t, 2> bound{};
   TestAutomatic(test, bound);
+  if (test.ExitCode()) return test.ExitCode();
   IdleThread first;
   IdleThread second;
   const auto original = Mask(0);
@@ -284,8 +335,7 @@ int main() {
     if (probe.state() == State::kUnavailable) return 77;
     probe.Observe(100ns);
     if (probe.state() == State::kUnavailable) return 77;
-    const auto online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online > 0 && CPU_COUNT(&original) >= online) {
+    if (!Same(bound[0], original) || !Same(bound[1], original)) {
       test.Expect(
           Same(Mask(first.tid), bound[1]) && Same(Mask(second.tid), bound[0]),
           "Automatic placement did not follow physical PCI order.");

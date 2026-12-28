@@ -37,10 +37,10 @@ rt::Free(ptr);
 
 ## Worker placement
 
-On Linux, a successful accelerator `runtime::SetDevice` can narrow the
-calling thread's CPU mask. Set `INFINIRT_CPU_AFFINITY=inherit` before
-launch to opt out. See [worker affinity](../worker-affinity.md) for the
-topology requirements, thread inheritance and multi-device behavior.
+`runtime::SetDevice` preserves CPU affinity by default. On Linux, set
+`INFINIRT_CPU_AFFINITY=auto` before launch to request placement on the
+first successful accelerator selection per thread. See [worker affinity](../worker-affinity.md)
+for thread inheritance and multi-device behavior.
 
 ## CUDA Runtime API Alignment
 

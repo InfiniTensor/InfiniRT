@@ -29,6 +29,7 @@ class TopologyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             write(root / "node/node0/cpulist", "0-1,4-5\n")
+            write(root / "node/node1/cpulist", "\n")
             write(root / "node/node3/cpulist", "2-3,6-7")
             for cpu in range(8):
                 write(
@@ -73,6 +74,23 @@ class TopologyTest(unittest.TestCase):
         dcmi.dcmi_get_device_pcie_info.side_effect = pcie
         pci = {"0000:08:00.0": 2, "0000:09:00.0": 1}
         self.assertEqual(list(bind.ascend_order(pci).values()), [1, 2])
+        logical = bind.ascend_order(dict.fromkeys(pci, 0))
+        args = SimpleNamespace(
+            device_count=None, devices=None, dry_run=True, policy="auto"
+        )
+        with (
+            mock.patch.object(bind, "accelerators", return_value=logical),
+            mock.patch.object(
+                os, "sched_getaffinity", create=True, return_value=set(range(8))
+            ),
+            mock.patch.object(bind, "host_cores", return_value={0: list(range(8))}),
+        ):
+            result = bind.plan_worker(args, {"ASCEND_RT_VISIBLE_DEVICES": "0,1"})
+            self.assertEqual(
+                [w["cpus"] for w in result["workers"]], [[4, 5, 6, 7], [0, 1, 2, 3]]
+            )
+            args.devices = "0000:08:00.0"
+            self.assertEqual(bind.plan_worker(args, {})["cpus"], [0, 1, 2, 3])
         pci["0001:09:00.0"] = 0
         with self.assertRaises(ValueError):
             bind.ascend_order(pci)
@@ -97,6 +115,15 @@ class TopologyTest(unittest.TestCase):
 
 
 class PlacementTest(unittest.TestCase):
+    def test_local_demand_breaks_capacity_ties(self):
+        cores = {0: list(range(4)), 1: list(range(4, 8))}
+        self.assertEqual(bind.partition(cores, [1], "auto")[0], cores[1])
+        self.assertEqual(bind.partition(cores, [1], "balanced")[0], cores[0])
+        self.assertEqual(
+            bind.partition(cores, [1, 0, 1], "auto"),
+            {0: [4, 5], 1: [0, 1, 2, 3], 2: [6, 7]},
+        )
+
     def test_locality_and_capacity(self):
         cores = {0: [1, 3], 2: [4, 6, 8, 10, 12, 14]}
         auto = bind.partition(cores, [0, 0, 2, -1], "auto")

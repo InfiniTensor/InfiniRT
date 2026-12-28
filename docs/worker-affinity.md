@@ -1,18 +1,22 @@
 # CPU affinity for Linux workers
 
-## Default placement
+## Opt in to placement on device selection
 
-Launch the application normally. On Linux the first successful call to
-`infini::rt::runtime::SetDevice` for an accelerator tries to bind the calling
-thread to a group of physical CPU cores. No launcher, rank environment,
-benchmark or extra warmup is required. Set the policy before starting the
-process. Each thread makes a single placement decision.
+By default, `infini::rt::runtime::SetDevice` preserves CPU affinity.
+Linux threads inherit their creator's mask. If a controller may initialize
+a device before creating workers, leave the variable unset and use
+[`WorkerAffinity`](#select-a-policy-during-normal-warmup) on the dedicated
+compute threads after initialization.
+
+For one device per worker, set `INFINIRT_CPU_AFFINITY=auto` before launch.
+The first successful accelerator selection on **each** thread then attempts
+placement, including on the controller if it selects a device. Create
+workers from an unrestricted controller before it selects a device.
 
 | `INFINIRT_CPU_AFFINITY` | Runtime behavior |
 | --- | --- |
-| Unset or `auto` | Use the selected device's PCI address and Linux CPU topology. |
-| `inherit` or `off` | Preserve the scheduler's mask and skip discovery. |
-| Any other value | Leave the thread unchanged. |
+| `auto` | Use the selected device's PCI address and Linux CPU topology. |
+| Unset, `inherit`, `off` or any other value | Preserve the scheduler's mask and skip discovery. |
 
 The runtime asks the backend for the PCI address of the selected visible
 ordinal. NVIDIA, Hygon, MetaX and Cambricon use the SDK's PCI query. Ascend
@@ -20,10 +24,13 @@ translates the user device ID to a logical ID before querying the driver
 HAL. Visibility remapping stays with the driver. The host inventory includes
 hidden devices of the same PCI vendor and class in PCI address order.
 Partitioning uses one hardware thread per physical core and balances slots
-by NUMA capacity, favoring local cores where possible. Separate jobs need
-the same host inventory and distinct devices for disjoint placement.
+by NUMA capacity. When scores tie, nodes with unmet local device demand
+take priority. Disjoint placement across jobs requires the same host
+inventory and distinct devices.
 
-- A restricted CPU mask, missing PCI information, insufficient cores,
+- Automatic placement requires an exact match between the calling thread's
+  mask and `/sys/devices/system/cpu/online`. Missing or malformed online
+  lists, restricted masks, missing PCI information, insufficient cores,
   unsupported systems and failed affinity calls leave placement to the
   scheduler. Placement never changes the device operation's return status.
 - A failed device selection leaves the first placement attempt available.
@@ -35,14 +42,9 @@ the same host inventory and distinct devices for disjoint placement.
 - CPU selection, loading the library, querying a device and direct vendor
   calls do not initiate placement. Applications using only an implicit
   default device can select it explicitly once from each compute thread.
-- Existing sibling threads keep their masks. New Linux threads inherit the
-  creator's mask. For a multi-device thread pool, create the workers from
-  an unrestricted controller before they select their devices. Use
-  `inherit` for externally managed placement or for the explicit warmup
-  API below.
 
 For example, compare a normal invocation with
-`INFINIRT_CPU_AFFINITY=inherit ./application` using the same device
+`INFINIRT_CPU_AFFINITY=auto ./application` using the same device
 visibility and workload. Inspect the worker's `Cpus_allowed_list` in
 `/proc/<pid>/task/<tid>/status` after device selection.
 
@@ -56,7 +58,7 @@ the comparable part of warmup. The application supplies the following data.
   slot. Record the TID inside the worker. Exclude control, I/O and collective
   helper threads. Do not pass a process-local rank as a physical slot when
   device visibility is remapped.
-- `slot_nodes` lists the NUMA node for every slot in host inventory order.
+- `slot_nodes` lists the NUMA node for every slot in PCI address order.
   Use the device's PCI NUMA node when available and `-1` for unknown
   locality. Include unoccupied slots so subsets and concurrent processes
   get the same partition. Skip selection if the slot mapping is ambiguous.
@@ -170,10 +172,11 @@ memory policy. Use `--verbose` to log a single placement record to stderr.
 ### How the launcher places workers
 
 1. Read the process's Linux CPU affinity and NUMA topology. Keep one allowed
-   hardware thread per physical core.
+   hardware thread per physical core. Skip nodes with no CPUs.
 2. Assign disjoint groups of cores to all accelerator slots on the host.
    The default `auto` policy distributes slots by available physical core
-   count, honors PCI locality up to each node's capacity, then places the
+   count, using the same local-demand tie break as the runtime. It
+   honors PCI locality up to each node's capacity, then places the
    remaining slots on nodes with free capacity.
 3. Look up the slot for `LOCAL_RANK` in the ordered visibility list. If each
    worker sees only its own device, use that device. Apply the CPU mask,
@@ -199,8 +202,9 @@ When no list is set, local ranks index the host inventory.
   launch environment when selecting devices. CUDA GPU UUIDs are also
   supported through the NVIDIA driver's procfs inventory.
 - Ascend uses the driver's `libdcmi.so` to map logical IDs to PCI addresses.
-  Keep the visibility list in driver-supported order. For a custom rank
-  permutation, supply the actual worker order separately with `--devices`.
+  The launcher partitions cores in PCI address order, then looks up each
+  logical ID's mask. Keep the visibility list in driver-supported order. For
+  a custom rank permutation, supply the worker order with `--devices`.
 - `--devices` accepts an ordered list of host IDs, NVIDIA GPU UUIDs or
   PCI addresses such as `0000:85:00.0`. It describes the mapping for CPU
   placement only. It does not change which device the framework opens.

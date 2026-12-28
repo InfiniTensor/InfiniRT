@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 # Cover launchers that use CUDA-compatible SDKs as well.
@@ -24,6 +25,8 @@ _VISIBLE = (
 
 def cpu_list(text):
     """Expand a Linux cpulist such as 0-3,8,10-11."""
+    if not text.strip():
+        return set()
     result = set()
     for field in text.strip().split(","):
         first, _, last = field.partition("-")
@@ -154,8 +157,13 @@ def partition(cores, locality, policy):
     else:
         # Allocate slots in proportion to the number of available physical cores.
         quota = dict.fromkeys(groups, 0)
+        demand = Counter(locality) if policy == "auto" else Counter()
+
+        def score(node):
+            return len(cores[node]) / (quota[node] + 1), demand[node] > quota[node]
+
         for _ in locality:
-            best = max(groups, key=lambda n: len(cores[n]) / (quota[n] + 1))
+            best = max(groups, key=score)
             quota[best] += 1
         pending = []
         for slot, node in enumerate(locality):
@@ -187,10 +195,13 @@ def plan_worker(args, env):
             "Device count must be positive and cannot exceed the CPU count."
         )
     pci = {} if args.device_count is not None else accelerators()
+    # DCMI enumerates logical IDs. Partition in the same PCI order as
+    # SetDevice and map the resulting masks back to launcher IDs.
+    physical = sorted(enumerate(pci), key=lambda item: item[1])
     locality = (
         [-1] * args.device_count
         if args.device_count is not None
-        else list(pci.values())
+        else [pci[address] for _, address in physical]
     )
     slots = visible_devices(args.devices, env, pci)
     if slots is None:
@@ -216,6 +227,8 @@ def plan_worker(args, env):
     allowed = os.sched_getaffinity(0)
     cores = host_cores(allowed)
     plan = partition(cores, locality, args.policy)
+    if pci:
+        plan = {logical: plan[i] for i, (logical, _) in enumerate(physical)}
     result = {"policy": args.policy, "rank": rank, "slot": slot, "cpus": plan[slot]}
     if args.dry_run:
         result["workers"] = [{"slot": s, "cpus": plan[s]} for s in slots[:world]]
