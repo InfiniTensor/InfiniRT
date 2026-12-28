@@ -516,6 +516,11 @@ install(
         "${CMAKE_CURRENT_BINARY_DIR}/InfiniRTConfigVersion.cmake"
     DESTINATION "${INFINI_RT_INSTALL_CMAKEDIR}")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(PROGRAMS scripts/infinirt_bind.py
+            DESTINATION "${CMAKE_INSTALL_BINDIR}" RENAME infinirt-bind)
+endif()
+
 if(INFINI_RT_BUILD_TESTING OR INFINI_RT_BUILD_PERFORMANCE_TESTING)
     enable_testing()
     add_subdirectory(tests)

@@ -165,6 +165,7 @@ endif()
 
 if(WITH_ASCEND)
     # ASCEND_HOME is set by the top-level CMakeLists.txt.
+    target_sources(infinirt PRIVATE native/ascend/affinity.cc)
     target_compile_definitions(infinirt PUBLIC WITH_ASCEND=1)
 
     # Resolve the driver lib dir two levels above the toolkit root.

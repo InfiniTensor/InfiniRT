@@ -42,6 +42,10 @@ struct Runtime<Device::Type::kHygon>
 
   static constexpr auto SetDevice = cudaSetDevice;
 
+  static bool PciBusId(int device, char* id, int capacity) {
+    return cudaDeviceGetPCIBusId(id, capacity, device) == kSuccess;
+  }
+
   static constexpr auto GetDevice = [](auto&&... args) {
     return cudaGetDevice(std::forward<decltype(args)>(args)...);
   };

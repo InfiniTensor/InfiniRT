@@ -44,6 +44,10 @@ struct Runtime<Device::Type::kNvidia>
 
   static constexpr auto SetDevice = cudaSetDevice;
 
+  static bool PciBusId(int device, char* id, int capacity) {
+    return cudaDeviceGetPCIBusId(id, capacity, device) == kSuccess;
+  }
+
   static constexpr auto GetDevice = cudaGetDevice;
 
   static constexpr auto GetDeviceCount = cudaGetDeviceCount;

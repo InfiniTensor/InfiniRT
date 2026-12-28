@@ -35,6 +35,13 @@ rt::Malloc(&ptr, 1024);
 rt::Free(ptr);
 ```
 
+## Worker placement
+
+`runtime::SetDevice` preserves CPU affinity by default. On Linux, set
+`INFINIRT_CPU_AFFINITY=auto` before launch to request placement on the
+first successful accelerator selection per thread. See [worker affinity](../worker-affinity.md)
+for thread inheritance and multi-device behavior.
+
 ## CUDA Runtime API Alignment
 
 The `infini::rt::runtime` namespace follows CUDA Runtime API naming, call

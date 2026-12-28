@@ -30,6 +30,10 @@ cmake --install build
 /path/to/infini-rt-prefix/lib
 ```
 
+By default, `runtime::SetDevice` preserves the calling thread's CPU mask.
+On Linux, [worker affinity](docs/worker-affinity.md) can be enabled for
+dedicated workers with `INFINIRT_CPU_AFFINITY=auto` before launch.
+
 ## Build Options
 
 Common options include:
