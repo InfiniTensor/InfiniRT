@@ -1,3 +1,4 @@
+#include <infini/rt/copy_layout.h>
 #include <infini/rt/execution.h>
 #include <infini/rt/tensor.h>
 
@@ -677,13 +678,7 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
                runtime::Stream device_stream = nullptr) {
   auto dims = src.shape();
   auto a = dst.strides(), b = src.strides();
-  Size rank = dims.size(), run = 1;
-  while (rank) {
-    auto i = rank - 1;
-    if (dims[i] != 1 && (a[i] != Stride(run) || b[i] != Stride(run))) break;
-    run *= dims[i];
-    --rank;
-  }
+  const auto [rank, run] = copy_layout::suffix(src.view(), src.view(), dst.view());
   auto* out = static_cast<std::byte*>(dst.mutable_data());
   auto* in = static_cast<const std::byte*>(src.data());
   auto width = Stride(src.element_size());
@@ -706,16 +701,9 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
   Size batch = 0;
   if constexpr (pitched) {
     if (device_stream) {
-      // Amortize setup for short, unaligned rows and stay within signed
-      // 32-bit SDK pitch limits. Strides are in elements, pitches in bytes.
-      constexpr Size min_rows = 4;
-      constexpr auto max_dim = std::numeric_limits<int>::max();
-      const auto valid = [&](Stride s) {
-        return s >= Stride(run) && s <= max_dim / width;
-      };
       for (Size i = rank; i-- > 0;) {
-        if (dims[i] >= min_rows && dims[i] > batch && dims[i] <= max_dim &&
-            valid(a[i]) && valid(b[i])) {
+        if (dims[i] > batch &&
+            copy_layout::pitchable(dims[i], run, width, b[i], a[i])) {
           inner = i;
           batch = dims[i];
         }
@@ -737,9 +725,9 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
     if constexpr (pitched) {
       if (batch) {
         detail::Check(
-            Native::Memcpy2DAsync(out + x * width, a[inner] * width,
-                                  in + y * width, b[inner] * width, bytes, rows,
-                                  Native::kMemcpyDeviceToDevice, device_stream),
+            copy_layout::submit_rows<Native>(device_stream, out + x * width,
+                                             a[inner] * width, in + y * width,
+                                             b[inner] * width, bytes, rows),
             "tensor device copy");
         continue;
       }
