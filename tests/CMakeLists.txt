@@ -104,6 +104,9 @@ endif()
 add_test(NAME test_generate_public_headers
          COMMAND ${Python_EXECUTABLE}
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_generate_public_headers.py)
+add_test(NAME test_worker_affinity
+         COMMAND ${Python_EXECUTABLE} -B
+                 ${CMAKE_CURRENT_SOURCE_DIR}/test_worker_affinity.py)
 add_infini_rt_test(test_core test_core.cc)
 add_infini_rt_device_test(test_device_guard test_device_guard.cc)
 add_infini_rt_test(test_small_vector test_small_vector.cc)
