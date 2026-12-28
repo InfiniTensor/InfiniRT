@@ -115,18 +115,28 @@ struct PoolSpace {
       return std::max({ready.largest(), retired.largest(), runs.largest()});
     }
 
-    Block* available(std::size_t bytes, Stream stream, bool prefer_handoff) {
+    Block* available(std::size_t bytes, Stream stream, bool prefer_handoff,
+                     std::size_t boundary = 0, bool capture = false) {
+      // Filter within each index, preserving stream order and same-size peers.
+      auto fit = [&](const auto& index) {
+        if (bytes >= boundary) return index.fit(bytes);
+        return index.fit_if(bytes, [boundary](const Block& b) {
+          return b.size < boundary || b.before || b.after;
+        });
+      };
       auto it = lanes.find(stream);
       if (it != lanes.end()) {
-        auto* b = it->second.idle.fit(bytes);
-        if (b) return b;
+        auto* b = fit(it->second.idle);
+        if (b && (!capture || b->readers.empty())) return b;
       }
+      // Capture may only consume reader-free blocks on the warmed lane.
+      if (capture) return nullptr;
       if (!prefer_handoff)
-        if (auto* b = ready.fit(bytes)) return b;
-      auto* b = keep_local ? movable.fit(bytes) : retired.fit(bytes);
+        if (auto* b = fit(ready)) return b;
+      auto* b = keep_local ? fit(movable) : fit(retired);
       if (b) return b;
       if (prefer_handoff)
-        if (auto* free = ready.fit(bytes)) return free;
+        if (auto* free = fit(ready)) return free;
       // A run must not bypass LocalFirst when a protected single fragment
       // already fits. An allocation failure releases that protection.
       if (keep_local && retired.largest() >= bytes) return nullptr;

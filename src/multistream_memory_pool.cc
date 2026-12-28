@@ -146,14 +146,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     if (plan->policy != MemoryPoolPolicy::Direct) ensure_backing();
     if (plan->policy == MemoryPoolPolicy::Direct)
       retirement = std::make_shared<detail::DirectRetirement>();
-    if (plan->policy == MemoryPoolPolicy::OnDemand) {
+    if (plan->policy == MemoryPoolPolicy::OnDemand)
       segments.emplace(device_, backing->stream(), caps.async_allocation,
                        caps.last_error);
-      if (options.reuse == StreamReuse::Automatic &&
-          detail::CanRecoverAllocation(device.type()))
-        split_boundary =
-            detail::ConfiguredBytes("INFINIRT_ON_DEMAND_SPLIT_BYTES");
-    }
     general.keep_local = plan->keep_local;
     if (plan->capacity) {
       if (device.type() == runtime::generated_detail::kDefaultDeviceType)
@@ -513,28 +508,14 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       lock.lock();
     }
     collect();
+    const auto boundary = plan->split_boundary;
     {
       auto available = [&](Region& region) {
-        if (!capture)
-          return region.available(size, stream, plan->prefer_handoff);
-        // Capture may only consume memory that needs no SDK operation.
-        auto lane = region.lanes.find(stream);
-        if (lane != region.lanes.end()) {
-          auto* b = lane->second.idle.fit(size);
-          if (b && b->readers.empty()) return b;
-        }
-        // Stream capture can replay its warmed stream cache only. Untouched
-        // capacity is a miss even though the Arena has reserved it already.
-        return static_cast<Block*>(nullptr);
+        return region.available(size, stream, plan->prefer_handoff, boundary,
+                                capture);
       };
       auto* block = plan->small(bytes, lifetime) ? available(small) : nullptr;
       if (!block) block = available(general);
-      // A small live slice can pin a large segment across many drains.
-      // Keep whole segments reusable or evictable. A miss still follows
-      // the normal attributed OOM path, including its single exact retry.
-      if (size < split_boundary && block && block->size >= split_boundary &&
-          !block->before && !block->after)
-        block = nullptr;
       if (block) {
         // A single ready extent needs neither a service-stream fence nor
         // a dependency event. A composite claim can include pending lanes.
@@ -588,7 +569,12 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
 
     // OnDemand adds disjoint segments to the same spatial index. A
     // growing shape can leave reusable tail space on its own stream.
+    // Protected segments must not mask the small-request growth history.
     auto segment = general.largest();
+    if (size < boundary && segment >= boundary)
+      segment = std::max({general.ready.largest_below(boundary),
+                          general.retired.largest_below(boundary),
+                          general.runs.largest_below(boundary)});
     lock.unlock();
     std::byte* data = nullptr;
     detail::NativeSegment physical;
@@ -596,9 +582,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       validate(backing->stream());
       const auto growth = detail::PlanGrowth(device_, size, segment, layout);
       if (growth.reclaim_idle) drain();
-      // Avoid a speculative tail that could pin a new large segment.
-      segment = split_boundary && growth.bytes >= split_boundary ? size
-                                                                 : growth.bytes;
+      segment = growth.bytes;
+      if (size < boundary && segment >= boundary)
+        segment = layout.down(boundary - 1);
       try {
         data = segments->allocate(physical, segment, layout, true);
       } catch (const detail::Exhausted&) {
@@ -1137,7 +1123,6 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   const Device device_;
   const detail::PoolLayout layout;
   std::size_t page = 0;
-  std::size_t split_boundary = 0;
   std::optional<ServiceStream> backing;
   std::optional<detail::SegmentProvider> segments;
   detail::StreamDependencies dependencies;

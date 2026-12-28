@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 
 namespace infini::rt::detail {
 
@@ -84,6 +85,32 @@ class FreeExtents {
       p = maximum(l.left) >= size ? l.left : l.right;
     }
     return best;
+  }
+
+  // Follow the prefix of the exclusive limit. A left subtree skipped
+  // at a set bit lies entirely below the limit.
+  std::size_t largest_below(std::size_t limit) const {
+    if (largest() < limit) return largest();
+    std::size_t best = 0, bit = top_;
+    for (auto* p = root_; p; bit >>= 1) {
+      if (key(p) < limit) best = std::max(best, key(p));
+      const auto& l = link(p);
+      if (limit & bit) best = std::max(best, maximum(l.left));
+      p = (limit & bit) ? l.right : l.left;
+    }
+    return best;
+  }
+
+  // Only filtered lookups need to visit peers or a larger size class.
+  template <class Accept>
+  Block* fit_if(std::size_t size, Accept accept) const {
+    while (auto* head = fit(size)) {
+      for (auto* p = head; p; p = link(p).next)
+        if (accept(*p)) return p;
+      if (key(head) == SIZE_MAX) break;
+      size = key(head) + 1;
+    }
+    return nullptr;
   }
 
   void insert(Block* p) {

@@ -446,6 +446,11 @@ void historical_stream(Device device) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  check(_putenv_s("INFINIRT_ON_DEMAND_SPLIT_BYTES", "") == 0);
+#else
+  check(unsetenv("INFINIRT_ON_DEMAND_SPLIT_BYTES") == 0);
+#endif
   if (test::RunHostTests(argc, argv)) {
     empty_storage(Device{}, nullptr, nullptr);
     trim_segments(Device{}, nullptr, nullptr);
