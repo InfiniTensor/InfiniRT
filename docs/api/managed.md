@@ -418,6 +418,17 @@ memory before speculative growth. With insufficient or unknown headroom,
 OnDemand can drain idle segments first. These decisions never change the
 reserved capacity of a shared arena.
 
+For workloads with repeated large requests and longer-lived small slices,
+optionally set `INFINIRT_ON_DEMAND_SPLIT_BYTES` before creating an OnDemand
+multi-stream pool. Use a positive decimal byte count. With automatic stream
+reuse and attributable allocation failures, a rounded request below this
+boundary skips whole segments at or above it, but can reuse existing
+fragments of any size. Small requests grow geometrically up to the largest
+aligned size below the boundary. Larger requests retain normal growth.
+This can increase native allocation calls and reserved memory. Whole idle
+segments remain available for normal eviction on pressure. The default is
+unset. Neither fixed reservations nor explicit stream reuse policies change.
+
 | Policy | Backing storage | Release and exhaustion |
 | --- | --- | --- |
 | `Arena` (default) | One reservation at construction, split into variable lengths rounded to the pool alignment | Return a slice to the pool. No implicit growth, host wait or fallback to the SDK on a miss. |

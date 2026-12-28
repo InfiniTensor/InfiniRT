@@ -13,6 +13,9 @@
 #include "stream_dependency.h"
 
 namespace infini::rt::detail {
+// A missing setting returns zero. An explicit value must be positive.
+std::size_t ConfiguredBytes(const char* name);
+
 // Read once before the first implicit allocation in this runtime.
 const MemoryPoolOptions& ConfiguredMemoryOptions();
 const MemoryPoolOptions& DefaultMemoryOptions(Device::Type type);
@@ -98,25 +101,30 @@ inline std::size_t ReservationSize(Device d, const MemoryPoolOptions& o,
 // plan. Strategies cannot bypass stream validation or retire live storage.
 struct AllocationPlan {
   const MemoryPoolPolicy policy;
+  const bool recoverable;
+  const bool keep_local;
+  const bool prefer_handoff;
   const std::size_t capacity;
   const std::size_t small_bytes;
   const std::size_t small_limit;
-  const bool keep_local;
-  const bool prefer_handoff;
+  const std::size_t split_boundary;
 
   AllocationPlan(Device d, const MemoryPoolOptions& o, bool can_query,
                  std::size_t bytes, const PoolLayout& layout)
       : policy(o.policy),
+        recoverable(policy == MemoryPoolPolicy::OnDemand &&
+                    CanRecoverAllocation(d.type())),
+        keep_local(recoverable && (o.reuse == StreamReuse::LocalFirst ||
+                                   (o.reuse == StreamReuse::Automatic &&
+                                    !ReliableQuery(can_query) &&
+                                    d.type() != Device::Type::kCpu))),
+        prefer_handoff(o.reuse == StreamReuse::AllowHandoff),
         capacity(bytes),
         small_bytes(o.small_region_bytes),
         small_limit(o.small_request_limit),
-        keep_local(
-            policy == MemoryPoolPolicy::OnDemand &&
-            CanRecoverAllocation(d.type()) &&
-            (o.reuse == StreamReuse::LocalFirst ||
-             (o.reuse == StreamReuse::Automatic && !ReliableQuery(can_query) &&
-              d.type() != Device::Type::kCpu))),
-        prefer_handoff(o.reuse == StreamReuse::AllowHandoff) {
+        split_boundary(recoverable && o.reuse == StreamReuse::Automatic
+                           ? ConfiguredBytes("INFINIRT_ON_DEMAND_SPLIT_BYTES")
+                           : 0) {
     if (policy != MemoryPoolPolicy::Direct &&
         policy != MemoryPoolPolicy::OnDemand && !capacity)
       throw std::invalid_argument("invalid memory policy");

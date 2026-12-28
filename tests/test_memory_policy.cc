@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
 
+#include "../src/segment_provider.h"
 #include "device_probe.h"
 
 using namespace infini::rt;
@@ -447,11 +449,56 @@ void exercise(Device device, r::Stream a, r::Stream b) {
 }
 }  // namespace
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  check(_putenv_s("INFINIRT_ON_DEMAND_SPLIT_BYTES", "") == 0);
+#else
+  check(unsetenv("INFINIRT_ON_DEMAND_SPLIT_BYTES") == 0);
+#endif
   if (test::RunHostTests(argc, argv)) {
     DeviceGuard guard(Device::Type::kCpu, 0, true);
     fragmentation(MemoryPoolPolicy::Arena);
     fragmentation(MemoryPoolPolicy::OnDemand);
     exercise({}, nullptr, nullptr);
+#ifndef _WIN32
+    // Only automatic OnDemand pools preserve whole segments. The rounded
+    // boundary itself remains an exact hit, even with a live small slice.
+    constexpr auto key = "INFINIRT_ON_DEMAND_SPLIT_BYTES";
+    check(setenv(key, "4096", 1) == 0);
+    for (auto reuse : {StreamReuse::Automatic, StreamReuse::LocalFirst}) {
+      MemoryPoolOptions options{MemoryPoolPolicy::OnDemand};
+      options.reuse = reuse;
+      MultiStreamMemoryPool pool({}, options);
+      auto* large = pool.allocate(4096, nullptr);
+      pool.release(large);
+      auto small = pool.allocate_shared(1, nullptr);
+      check((small.get() != large) == (reuse == StreamReuse::Automatic));
+      if (reuse == StreamReuse::Automatic)
+        check(pool.allocate_shared(4095, nullptr).get() == large);
+    }
+    // A protected segment must not hide the smaller growth history.
+    {
+      MultiStreamMemoryPool pool({}, {MemoryPoolPolicy::OnDemand});
+      pool.release(pool.allocate(4096, nullptr));
+      for (auto n = 2048; n < 4096; n += 256)
+        pool.release(pool.allocate(n, nullptr));
+      check(pool.stats().fragments == 3 &&
+            pool.stats().free_bytes == 4096 + 2048 + 3840);
+    }
+    // Try a same-size peer, a larger fragment and an exact ready tail
+    // after skipping the protected block at the head of the local index.
+    for (auto tail : {4096, 8192, 256}) {
+      MultiStreamMemoryPool pool({}, {MemoryPoolPolicy::OnDemand});
+      auto* whole = pool.allocate(4096, nullptr);
+      pool.release(pool.allocate(4096 + tail, nullptr));
+      auto head = pool.allocate_shared(4096, nullptr);
+      if (tail == 256) pool.trim();
+      pool.release(whole);
+      auto part = pool.allocate_shared(1, nullptr);
+      check(part.get() == head.get() + 4096);
+      check(pool.allocate_shared(4096, nullptr).get() == whole);
+    }
+    check(unsetenv(key) == 0);
+#endif
     return 0;
   }
   Device d(r::generated_detail::kDefaultDeviceType);
@@ -464,6 +511,25 @@ int main(int argc, char** argv) {
   exercise(d, a, b);
   if (a && b && a != b) pressure(d, a, b);
   local_first(d, a, b, c);
+#ifndef _WIN32
+  if (a && b && c && detail::CanRecoverAllocation(d.type())) {
+    // An intact segment cannot hide a run spanning two producer streams.
+    check(setenv("INFINIRT_ON_DEMAND_SPLIT_BYTES", "4096", 1) == 0);
+    MultiStreamMemoryPool pool(d, {MemoryPoolPolicy::OnDemand});
+    auto* whole = pool.allocate(4096, a);
+    auto* span = pool.allocate(2048, a);
+    pool.release(span);
+    auto* left = pool.allocate(1024, a);
+    auto* right = pool.allocate(1024, a);
+    pool.acquire(right, b);
+    pool.release(left);
+    pool.release(right);
+    pool.release(whole);
+    auto joined = pool.allocate_shared(2048, c);
+    check(joined.get() == span && pool.allocate_shared(4096, a).get() == whole);
+    check(unsetenv("INFINIRT_ON_DEMAND_SPLIT_BYTES") == 0);
+  }
+#endif
   check(r::StreamDestroy(a) == r::kSuccess &&
         r::StreamDestroy(b) == r::kSuccess &&
         r::StreamDestroy(c) == r::kSuccess);
