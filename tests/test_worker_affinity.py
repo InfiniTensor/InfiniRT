@@ -316,6 +316,44 @@ class PrebindTest(unittest.TestCase):
         execute.assert_not_called()
 
     @mock.patch.object(os, "execvp")
+    def test_negative_csv_skips_only_placement(self, execute):
+        worker = ["worker", "--slot-nodes", "-1,0", "", "--rank-slots", "-2,3", "--"]
+        for nodes, slots in [
+            ("-1,0", "0,1"),
+            ("0,3", "-1,0"),
+            ("-1,0", "-1,0"),
+            ("0,-1", "0,1"),
+            ("0,3", "1,-1"),
+        ]:
+            for separator in (["--"], []):
+                args = [
+                    "--verbose",
+                    "--slot-nodes",
+                    nodes,
+                    "--policy=prebind",
+                    "--rank-slots",
+                    slots,
+                    *separator,
+                    *worker,
+                ]
+                with redirect_stderr(io.StringIO()) as log:
+                    bind.main(args)
+                self.assertFalse(json.loads(log.getvalue())["applied"])
+                execute.assert_called_once_with("worker", worker)
+                execute.reset_mock()
+        self.set_mask.assert_not_called()
+
+    @mock.patch.object(os, "execvp")
+    def test_missing_csv_does_not_consume_options_or_command(self, execute):
+        for following in (["--rank-slots", "0"], ["--dry-run"], []):
+            args = ["--policy", "prebind", "--slot-nodes", *following, "--", "worker"]
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                bind.main(args)
+            self.assertEqual(exc.exception.code, 2)
+        execute.assert_not_called()
+        self.set_mask.assert_not_called()
+
+    @mock.patch.object(os, "execvp")
     def test_cli_preserves_env_and_command(self, execute):
         args = ["--policy", "prebind", "--slot-nodes", "0,3", "--rank-slots", "1"]
         command = ["worker", "x y", "--flag"]
@@ -349,6 +387,10 @@ class PrebindExecTest(unittest.TestCase):
             ),
             "--flag",
             "x y",
+            "--rank-slots",
+            "-1,0",
+            "--slot-nodes",
+            "-1,0",
         ]
         command = [
             sys.executable,
@@ -357,9 +399,9 @@ class PrebindExecTest(unittest.TestCase):
             "--policy",
             "prebind",
             "--slot-nodes",
-            "0",
+            "-1,0",
             "--rank-slots",
-            "0",
+            "-1,0",
             "--",
             *worker,
         ]
@@ -369,7 +411,7 @@ class PrebindExecTest(unittest.TestCase):
             output, log = proc.communicate()
             self.assertEqual(proc.returncode, 0, log)
             self.assertFalse(json.loads(log)["applied"])
-            self.assertEqual(json.loads(output), [proc.pid, "off", ["--flag", "x y"]])
+            self.assertEqual(json.loads(output), [proc.pid, "off", worker[4:]])
 
 
 @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux CPU affinity required")

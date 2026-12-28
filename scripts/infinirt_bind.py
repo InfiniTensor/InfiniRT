@@ -344,6 +344,29 @@ def _indices(text):
         return None
 
 
+def _launcher_args(argv):
+    """Keep negative CSVs with their options, leaving the worker argv intact."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    mappings = ("--slot-nodes", "--rank-slots")
+    i = 0
+    while i + 1 < len(args):
+        option, value = args[i : i + 2]
+        if option == "--" or value == "--" or not option.startswith("--"):
+            break
+        if (
+            option in mappings
+            and value.startswith("-")
+            and value[1:2].isdecimal()
+            and "," in value
+        ):
+            # `argparse` accepts `-1` as a value but treats `-1,0` as an option.
+            args[i : i + 2] = [f"{option}={value}"]
+        elif option in (*mappings, "--policy", "--devices", "--device-count"):
+            i += 1
+        i += 1
+    return args
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
@@ -368,7 +391,7 @@ def main(argv=None):
         "--verbose", action="store_true", help="print placement to stderr"
     )
     parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_launcher_args(argv))
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command and not args.dry_run:
         parser.error("Supply the original worker command after `--`.")
