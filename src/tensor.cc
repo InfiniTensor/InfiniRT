@@ -662,6 +662,12 @@ Tensor Tensor::broadcast_to(std::vector<Size> dims) const {
   return result;
 }
 
+#ifdef INFINI_RT_HAS_STRIDED_COPY
+namespace detail {
+bool try_strided_copy(Tensor&, const Tensor&, Size, runtime::Stream);
+}
+#endif
+
 // Iterate maximal contiguous suffixes. Host code also handles reverse and
 // broadcast input. No temporary tensor, host staging or implicit dtype cast.
 namespace {
@@ -686,6 +692,11 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
     copy(out, in, bytes);
     return;
   }
+
+#ifdef INFINI_RT_HAS_STRIDED_COPY
+  if (device_stream && detail::try_strided_copy(dst, src, run, device_stream))
+    return;
+#endif
 
   // Batch the longest eligible device axis. For [tokens, heads, width]
   // this can reduce a whole KV transpose to one transfer per head.

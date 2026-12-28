@@ -194,6 +194,20 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
     CHECK(cells[4 * i] == 0 && cells[4 * i + 3] == 0);
     CHECK(cells[4 * i + 1] == first && cells[4 * i + 2] == first + 1);
   }
+  // Many short rows with a nonzero origin. Copy raw bits,
+  // including NaN payloads, without changing the adjacent columns.
+  auto rows = maker.empty({{32, 96}, DataType::kBFloat16, {}});
+  std::array<std::uint16_t, 32 * 96> bits{}, copied{};
+  for (std::size_t i = 0; i < bits.size(); ++i) bits[i] = 0x7f00 + i;
+  CHECK(r::Memcpy(rows.mutable_data(), bits.data(), rows.nbytes(),
+                  r::kMemcpyHostToDevice) == r::kSuccess);
+  auto packed = rows.narrow(1, 32, 32).clone(&maker, s);
+  rows.narrow(1, 64, 32).copy_from(packed, s);
+  CHECK(r::Memcpy(copied.data(), rows.data(), rows.nbytes(),
+                  r::kMemcpyDeviceToHost) == r::kSuccess);
+  for (std::size_t i = 0; i < bits.size(); ++i)
+    CHECK(copied[i] == bits[i % 96 >= 64 ? i - 32 : i]);
+
   auto reverse = rev.clone(&maker, s);
   CHECK(r::Memcpy(data.data(), reverse.data(), 96, r::kMemcpyDeviceToHost) ==
         r::kSuccess);
