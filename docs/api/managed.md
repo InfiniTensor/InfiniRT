@@ -356,6 +356,10 @@ using the context. Join foreign streams before releasing the last owner.
 
 The optional `<infini/rt/reusable_memory_pool.h>` adapter forwards the
 historical raw-pointer and capture APIs to this same implementation.
+The default adapter shares the configured Arena. For a private cache use
+`ReusableMemoryPool(device, MemoryPoolPolicy::OnDemand)`. Direct releases
+unpinned blocks to the SDK, so prewarming and releasing a block does not
+make it available for allocation inside capture.
 For raw pointers, `allocate(size)` uses the pool stream. Return pointers
 with `deallocate` while the pool is alive.
 Use `allocate_on_stream(size, consumer)` to order a different stream after
@@ -422,7 +426,7 @@ reserved capacity of a shared arena.
 
 ```cpp
 MemoryPoolOptions options;
-options.free_percent = 80;
+options.free_percent = 80;               // Explicit override based on free bytes
 options.alignment_bytes = 512;           // Optional power of two
 options.reserve_bytes = 1ull << 30;      // Example operator/system headroom
 options.small_region_bytes = 4 << 20;    // Optional isolated small requests
@@ -456,9 +460,11 @@ If a native address falls short of the requested alignment, they release
 that segment and use padded allocations for subsequent growth. Every new
 base is checked. Cache hits never need this probe.
 
-An automatic arena reserves the smaller of the requested percentage of
-free bytes (80% by default) and the free bytes above `reserve_bytes`, with
-usable space rounded down after subtracting any base padding. This uses a snapshot at construction. A nonzero
+With the default `free_percent = 0`, an accelerator Arena targets 90% of
+total device memory, capped at 95% of free memory. Values 1 through 100
+override this target with a percentage of free memory. Both modes leave
+at least `reserve_bytes` free at construction and round usable space down
+after subtracting any base padding. A nonzero
 `capacity_bytes` overrides the percentage. Specify a capacity and leave
 `reserve_bytes` at zero on devices without a memory query. CPU pools default
 to 64 MiB. The reservation stays until the last owner is reclaimed.

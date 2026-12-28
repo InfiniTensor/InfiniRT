@@ -54,6 +54,19 @@ inline std::size_t LinearGranularity(Device device) {
   return Native::LinearAllocationGranularity(device.index());
 }
 
+// Avoid overflowing size_t when sizing a pool from an SDK memory snapshot.
+inline std::size_t ArenaTarget(std::size_t free, std::size_t total,
+                               unsigned free_percent) {
+  if (free_percent > 100)
+    throw std::invalid_argument("invalid free memory percentage");
+  auto percent = [](std::size_t n, unsigned p) {
+    return n / 100 * p + n % 100 * p / 100;
+  };
+  if (free_percent) return percent(free, free_percent);
+  // Leave room for late SDK allocations on an already occupied device.
+  return std::min(percent(total, 90), percent(free, 95));
+}
+
 // The reservation is a one-time decision. Never borrow a user's headroom
 // as a hidden fallback after exhaustion or fragmentation.
 inline std::size_t ReservationSize(Device d, const MemoryPoolOptions& o,
@@ -71,11 +84,8 @@ inline std::size_t ReservationSize(Device d, const MemoryPoolOptions& o,
     free = std::min(free, total);
     if (free <= o.reserve_bytes) throw std::bad_alloc();
     if (!bytes) {
-      if (o.free_percent == 0 || o.free_percent > 100)
-        throw std::invalid_argument("invalid free memory percentage");
-      bytes = layout.usable(std::min(
-          free - o.reserve_bytes,
-          free / 100 * o.free_percent + free % 100 * o.free_percent / 100));
+      bytes = layout.usable(std::min(free - o.reserve_bytes,
+                                     ArenaTarget(free, total, o.free_percent)));
     } else if (layout.physical(bytes) > free - o.reserve_bytes) {
       throw std::bad_alloc();
     }

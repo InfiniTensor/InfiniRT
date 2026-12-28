@@ -27,7 +27,9 @@ struct MemoryPoolOptions {
   // An explicit capacity overrides the percentage. The reserve is a floor
   // for unclaimed device memory at initialization, not a device quota.
   std::size_t capacity_bytes = 0;
-  unsigned free_percent = 80;
+  // Zero selects the automatic target (90% of total, at most 95% of free).
+  // Values 1..100 explicitly select a percentage of currently free memory.
+  unsigned free_percent = 0;
   std::size_t reserve_bytes = 0;
   // Optional subregion inside the fixed reservation for small temporaries.
   // Zero disables partitioning. Overflow may use the general region.
