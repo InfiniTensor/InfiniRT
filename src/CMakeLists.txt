@@ -166,6 +166,10 @@ endif()
 if(WITH_ASCEND)
     # ASCEND_HOME is set by the top-level CMakeLists.txt.
     target_sources(infinirt PRIVATE native/ascend/affinity.cc)
+    if(EXISTS "${ASCEND_HOME}/include/aclnnop/aclnn_copy.h")
+        target_sources(infinirt PRIVATE native/ascend/copy.cc)
+        target_compile_definitions(infinirt PRIVATE INFINI_RT_HAS_STRIDED_COPY=1)
+    endif()
     target_compile_definitions(infinirt PUBLIC WITH_ASCEND=1)
 
     # Resolve the driver lib dir two levels above the toolkit root.
