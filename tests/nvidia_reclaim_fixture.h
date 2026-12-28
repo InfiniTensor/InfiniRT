@@ -1,5 +1,7 @@
 #pragma once
 
+#include "test_helper.h"
+
 // Each test executable owns its dispatch overrides and counters.
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -71,11 +73,7 @@ Error EventDestroy(Event event) {
 Error EventSynchronize(Event event) {
   if (hold_wait) {
     waiting = true;
-    auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (hold_wait) {
-      CHECK(std::chrono::steady_clock::now() < deadline);
-      std::this_thread::yield();
-    }
+    CHECK(infini::rt::test::WaitForFlag(hold_wait, false, 2s));
   }
   return cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(event));
 }
@@ -107,11 +105,7 @@ Error NativeFree(void* ptr) {
   // Keep reclamation active until the observer returns, even when this
   // driver releases the allocation without waiting for the tail.
   if (tracked && hold_free) {
-    auto deadline = std::chrono::steady_clock::now() + 3s;
-    while (hold_free) {
-      CHECK(std::chrono::steady_clock::now() < deadline);
-      std::this_thread::sleep_for(1ms);
-    }
+    CHECK(infini::rt::test::WaitForFlag(hold_free, false, 3s, 1ms));
   }
   if (tracked && result == cudaSuccess) ++frees;
   return result;

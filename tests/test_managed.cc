@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "device_probe.h"
+#include "test_helper.h"
 
 using namespace infini::rt;
 namespace r = infini::rt::runtime;
@@ -16,15 +17,7 @@ namespace r = infini::rt::runtime;
   do {                                      \
     if (!(x)) throw std::runtime_error(#x); \
   } while (false)
-template <class F>
-void reject(F f) {
-  try {
-    f();
-  } catch (const std::exception&) {
-    return;
-  }
-  throw std::logic_error("expected rejection");
-}
+constexpr auto reject = test::ExpectThrows<std::exception>;
 namespace {
 void CheckMixedBackend(Device gpu, ExecutionContext host,
                        CompletionQueue& cpu) {

@@ -128,6 +128,20 @@ struct MemoryClient::State {
     }
     std::size_t pending = 0;
     MemoryClientStats counters;
+    // Unbounded built-in raw requests are charged under the pool lock.
+    // Record failures here even when no quota reservation was needed.
+    template <class Allocate>
+    auto charge(std::size_t bytes, Allocate allocate) {
+      if (bytes) reserve(bytes);
+      try {
+        auto result = allocate();
+        if (bytes) finish(bytes, true);
+        return result;
+      } catch (...) {
+        finish(bytes, false);
+        throw;
+      }
+    }
     void reserve(std::size_t n) {
       auto guard = lock();
       if (n > limit - counters.live_bytes - pending) {
@@ -257,18 +271,13 @@ std::shared_ptr<std::byte> MemoryClient::allocate_shared(
     std::size_t bytes) const {
   if (!bytes) return {};
   auto& a = *state_->account;
-  a.reserve(bytes);
-  try {
+  return a.charge(bytes, [&] {
     auto lease = std::make_shared<State::Lease>();
     lease->account = state_->account;
     lease->owner = a.manager->request(bytes, a.stream, a.lifetime);
-    a.finish(bytes, true);
     lease->bytes = bytes;
-    return {lease, lease->owner.get()};
-  } catch (...) {
-    a.finish(bytes, false);
-    throw;
-  }
+    return std::shared_ptr<std::byte>(lease, lease->owner.get());
+  });
 }
 
 Storage MemoryClient::allocate(Device d, std::size_t bytes) {
@@ -281,16 +290,9 @@ Storage MemoryClient::allocate(Device d, std::size_t bytes) {
         d, nullptr, 0, state_->account,
         d.type() == Device::Type::kCpu ? MemoryKind::Host : MemoryKind::Device);
   }
-  a.reserve(bytes);
-  std::shared_ptr<std::byte> allocation;
-  try {
-    allocation = a.manager->request(bytes, a.stream, a.lifetime);
-  } catch (...) {
-    a.finish(bytes, false);
-    throw;
-  }
+  auto allocation = a.charge(
+      bytes, [&] { return a.manager->request(bytes, a.stream, a.lifetime); });
   auto* base = allocation.get();
-  a.finish(bytes, true);
   // Keep the strategy alive and route stream transitions to the exact
   // instance that issued the allocation. No global address lookup.
   std::shared_ptr<std::byte> owner(
@@ -334,16 +336,9 @@ std::byte* MemoryClient::allocate_raw(std::size_t bytes) const {
   if (!bytes) return nullptr;
   if (state_->builtin.pool) {
     auto& a = *state_->account;
-    const bool quota = !state_->builtin.inline_stats;
-    if (quota) a.reserve(bytes);
-    try {
-      auto* p = state_->builtin.allocate(bytes, a.stream, a.lifetime);
-      if (quota) a.finish(bytes, true);
-      return p;
-    } catch (...) {
-      a.finish(quota ? bytes : 0, false);
-      throw;
-    }
+    return a.charge(state_->builtin.inline_stats ? 0 : bytes, [&] {
+      return state_->builtin.allocate(bytes, a.stream, a.lifetime);
+    });
   }
   auto owner = allocate_shared(bytes);
   auto* ptr = owner.get();

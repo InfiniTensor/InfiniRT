@@ -247,7 +247,7 @@ void Resources::validate(Device d) const {
 
 struct CompletionQueue::State {
   State(ExecutionContext c, std::size_t n, std::size_t b)
-      : ctx(c), max_batches(n), max_bytes(b) {}
+      : ctx(c), max_batches(n), max_bytes(b), queue(c.stream) {}
   ExecutionContext ctx;
   std::shared_ptr<detail::Reclaimer> reclaimer;
   std::size_t max_batches, max_bytes;
@@ -326,55 +326,49 @@ struct CompletionQueue::State {
     bool force;
     std::exception_ptr failure;
     bool prefix_complete = false;
+    void failed() noexcept {
+      if (!failure) failure = std::current_exception();
+    }
   };
 
   std::optional<r::Error> finish_checkpoint(Completion::State& checkpoint,
                                             bool block, bool prefix_complete) {
     using Evidence = Completion::State::Evidence;
-    auto evidence = Evidence::Event;
-    if (&checkpoint == unrecorded && prefix_complete) {
-      evidence = Evidence::CompletedStream;
-    } else if (&checkpoint == unrecorded) {
+    if (&checkpoint != unrecorded) return checkpoint.finish(block, true);
+    if (!prefix_complete) {
       detail::SdkPhase permit;
       if (permit.active) {
         record_submission();
-      } else if (BatchMarker::completed(ctx.stream, block)) {
-        // A throwing callback never exported this checkpoint. The stream
-        // boundary covers its prefix, not the unrecorded event.
-        evidence = Evidence::CompletedStream;
-      } else {
+      } else if (!BatchMarker::completed(ctx.stream, block)) {
         return std::nullopt;
       }
     }
-    return checkpoint.finish(block, true, evidence);
+    // A failed callback cannot export its marker. A completed stream also
+    // proves ownership can be released, without querying an unrecorded event.
+    return checkpoint.finish(
+        block, true, unrecorded ? Evidence::CompletedStream : Evidence::Event);
   }
 
   void scan(CollectionPass& pass, bool block) {
     for (auto it = tracked.begin(); it != tracked.end();) {
       auto* checkpoint = it->completion.state_.get();
-      bool confirmed = false;
+      // A value proves completion, including when native cleanup failed.
+      // A missing value keeps the checkpoint and its owner available for retry.
+      std::optional<r::Error> result;
       try {
-        // After a failed wait, only poll independent checkpoints.
-        auto result = finish_checkpoint(*checkpoint, block && !pass.failure,
-                                        pass.prefix_complete);
-        if (!result) {
-          // Seal a failed submission even behind a pending event. Otherwise
-          // a FIFO wait may block on a marker placed after later work.
-          if (!pass.force && !unrecorded && !pass.failure) break;
-          ++it;
-          continue;
-        }
-        if (checkpoint == unrecorded) unrecorded = nullptr;
-        confirmed = true;
-        Check(*result, "destroy completion event");
+        result = finish_checkpoint(*checkpoint, block && !pass.failure,
+                                   pass.prefix_complete);
+        if (result) Check(*result, "destroy completion event");
       } catch (...) {
-        if (!pass.failure) pass.failure = std::current_exception();
-        if (!confirmed) {
-          ++it;
-          continue;
-        }
+        pass.failed();
       }
-      // Even a destroy error consumes a confirmed event.
+      if (!result) {
+        // Even behind a pending event a failed submission still needs sealing.
+        if (!pass.force && !unrecorded && !pass.failure) break;
+        ++it;
+        continue;
+      }
+      if (checkpoint == unrecorded) unrecorded = nullptr;
       --count;
       if (it->retirement) --retirements;
       bytes -= it->bytes;
@@ -391,9 +385,9 @@ struct CompletionQueue::State {
            (retirements || !queue.empty())) {
       if (!queue.empty()) {
         try {
-          queue.collect_known(false, true);
+          queue.collect(false, true);
         } catch (...) {
-          pass.failure = std::current_exception();
+          pass.failed();
           scan(pass, false);
           throw;
         }
@@ -401,7 +395,7 @@ struct CompletionQueue::State {
       if (count <= 1) break;
       // Neither prefix has a marker. A failed sync leaves both owners
       // and the retry marker intact.
-      if (unrecorded && tracked.size() == 1 && queue.only_open(ctx.stream)) {
+      if (unrecorded && tracked.size() == 1 && queue.only_open()) {
         pass.prefix_complete = BatchMarker::completed(ctx.stream, true);
         queue.confirm_open();
         break;
@@ -420,9 +414,9 @@ struct CompletionQueue::State {
     detail::Reclaimer::Scope retire(reclaimer.get());
     if (wait) resolve_order(pass);
     try {
-      queue.collect_known(wait && !pass.failure, pass.force || pass.failure);
+      queue.collect(wait && !pass.failure, pass.force || pass.failure);
     } catch (...) {
-      if (!pass.failure) pass.failure = std::current_exception();
+      pass.failed();
     }
     if (!wait || !pass.failure) scan(pass, wait);
     if (pass.failure) std::rethrow_exception(pass.failure);
@@ -561,8 +555,7 @@ Completion CompletionQueue::submit_impl(Resources incoming,
     throw std::runtime_error(
         "checkpoint temporarily unavailable, retry submission");
   if (!track) {
-    s.queue.retire(s.ctx.stream,
-                   std::make_shared<State::Entry>(s, std::move(resources)));
+    s.queue.retire(std::make_shared<State::Entry>(s, std::move(resources)));
     work();
     return {};
   }
@@ -855,13 +848,14 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
       s.replay_cleanup.reset();
     }
   };
-  // Once the event has completed the graph is safe to retire. Preserve
-  // any destruction error on the returned handle and all replay copies.
-  if (result.state_->finish(false).has_value()) {
+  auto retire_completed = [&] {
     handoff();
     State::retire(state_.release());
-    return result;
-  }
+    return std::move(result);
+  };
+  // Once the event has completed the graph is safe to retire. Preserve
+  // any destruction error on the returned handle and all replay copies.
+  if (result.state_->finish(false).has_value()) return retire_completed();
 
   const auto bytes = s.resources.bytes_;
   // Collecting unrelated work here could run a deleter that relaunches
@@ -872,9 +866,7 @@ Completion CapturedGraph::release_async(CompletionQueue& queue) {
   std::unique_lock<std::mutex> lock(checkpoint.ownership);
   if (!checkpoint.event) {
     lock.unlock();
-    handoff();
-    State::retire(state_.release());
-    return result;
+    return retire_completed();
   }
   // Reserve both allocations before moving the graph. Do not create a
   // graph -> checkpoint -> graph ownership cycle.

@@ -243,11 +243,7 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
           else
             a->drain();
         });
-        auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (!freeing) {
-          CHECK(std::chrono::steady_clock::now() < deadline);
-          std::this_thread::yield();
-        }
+        CHECK(infini::rt::test::WaitForFlag(freeing, true, 2s));
         observing = mode != Second::Drain;
         if (mode == Second::DropReplay) {
           done.release();
@@ -293,11 +289,7 @@ void independent(ExecutionContext ctx, Second mode, Gate start, Gate tail) {
             observing = true;
             copy.wait();
           });
-          deadline = std::chrono::steady_clock::now() + 2s;
-          while (!waiting) {
-            CHECK(std::chrono::steady_clock::now() < deadline);
-            std::this_thread::yield();
-          }
+          CHECK(infini::rt::test::WaitForFlag(waiting, true, 2s));
           auto transferred = graph->release_async(b);
           hold_wait = false;
           waiter.join();
@@ -485,11 +477,7 @@ void mixed(ExecutionContext ctx, Gate start, Gate tail, Mixed mode) {
         CHECK(cudaSetDevice(0) == cudaSuccess);
         a.drain();
       });
-      auto deadline = std::chrono::steady_clock::now() + 2s;
-      while (!freeing) {
-        CHECK(std::chrono::steady_clock::now() < deadline);
-        std::this_thread::yield();
-      }
+      CHECK(infini::rt::test::WaitForFlag(freeing, true, 2s));
       if (mode == Mixed::DrainSpare) {
         std::thread release([&] {
           std::this_thread::sleep_for(25ms);
@@ -578,11 +566,7 @@ void replay_limit(ExecutionContext ctx) {
       CHECK(cudaSetDevice(0) == cudaSuccess);
       queue.drain();
     });
-    auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (!freeing) {
-      CHECK(std::chrono::steady_clock::now() < deadline);
-      std::this_thread::yield();
-    }
+    CHECK(infini::rt::test::WaitForFlag(freeing, true, 2s));
     using detail::ReplayBacklogFull;
     const auto before = runtime::launches.load();
     for (std::size_t i = 0; i < ReplayBacklogFull::limit; ++i)

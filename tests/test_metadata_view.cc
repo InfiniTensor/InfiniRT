@@ -33,54 +33,36 @@ static_assert(std::is_same_v<decltype(std::declval<MetadataView&>().begin()),
 
 void TestEmptyView(TestContext* context) {
   const MetadataView empty;
-  context->Expect(empty.empty(), "A default `MetadataView` should be empty.");
-  context->ExpectEqual(empty.size(), std::size_t{0},
-                       "A default `MetadataView` should have size zero.");
-  context->Expect(empty.data() == nullptr,
-                  "A default `MetadataView` should have null data.");
-  context->Expect(empty.begin() == nullptr,
-                  "A default `MetadataView` should have a null begin.");
-  context->Expect(empty.end() == nullptr,
-                  "A default `MetadataView` should have a null end.");
-  context->Expect(empty.cbegin() == empty.begin(),
-                  "Empty `begin()` and `cbegin()` should agree.");
-  context->Expect(empty.cend() == empty.end(),
-                  "Empty `end()` and `cend()` should agree.");
+  RT_EXPECT(context, empty.empty());
+  RT_EXPECT(context, empty.size() == std::size_t{0});
+  RT_EXPECT(context, empty.data() == nullptr);
+  RT_EXPECT(context, empty.begin() == nullptr);
+  RT_EXPECT(context, empty.end() == nullptr);
+  RT_EXPECT(context, empty.cbegin() == empty.begin());
+  RT_EXPECT(context, empty.cend() == empty.end());
 
   const std::array<std::size_t, 1> storage{7};
   const MetadataView empty_at_data{storage.data(), 0};
-  context->Expect(empty_at_data.begin() == storage.data(),
-                  "An empty `MetadataView` should preserve non-null data.");
-  context->Expect(empty_at_data.end() == storage.data(),
-                  "An empty `MetadataView` should end at its data pointer.");
+  RT_EXPECT(context, empty_at_data.begin() == storage.data());
+  RT_EXPECT(context, empty_at_data.end() == storage.data());
 }
 
 void TestAccessors(TestContext* context) {
   std::array<std::size_t, 3> storage{2, 4, 6};
   const MetadataView view{storage.data(), storage.size()};
 
-  context->Expect(!view.empty(),
-                  "A `MetadataView` with values should not be empty.");
-  context->ExpectEqual(view.size(), storage.size(),
-                       "`MetadataView` should report its size.");
-  context->Expect(view.data() == storage.data(),
-                  "`MetadataView` should preserve its data pointer.");
-  context->ExpectEqual(view.front(), std::size_t{2},
-                       "`front()` should expose the first value.");
-  context->ExpectEqual(view[1], std::size_t{4},
-                       "`operator[]` should expose the selected value.");
-  context->ExpectEqual(view.back(), std::size_t{6},
-                       "`back()` should expose the final value.");
-  context->Expect(view.begin() == view.cbegin(),
-                  "`begin()` and `cbegin()` should agree.");
-  context->Expect(view.end() == view.cend(),
-                  "`end()` and `cend()` should agree.");
-  context->Expect(view.end() == storage.data() + storage.size(),
-                  "`end()` should follow the final value.");
+  RT_EXPECT(context, !view.empty());
+  RT_EXPECT(context, view.size() == storage.size());
+  RT_EXPECT(context, view.data() == storage.data());
+  RT_EXPECT(context, view.front() == std::size_t{2});
+  RT_EXPECT(context, view[1] == std::size_t{4});
+  RT_EXPECT(context, view.back() == std::size_t{6});
+  RT_EXPECT(context, view.begin() == view.cbegin());
+  RT_EXPECT(context, view.end() == view.cend());
+  RT_EXPECT(context, view.end() == storage.data() + storage.size());
 
   storage[1] = 8;
-  context->ExpectEqual(view[1], std::size_t{8},
-                       "`MetadataView` should observe its referenced storage.");
+  RT_EXPECT(context, view[1] == std::size_t{8});
 }
 
 void TestViewEquality(TestContext* context) {
@@ -93,10 +75,8 @@ void TestViewEquality(TestContext* context) {
   const infini::rt::detail::MetadataView<unsigned int> different_view{
       different_values.data(), different_values.size()};
 
-  context->Expect(view == equal_view && equal_view == view,
-                  "Compatible `MetadataView` types should compare by value.");
-  context->Expect(view != different_view && different_view != view,
-                  "`MetadataView` should detect unequal values.");
+  RT_EXPECT(context, view == equal_view && equal_view == view);
+  RT_EXPECT(context, view != different_view && different_view != view);
 }
 
 void TestRangeEquality(TestContext* context) {
@@ -105,26 +85,19 @@ void TestRangeEquality(TestContext* context) {
 
   const std::array<std::size_t, 3> equal_array{1, 2, 3};
   const std::array<std::size_t, 3> different_array{1, 2, 4};
-  context->Expect(view == equal_array && equal_array == view,
-                  "`MetadataView` and `std::array` should compare by value.");
-  context->Expect(
-      view != different_array && different_array != view,
-      "`MetadataView` and `std::array` should detect unequal values.");
+  RT_EXPECT(context, view == equal_array && equal_array == view);
+  RT_EXPECT(context, view != different_array && different_array != view);
 
   const std::vector<std::size_t> equal_vector{1, 2, 3};
   const std::vector<std::size_t> shorter_vector{1, 2};
-  context->Expect(view == equal_vector && equal_vector == view,
-                  "`MetadataView` and `std::vector` should compare by value.");
-  context->Expect(view != shorter_vector && shorter_vector != view,
-                  "`MetadataView` should detect a different range size.");
+  RT_EXPECT(context, view == equal_vector && equal_vector == view);
+  RT_EXPECT(context, view != shorter_vector && shorter_vector != view);
 
   const SmallVector equal_small_vector{1, 2, 3};
   const SmallVector different_small_vector{1, 2, 4};
-  context->Expect(view == equal_small_vector && equal_small_vector == view,
-                  "`MetadataView` and `SmallVector` should compare by value.");
-  context->Expect(
-      view != different_small_vector && different_small_vector != view,
-      "`MetadataView` and `SmallVector` should detect unequal values.");
+  RT_EXPECT(context, view == equal_small_vector && equal_small_vector == view);
+  RT_EXPECT(context,
+            view != different_small_vector && different_small_vector != view);
 }
 
 }  // namespace

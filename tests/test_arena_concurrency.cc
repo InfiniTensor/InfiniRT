@@ -9,6 +9,7 @@
 
 #include "../src/pool_activity.h"
 #include "device_probe.h"
+#include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
@@ -17,15 +18,7 @@ constexpr size_t workers = 6, unit = 4096, capacity = unit * 128;
 void check(bool ok) {
   if (!ok) throw std::runtime_error("concurrent Arena invariant");
 }
-template <class F>
-void invalid(F f) {
-  try {
-    f();
-  } catch (const std::invalid_argument&) {
-    return;
-  }
-  throw std::runtime_error("foreign allocation accepted");
-}
+constexpr auto invalid = test::ExpectThrows<std::invalid_argument>;
 
 // Retirement must drain both colliding checkouts and calls admitted before
 // the switch to parallel mode, then reopen admission.

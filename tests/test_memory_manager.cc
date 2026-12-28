@@ -11,6 +11,7 @@
 
 #include "../src/private_pool_retirement.h"
 #include "device_probe.h"
+#include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
@@ -19,15 +20,8 @@ namespace r = infini::rt::runtime;
 void check(bool ok) {
   if (!ok) throw std::runtime_error("memory manager invariant failed");
 }
-template <class E, class F>
-void rejects(F f) {
-  try {
-    f();
-  } catch (const E&) {
-    return;
-  }
-  throw std::runtime_error("operation should have failed");
-}
+template <class Error>
+constexpr auto rejects = test::ExpectThrows<Error>;
 
 // External policy with one fixed slot and no dependency on any pool policy.
 // It reuses the slot only on the same stream.

@@ -199,7 +199,15 @@ void legacy_slices(Device device, r::Stream consumer) {
     pool.deallocate(left);
     pool.begin_pin_mode();
     check(pool.retain_for_capture(middle));
+    check(pool.retain_for_capture(middle));  // Deduplicate within one capture.
+    auto first = pool.commit_pin_mode();
+    pool.begin_pin_mode();
+    check(pool.retain_for_capture(middle));
+    pool.cancel_pin_mode();
+    pool.begin_pin_mode();
+    check(pool.retain_for_capture(middle));
     auto lease = pool.commit_pin_mode();
+    first.reset();
     pool.deallocate(middle);
     pool.deallocate(left);
     pool.deallocate(right);
