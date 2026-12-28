@@ -122,6 +122,12 @@ void lifecycle(Device d) {
     auto stats = peer.stats();
     if (pooled) {
       CHECK(stats.active_allocations == 3 && stats.requested_bytes == 1024);
+      MemoryPoolOptions previous;
+      previous.free_percent = 80;
+      MultiStreamMemoryPool joined(d, previous);
+      CHECK(joined.stats().active_allocations == 3 &&
+            joined.stats().device_reserved_bytes ==
+                stats.device_reserved_bytes);
     } else if (!host) {
       CHECK(!stats.capacity_bytes && !stats.device_reserved_bytes);
     }

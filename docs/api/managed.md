@@ -472,6 +472,17 @@ to 64 MiB. The reservation stays until the last owner is reclaimed.
 Each device and native context has one arena in the loaded runtime.
 Default handles join its configuration, including an explicit capacity.
 Incompatible explicit settings fail before any additional reservation.
+
+Older binaries passed `free_percent = 80` with all other fields at their
+defaults, even for `MemoryManager(device)`. This exact request may join
+an existing automatic Arena. It is indistinguishable from explicitly
+setting only `free_percent = 80`. The first creator still determines the
+reservation. If the old caller creates it first, 80% of free memory applies.
+Joining never resizes an Arena. Other percentages and conflicting capacity,
+reserve, alignment, reuse or budget settings are still checked. Upgrade
+the shared library before deploying new callers. When rolling back to a
+runtime that predates automatic sizing, roll back those callers as well.
+
 On backends with a device-scoped allocation contract, all participants
 must use one compatible context per device. When a native context driver
 is required, failure to identify a context never permits address sharing

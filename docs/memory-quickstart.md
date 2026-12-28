@@ -134,6 +134,8 @@ void consume(rt::MemoryClient& dst, const rt::Tensor& input) {
 
 显式设置 `free_percent` 为 1 到 100 时，改按空闲显存的百分比计算。默认值 0 表示自动。指定字节容量可以覆盖比例，仍须遵守设备预算和 `reserve_bytes`。CPU 池默认容量保持 64 MiB。
 
+新旧调用方混用时，先升级共享运行库。旧版 `MemoryManager(device)` 会把 80 当作默认比例传入。若其余选项都为默认值，这与手写 `free_percent = 80` 无法区分，两者均可加入已有的自动 Arena。容量由首个创建者决定，后续加入不会扩容或另建池。需要指定 80% 时请在其他调用方之前创建池。若回退到不支持自动比例的旧运行库，请同时回退调用方。
+
 旧接口 `ReusableMemoryPool(device)` 默认加入共享 Arena。个别调用方需要独立的本地缓存时，可以使用 `ReusableMemoryPool(device, MemoryPoolPolicy::OnDemand)`。Direct 会在释放未固定的块后归还原生分配，不能依赖它在图捕获期间复用已释放的预热块。进程级策略环境变量也会影响新接口。
 
 显式管理器与默认接口只有在都选用兼容 Arena 时才共享。销毁用户原生上下文前，完成在途任务、归还所有地址并释放持有者，按需退役借用流，调用 `runtime::ReleaseMemoryPool()` 释放原始接口保留的池引用。
