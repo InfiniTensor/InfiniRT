@@ -150,6 +150,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       segments.emplace(device_, backing->stream(), caps.async_allocation,
                        caps.last_error);
     general.keep_local = plan->keep_local;
+    general.protect(plan->split_boundary);
     if (plan->capacity) {
       if (device.type() == runtime::generated_detail::kDefaultDeviceType)
         owned_context.bind(device.index(), context.context);
@@ -511,8 +512,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     const auto boundary = plan->split_boundary;
     {
       auto available = [&](Region& region) {
-        return region.available(size, stream, plan->prefer_handoff, boundary,
-                                capture);
+        return region.available(size, stream, plan->prefer_handoff, capture);
       };
       auto* block = plan->small(bytes, lifetime) ? available(small) : nullptr;
       if (!block) block = available(general);
@@ -570,11 +570,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     // OnDemand adds disjoint segments to the same spatial index. A
     // growing shape can leave reusable tail space on its own stream.
     // Protected segments must not mask the small-request growth history.
-    auto segment = general.largest();
-    if (size < boundary && segment >= boundary)
-      segment = std::max({general.ready.largest_below(boundary),
-                          general.retired.largest_below(boundary),
-                          general.runs.largest_below(boundary)});
+    auto segment = general.largest(size < boundary ? boundary : 0);
     lock.unlock();
     std::byte* data = nullptr;
     detail::NativeSegment physical;
@@ -593,7 +589,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
         // different lane. A live sibling prevents returning its segment
         // to the SDK, but after the fence this slice is ready to use.
         lock.lock();
-        if (auto* idle = general.ready.fit(size)) {
+        if (auto* idle = general.ready_fit(size)) {
           auto selected = claim(*idle, size, false, stream);
           try {
             auto& result =
@@ -992,8 +988,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     if (!checkpoints.empty()) finish_checkpoints(disposing);
     std::unique_lock<std::mutex> lock(mutex);
     collect();
-    const bool has_retired =
-        general.retired.largest() || small.retired.largest();
+    const bool has_retired = general.pending_bytes || small.pending_bytes;
     if (dirty && has_retired && device_.type() != Device::Type::kCpu) {
       decltype(checkpoints) next;
       for (auto& entry : blocks) {

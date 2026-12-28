@@ -65,7 +65,7 @@ struct PoolSpace {
     }
     Region& region;
     Lane* lane = nullptr;
-    bool indexed = false, parked = false;
+    bool indexed = false, parked = false, migratable = false;
     Block *before = nullptr, *after = nullptr, *next = nullptr;
     NativeSegment segment;
     ExtentLink<Block> local, global;
@@ -80,7 +80,7 @@ struct PoolSpace {
   using Blocks = std::unordered_map<std::byte*, Block>;
   struct Lane {
     explicit Lane(std::size_t limit) : idle(limit) {}
-    FreeExtents<Block, &Block::local> idle;
+    FreeExtents<Block, &Block::local> idle, whole{SIZE_MAX};
     std::size_t owners = 0;
   };
 
@@ -88,72 +88,122 @@ struct PoolSpace {
     using Index = FreeExtents<Block, &Block::global>;
     using Lengths = FreeExtents<Block, &Block::by_length, &Block::length>;
     using Ends = FreeExtents<Block, &Block::by_end, &Block::end>;
-    Index ready{SIZE_MAX}, retired{SIZE_MAX};
+    struct Indexes {
+      Index ready{SIZE_MAX}, retired{SIZE_MAX};
+      FreeExtents<Block, &Block::by_migration> movable{SIZE_MAX};
+    };
+    // Disjoint trees reuse the same intrusive links. Only an opt-in
+    // OnDemand pool creates the second set of region roots.
+    struct Protected : Indexes {
+      explicit Protected(std::size_t bytes) : boundary(bytes) {}
+      const std::size_t boundary;
+    };
+    Indexes regular;
+    std::unique_ptr<Protected> whole;
     Lengths runs{SIZE_MAX};
     Ends ends{SIZE_MAX};
-    FreeExtents<Block, &Block::by_migration> movable{SIZE_MAX};
     std::unordered_map<Stream, Lane> lanes;
     // One detached metadata node per region amortizes alternating tensor
     // sizes without retaining device memory or a high-water-mark slab.
     Blocks::node_type spare;
     std::byte* base = nullptr;
-    std::size_t limit = SIZE_MAX;
     // Count each idle fragment once, independent of its secondary indexes.
     std::size_t ready_bytes = 0, pending_bytes = 0;
     bool keep_local = false;
 
+    void protect(std::size_t bytes) {
+      if (bytes) whole = std::make_unique<Protected>(bytes);
+    }
+
     void init(std::byte* start, std::size_t bytes) {
       base = start;
-      limit = bytes;
-      ready = Index(bytes);
-      retired = Index(bytes);
+      regular.ready = Index(bytes);
+      regular.retired = Index(bytes);
       runs = Lengths(bytes);
       ends = Ends(bytes);
     }
 
-    std::size_t largest() const {
-      return std::max({ready.largest(), retired.largest(), runs.largest()});
+    std::size_t largest(std::size_t below = 0) const {
+      if (below)
+        return std::max({regular.ready.largest_below(below),
+                         regular.retired.largest_below(below),
+                         runs.largest_below(below)});
+      auto n = std::max(
+          {regular.ready.largest(), regular.retired.largest(), runs.largest()});
+      if (whole)
+        n = std::max({n, whole->ready.largest(), whole->retired.largest()});
+      return n;
+    }
+
+    template <class Tree>
+    static Block* fit(std::size_t bytes, const Tree& index, const Tree* other) {
+      auto* b = index.fit(bytes);
+      if (other && (!b || b->size != bytes)) {
+        auto* alt = other->fit(bytes);
+        if (alt && (!b || alt->size < b->size)) return alt;
+      }
+      return b;
+    }
+
+    Block* ready_fit(std::size_t bytes) const {
+      return fit(bytes, regular.ready,
+                 whole && bytes >= whole->boundary ? &whole->ready : nullptr);
     }
 
     Block* available(std::size_t bytes, Stream stream, bool prefer_handoff,
-                     std::size_t boundary = 0, bool capture = false) {
-      // Filter within each index, preserving stream order and same-size peers.
-      auto fit = [&](const auto& index) {
-        if (bytes >= boundary) return index.fit(bytes);
-        return index.fit_if(bytes, [boundary](const Block& b) {
-          return b.size < boundary || b.before || b.after;
-        });
-      };
+                     bool capture = false) {
+      auto* extra = whole && bytes >= whole->boundary ? whole.get() : nullptr;
       auto it = lanes.find(stream);
       if (it != lanes.end()) {
-        auto* b = fit(it->second.idle);
+        auto& lane = it->second;
+        auto* b = fit(bytes, lane.idle, extra ? &lane.whole : nullptr);
         if (b && (!capture || b->readers.empty())) return b;
       }
       // Capture may only consume reader-free blocks on the warmed lane.
       if (capture) return nullptr;
       if (!prefer_handoff)
-        if (auto* b = fit(ready)) return b;
-      auto* b = keep_local ? fit(movable) : fit(retired);
+        if (auto* b = ready_fit(bytes)) return b;
+      auto* b =
+          keep_local
+              ? fit(bytes, regular.movable, extra ? &extra->movable : nullptr)
+              : fit(bytes, regular.retired, extra ? &extra->retired : nullptr);
       if (b) return b;
       if (prefer_handoff)
-        if (auto* free = fit(ready)) return free;
-      // A run must not bypass LocalFirst when a protected single fragment
-      // already fits. An allocation failure releases that protection.
-      if (keep_local && retired.largest() >= bytes) return nullptr;
+        if (auto* free = ready_fit(bytes)) return free;
+      // Only eligible single blocks can prevent a cross-stream claim.
+      if (keep_local && (regular.retired.largest() >= bytes ||
+                         (extra && extra->retired.largest() >= bytes)))
+        return nullptr;
       return runs.fit(bytes);
     }
 
-    // The tail of each equal-size list is the one reserved local block.
-    // Removing it during trim promotes its immediate predecessor.
+    bool separate(const Block& b) const {
+      return whole && b.size >= whole->boundary && !b.before && !b.after;
+    }
+    // LocalFirst reserves one block per size across both trees.
+    Block* peer(Block& b) const {
+      if (b.local.prev) return b.local.prev;
+      if (b.local.next) return b.local.next;
+      if (!whole || b.size < whole->boundary) return nullptr;
+      auto& other = separate(b) ? b.lane->idle : b.lane->whole;
+      auto* p = other.fit(b.size);
+      return p && p->size == b.size ? p : nullptr;
+    }
+
     void index(Block& b) noexcept {
       assert(!b.indexed);
+      const bool large = separate(b);
+      auto& indexes = large ? *whole : regular;
       if (b.lane) {
-        b.lane->idle.insert(&b);
-        retired.insert(&b);
+        (large ? b.lane->whole : b.lane->idle).insert(&b);
+        indexes.retired.insert(&b);
         pending_bytes += b.size;
-        if (keep_local && b.local.next) movable.insert(&b);
+        if (keep_local && peer(b)) {
+          b.migratable = true;
+          indexes.movable.insert(&b);
+        }
       } else {
-        ready.insert(&b);
+        indexes.ready.insert(&b);
         ready_bytes += b.size;
       }
       b.indexed = true;
@@ -161,18 +211,20 @@ struct PoolSpace {
 
     void unindex(Block& b) noexcept {
       assert(b.indexed);
+      const bool large = separate(b);
+      auto& indexes = large ? *whole : regular;
       if (b.lane) {
         if (keep_local) {
-          if (b.local.next)
-            movable.remove(&b);
-          else if (b.local.prev)
-            movable.remove(b.local.prev);
+          if (auto* p = b.migratable ? &b : peer(b)) {
+            (separate(*p) ? *whole : regular).movable.remove(p);
+            p->migratable = false;
+          }
         }
-        b.lane->idle.remove(&b);
-        retired.remove(&b);
+        (large ? b.lane->whole : b.lane->idle).remove(&b);
+        indexes.retired.remove(&b);
         pending_bytes -= b.size;
       } else {
-        ready.remove(&b);
+        indexes.ready.remove(&b);
         ready_bytes -= b.size;
       }
       b.indexed = false;
@@ -244,7 +296,9 @@ struct PoolSpace {
   }
 
   static Lane* retain(Region& region, Stream stream) {
-    auto& lane = region.lanes.try_emplace(stream, region.limit).first->second;
+    auto& lane =
+        region.lanes.try_emplace(stream, region.regular.ready.key_limit())
+            .first->second;
     ++lane.owners;
     return &lane;
   }

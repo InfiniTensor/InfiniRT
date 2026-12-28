@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "../src/segment_provider.h"
 #include "device_probe.h"
 
 using namespace infini::rt;
@@ -510,6 +511,25 @@ int main(int argc, char** argv) {
   exercise(d, a, b);
   if (a && b && a != b) pressure(d, a, b);
   local_first(d, a, b, c);
+#ifndef _WIN32
+  if (a && b && c && detail::CanRecoverAllocation(d.type())) {
+    // An intact segment cannot hide a run spanning two producer streams.
+    check(setenv("INFINIRT_ON_DEMAND_SPLIT_BYTES", "4096", 1) == 0);
+    MultiStreamMemoryPool pool(d, {MemoryPoolPolicy::OnDemand});
+    auto* whole = pool.allocate(4096, a);
+    auto* span = pool.allocate(2048, a);
+    pool.release(span);
+    auto* left = pool.allocate(1024, a);
+    auto* right = pool.allocate(1024, a);
+    pool.acquire(right, b);
+    pool.release(left);
+    pool.release(right);
+    pool.release(whole);
+    auto joined = pool.allocate_shared(2048, c);
+    check(joined.get() == span && pool.allocate_shared(4096, a).get() == whole);
+    check(unsetenv("INFINIRT_ON_DEMAND_SPLIT_BYTES") == 0);
+  }
+#endif
   check(r::StreamDestroy(a) == r::kSuccess &&
         r::StreamDestroy(b) == r::kSuccess &&
         r::StreamDestroy(c) == r::kSuccess);

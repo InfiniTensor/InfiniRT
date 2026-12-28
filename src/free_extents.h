@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <cstdint>
 
 namespace infini::rt::detail {
 
@@ -74,6 +73,8 @@ class FreeExtents {
     while (top_ <= capacity / 2) top_ <<= 1;
   }
 
+  // A per-stream tree can reuse the region's key range.
+  std::size_t key_limit() const { return top_ | (top_ - 1); }
   std::size_t largest() const { return maximum(root_); }
 
   Block* fit(std::size_t size) const {
@@ -99,18 +100,6 @@ class FreeExtents {
       p = (limit & bit) ? l.right : l.left;
     }
     return best;
-  }
-
-  // Only filtered lookups need to visit peers or a larger size class.
-  template <class Accept>
-  Block* fit_if(std::size_t size, Accept accept) const {
-    while (auto* head = fit(size)) {
-      for (auto* p = head; p; p = link(p).next)
-        if (accept(*p)) return p;
-      if (key(head) == SIZE_MAX) break;
-      size = key(head) + 1;
-    }
-    return nullptr;
   }
 
   void insert(Block* p) {
