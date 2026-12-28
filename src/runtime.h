@@ -61,6 +61,12 @@ struct RuntimeBase {
   // Pooling by ordinal is opt-in. An unavailable context driver must
   // never silently collapse separate user contexts into one arena.
   static constexpr bool kDeviceScopedAllocations = false;
+  // Optional proof for a live, owned stream. Fall back to a full context
+  // lookup unless the backend can verify the implicit binding on this call.
+  struct OwnedStreamContext {
+    void bind(int, void*) noexcept {}
+    bool matches(int) const noexcept { return false; }
+  };
   static constexpr bool kDeviceSynchronizeSupported = true;
   static constexpr bool kMemoryInfoSupported = true;
   static constexpr int kUnsupportedMemoryPolicy = 1;

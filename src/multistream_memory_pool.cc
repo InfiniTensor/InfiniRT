@@ -151,6 +151,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
                        caps.last_error);
     general.keep_local = plan->keep_local;
     if (plan->capacity) {
+      if (device.type() == runtime::generated_detail::kDefaultDeviceType)
+        owned_context.bind(device.index(), context.context);
       // The reservation has a single owner. Do not bury its release
       // inside a nested allocator destructor that cannot signal failure.
       const auto physical = reservation.physical_bytes();
@@ -397,7 +399,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       // The single-stream pool owns this stream through retirement.
       // Its binding cannot change. Check the current thread's context,
       // without re-querying the immutable stream owner on every hit.
-      if (caps.current_context || caps.stream_context) {
+      if ((caps.current_context || caps.stream_context) &&
+          !owned_context.matches(device.index())) {
         const auto active = runtime::AllocationContext(device);
         if (!active.valid() || active.context != context.context)
           validate_context(stream);
@@ -1123,6 +1126,8 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
   detail::StreamDependencies dependencies;
   runtime::ExtensionCapabilities caps;
   runtime::GraphContext context;
+  runtime::generated_detail::DefaultErrorRuntime::OwnedStreamContext
+      owned_context;
   std::mutex mutex;
   std::optional<detail::AllocationPlan> plan;
   detail::PoolActivity activity;
