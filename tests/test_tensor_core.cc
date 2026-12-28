@@ -201,7 +201,10 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
   for (std::size_t i = 0; i < bits.size(); ++i) bits[i] = 0x7f00 + i;
   CHECK(r::Memcpy(rows.mutable_data(), bits.data(), rows.nbytes(),
                   r::kMemcpyHostToDevice) == r::kSuccess);
-  auto packed = rows.narrow(1, 32, 32).clone(&maker, s);
+  auto blocks =
+      maker.empty({{2, 17, 32}, DataType::kBFloat16, {}}).narrow(1, 1, 16);
+  blocks.copy_from(rows.narrow(1, 32, 32).reshape_view({2, 16, 32}), s);
+  auto packed = blocks.contiguous(&maker, s).reshape_view({32, 32});
   rows.narrow(1, 64, 32).copy_from(packed, s);
   CHECK(r::Memcpy(copied.data(), rows.data(), rows.nbytes(),
                   r::kMemcpyDeviceToHost) == r::kSuccess);
