@@ -52,8 +52,15 @@ class PerformanceGate(unittest.TestCase):
         good = f"\tlibinfinirt.so => {rt} (0x1234)\n"
         wrong = f"\tlibinfinirt.so => {old} (0x1234)\n"
         missing = "libinfinirt.so => not found\n"
-        for deps in ("", wrong, good * 2, missing, good + missing, good + wrong,
-                     good + f"/other/libinfinirt.so (0x55)\n"):
+        for deps in (
+            "",
+            wrong,
+            good * 2,
+            missing,
+            good + missing,
+            good + wrong,
+            good + "/other/libinfinirt.so (0x55)\n",
+        ):
             with self.subTest(deps=deps), self.assertRaises(RuntimeError):
                 paired.mapped_runtime(deps, rt)
         with self.assertRaises(RuntimeError):
@@ -82,23 +89,24 @@ class PerformanceGate(unittest.TestCase):
 
     def test_child_device_selection(self):
         for mask in (None, "", "3,1", "GPU-example"):
-            env = dict(
-                HOME="/",
-                CUDA_HOME="/",
-                NCCL_HOME="/",
-                LM_PYTHON="python",
-                LM_SITE="/",
-                QWEN_MODEL="/",
-                CUDA_DEVICE_ORDER="PCI_BUS_ID",
-            )
+            env = {
+                "HOME": "/",
+                "CUDA_HOME": "/",
+                "NCCL_HOME": "/",
+                "LM_PYTHON": "python",
+                "LM_SITE": "/",
+                "QWEN_MODEL": "/",
+                "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            }
             if mask is not None:
                 env["CUDA_VISIBLE_DEVICES"] = mask
             result = subprocess.CompletedProcess(
                 [], 0, 'DEVICE 00:01.0 12080 12040\nJSON {"us": 1}'
             )
-            with patch.dict(os.environ, env, clear=True), patch.object(
-                subprocess, "run", return_value=result
-            ) as run:
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(subprocess, "run", return_value=result) as run,
+            ):
                 row = real_sample("graph", "B", 1, "probe")
                 self.assertEqual(
                     row["device"],
@@ -112,8 +120,9 @@ class PerformanceGate(unittest.TestCase):
         def changed(case, group, index, item):
             return {"us": 100, "device": index}
 
-        with patch.object(paired, "sample", changed), self.assertRaisesRegex(
-            RuntimeError, "device or version mismatch"
+        with (
+            patch.object(paired, "sample", changed),
+            self.assertRaisesRegex(RuntimeError, "device or version mismatch"),
         ):
             paired.main(["lm-B"])
 

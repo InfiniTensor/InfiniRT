@@ -11,13 +11,13 @@
 #include <infini/rt.h>
 #endif
 
-#define CHECK(expr)                                                   \
-  do {                                                                \
-    auto status = (expr);                                             \
-    if (status != mcSuccess) {                                        \
-      std::fprintf(stderr, "%s failed: %d\n", #expr, int(status));     \
-      return 2;                                                       \
-    }                                                                 \
+#define CHECK(expr)                                                \
+  do {                                                             \
+    auto status = (expr);                                          \
+    if (status != mcSuccess) {                                     \
+      std::fprintf(stderr, "%s failed: %d\n", #expr, int(status)); \
+      return 2;                                                    \
+    }                                                              \
   } while (false)
 
 int main(int argc, char** argv) {

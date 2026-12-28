@@ -21,6 +21,7 @@
 
 #include "../src/reclamation.h"
 #include "completion_faults.h"
+#include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
@@ -33,15 +34,7 @@ void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-template <class F>
-void rejected(F operation) {
-  try {
-    operation();
-  } catch (const std::logic_error&) {
-    return;
-  }
-  throw std::runtime_error("expected logic_error");
-}
+constexpr auto rejected = test::ExpectThrows<std::logic_error>;
 
 Resources tracked(std::weak_ptr<int>& token) {
   Resources batch;
@@ -51,15 +44,7 @@ Resources tracked(std::weak_ptr<int>& token) {
   return batch;
 }
 
-template <class F>
-void failed(F operation) {
-  try {
-    operation();
-  } catch (const std::runtime_error&) {
-    return;
-  }
-  throw std::runtime_error("expected backend error");
-}
+constexpr auto failed = test::ExpectThrows<std::runtime_error>;
 
 // Independent queues may close concurrently. Announcing a physical free
 // must stop new closes and wait for the last existing close on every thread.
@@ -314,11 +299,7 @@ void submissions(ExecutionContext ctx, int devices) {
 // Keep the callback independent of the test stack and bound the wait even
 // when a broken submission path synchronizes before returning its handle.
 std::atomic<bool> open{false};
-void CUDART_CB gate(void*) {
-  const auto limit = std::chrono::steady_clock::now() + 5s;
-  while (!open.load() && std::chrono::steady_clock::now() < limit)
-    std::this_thread::sleep_for(1ms);
-}
+void CUDART_CB gate(void*) { test::WaitForFlag(open, true, 5s, 1ms); }
 
 void timeout(ExecutionContext ctx) {
   CompletionQueue queue(ctx);
@@ -373,9 +354,7 @@ void reverse_retirement(ExecutionContext ctx) {
                 ctx.stream,
                 [](void*) {
                   entered = true;
-                  const auto limit = std::chrono::steady_clock::now() + 5s;
-                  while (!released && std::chrono::steady_clock::now() < limit)
-                    std::this_thread::sleep_for(1ms);
+                  test::WaitForFlag(released, true, 5s, 1ms);
                   timed_out = !released;
                 },
                 nullptr) == cudaSuccess,
@@ -398,9 +377,7 @@ void reverse_retirement(ExecutionContext ctx) {
       opener.get();
     } else {
       open = true;
-      const auto limit = std::chrono::steady_clock::now() + 2s;
-      while (!entered && std::chrono::steady_clock::now() < limit)
-        std::this_thread::sleep_for(1ms);
+      test::WaitForFlag(entered, true, 2s, 1ms);
       check(entered && cudaEventQuery(marker) == cudaSuccess,
             "graph was not ready at second gate");
       queue.poll();
@@ -873,13 +850,10 @@ void graphs(ExecutionContext ctx) {
       started = true;
       copy.wait();
     });
-    const auto limit = std::chrono::steady_clock::now() + 5s;
 #ifdef __linux__
-    while (!r::entered_wait.load() && std::chrono::steady_clock::now() < limit)
-      std::this_thread::yield();
+    test::WaitForFlag(r::entered_wait, true, 5s);
 #else
-    while (!started.load() && std::chrono::steady_clock::now() < limit)
-      std::this_thread::yield();
+    test::WaitForFlag(started, true, 5s);
     std::this_thread::sleep_for(20ms);
 #endif
     auto retired = graph.release_async(queue);

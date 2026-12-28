@@ -11,7 +11,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -46,6 +45,9 @@ struct StreamMemoryPool::State : detail::ReclaimNode,
     Block *before = nullptr, *after = nullptr;
     bool whole() const { return !before && !after; }
     bool exact = false;
+    // A pool admits one pin transaction at a time. Older graphs may still
+    // hold leases on this block, independently of the current transaction.
+    bool in_capture = false;
     std::size_t pin_count = 0;
     bool in_use = false;
     std::size_t use_count = 0;
@@ -88,7 +90,6 @@ struct StreamMemoryPool::State : detail::ReclaimNode,
   // Single-stream path. The slice itself is immediately returned to the Arena.
   decltype(all_blocks_)::node_type spare_;
   std::vector<std::shared_ptr<Block>> capture_frozen_blocks_;
-  std::unordered_set<Block*> capture_frozen_block_set_;
   std::mutex mutex_;
 
   detail::PoolLayout layout_;
@@ -155,31 +156,22 @@ struct StreamMemoryPool::State : detail::ReclaimNode,
     }
   }
   std::byte* borrow_(std::size_t size, bool allow_retry) {
-    bool capture = detail::managed_capture_active();
-    if (query_capture_ && !capture) {
-      runtime::CaptureState status;
-      detail::Check(runtime::StreamGetCaptureState(stream_, &status),
-                    "query pool stream capture");
-      capture = status != runtime::CaptureState::Detached;
-    }
     try {
-      return arena_->borrow_(size, stream_, capture);
+      return arena_->borrow_(size, stream_, detail::managed_capture_active());
     } catch (const std::bad_alloc&) {
-      if (allow_retry && !capture) throw detail::Exhausted{};
+      if (allow_retry) {
+        check_growth_();  // Never reclaim or retry inside native capture.
+        throw detail::Exhausted{};
+      }
       throw;
     }
   }
 
   void freeze_for_capture_(const std::shared_ptr<Block>& block) {
     if (pinned_mode_ && pin_owner_ == std::this_thread::get_id() &&
-        !capture_frozen_block_set_.count(block.get())) {
+        !block->in_capture) {
       capture_frozen_blocks_.push_back(block);
-      try {
-        capture_frozen_block_set_.insert(block.get());
-      } catch (...) {
-        capture_frozen_blocks_.pop_back();
-        throw;
-      }
+      block->in_capture = true;
       if (!block->in_use && !block->pin_count && !block->exact) {
         cached_.remove(block.get());
         frozen_.insert(block.get());
@@ -686,8 +678,7 @@ void StreamMemoryPool::begin_pin_mode() {
   std::lock_guard<std::mutex> lock(state_->mutex_);
   if (state_->pinned_mode_ || state_->recovering_)
     throw std::runtime_error("allocator graph capture is already active");
-  if (!state_->capture_frozen_blocks_.empty() ||
-      !state_->capture_frozen_block_set_.empty())
+  if (!state_->capture_frozen_blocks_.empty())
     throw std::runtime_error("allocator pin transaction contains stale blocks");
   if (state_->capture_generation_ == std::numeric_limits<uint64_t>::max())
     throw std::overflow_error("allocator capture generation exhausted");
@@ -707,8 +698,8 @@ StreamMemoryPool::commit_pin_mode() {
           "capture");
     state_->pinned_mode_ = false;
     state_->pin_owner_ = {};
-    blocks = std::move(state_->capture_frozen_blocks_);
-    state_->capture_frozen_block_set_.clear();
+    blocks.swap(state_->capture_frozen_blocks_);
+    for (const auto& block : blocks) block->in_capture = false;
   }
   try {
     auto retained = std::make_shared<PinState>(state_, std::move(blocks));
@@ -725,10 +716,11 @@ void StreamMemoryPool::cancel_pin_mode() {
     throw std::runtime_error(
         "cannot cancel allocator pin mode: another thread owns the graph "
         "capture");
-  for (const auto& block : state_->capture_frozen_blocks_)
+  for (const auto& block : state_->capture_frozen_blocks_) {
+    block->in_capture = false;
     state_->unpin_(*block);
+  }
   retired.swap(state_->capture_frozen_blocks_);
-  state_->capture_frozen_block_set_.clear();
   state_->pinned_mode_ = false;
   state_->pin_owner_ = {};
 }

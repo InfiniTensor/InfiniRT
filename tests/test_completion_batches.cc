@@ -2,6 +2,7 @@
 #include <stdexcept>
 
 #include "../src/completion_queue.h"
+#include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
@@ -10,14 +11,21 @@ void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-template <class F>
-void failed(F operation) {
-  try {
-    operation();
-  } catch (const std::runtime_error&) {
-    return;
-  }
-  throw std::runtime_error("expected backend error");
+constexpr auto failed = test::ExpectThrows<std::runtime_error>;
+
+struct Permit {
+  bool active = true;
+  static bool completed(int, bool) { return false; }
+};
+
+template <class Ops, class Marker = Permit>
+using Queue =
+    detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops, Marker>;
+
+template <class Q>
+void drain(Q& q) {
+  q.collect(true);
+  q.close_events();
 }
 
 void batched_cleanup() {
@@ -33,19 +41,17 @@ void batched_cleanup() {
     }
   };
   int destroyed = 0;
-  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops> queue(
-      Ops{&destroyed});
+  Queue<Ops> queue(1, Ops{&destroyed});
   auto owner = std::make_shared<int>(0);
-  queue.retire(1, owner);
-  queue.retire(2, owner);
-  // Seal both lanes before waiting so the second cannot reuse the first
-  // event. This exercises destruction of two independent native handles.
+  queue.retire(owner);
   queue.collect(false, true);
-  failed([&] { queue.collect(true); });
+  queue.retire(owner);  // Force a second event while the first is busy.
+  queue.collect(false, true);
+  failed([&] { drain(queue); });
   check(queue.drained() && destroyed == 2 && owner.use_count() == 1,
         "cleanup failure blocked another event");
-  queue.retire(1, owner);
-  queue.collect(true);
+  queue.retire(owner);
+  drain(queue);
   check(destroyed == 3, "destroyed event retried");
 }
 
@@ -75,13 +81,13 @@ void move_only_batches() {
   };
   int created = 0, released = 0;
   bool ready = false;
-  detail::CompletionQueue<int, int, std::unique_ptr<Owner>, Ops> queue(
-      Ops{created, ready});
+  detail::CompletionQueue<int, int, std::unique_ptr<Owner>, Ops, Permit> queue(
+      1, Ops{created, ready});
   for (int round = 0; round < 3; ++round) {
     ready = false;
     for (int size : {1, 16}) {
       for (int i = 0; i < size; ++i)
-        queue.retire(1, std::make_unique<Owner>(released));
+        queue.retire(std::make_unique<Owner>(released));
       queue.collect(false, true);
     }
     check(released == round * 17, "pending batch released an owner");
@@ -90,7 +96,7 @@ void move_only_batches() {
     check(released == (round + 1) * 17 && created == 2 && queue.empty(),
           "completed batch retained owners or lost reusable events");
   }
-  queue.collect(true);
+  drain(queue);
   check(queue.drained() && released == 51, "drain released owners twice");
 }
 
@@ -109,19 +115,20 @@ void deferred_checkpoint() {
     void wait(int) {}
     void destroy(int) {}
   };
-  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops, Permit> queue;
+  Queue<Ops, Permit> busy(3), ready(2), broken(1);
   auto owner = std::make_shared<int>(0);
-  queue.retire(2, owner);
-  queue.collect(false, true);
-  check(!queue.deferred() && owner.use_count() == 1, "idle batch retained");
-  queue.retire(3, owner);
-  queue.collect(false, true);
-  check(queue.deferred() && owner.use_count() == 2, "busy batch retired");
-  queue.retire(1, owner);
-  failed([&] { queue.collect(false, true); });
-  check(queue.deferred() && owner.use_count() == 3, "query lost ownership");
-  queue.collect(true);
-  check(queue.drained() && !queue.deferred() && owner.use_count() == 1,
+  busy.retire(owner);
+  ready.retire(owner);
+  busy.collect(false, true);
+  ready.collect(false, true);
+  check(busy.deferred() && !ready.deferred() && owner.use_count() == 2,
+        "an independent stream must retire while the first is busy");
+  broken.retire(owner);
+  failed([&] { broken.collect(false, true); });
+  check(broken.deferred() && owner.use_count() == 3, "query lost ownership");
+  drain(broken);
+  drain(busy);
+  check(busy.drained() && broken.drained() && owner.use_count() == 1,
         "stream wait did not retire deferred batches");
 }
 
@@ -154,13 +161,12 @@ void recover_marker(bool create_failure, int failures) {
     void wait(int event) { ready(event); }
     void destroy(int) { ++c.destroyed; }
   };
-  detail::CompletionQueue<int, int, std::shared_ptr<int>, Ops> queue(
-      Ops{c, create_failure, failures});
+  Queue<Ops> queue(1, Ops{c, create_failure, failures});
   auto earlier = std::make_shared<int>(0), later = std::make_shared<int>(1);
-  queue.retire(1, earlier);
+  queue.retire(earlier);
   queue.collect(false, true);
   c.ready = true;
-  queue.retire(1, later);
+  queue.retire(later);
   for (int i = 0; i < failures; ++i) {
     try {
       queue.collect(i != 0, true);
@@ -172,7 +178,7 @@ void recover_marker(bool create_failure, int failures) {
             "failed seal lost ownership or blocked earlier work");
     }
   }
-  queue.collect(true);
+  drain(queue);
   check(queue.drained() && earlier.use_count() == 1 && later.use_count() == 1 &&
             c.created == c.destroyed && c.attempts == failures + 1,
         "marker did not recover");

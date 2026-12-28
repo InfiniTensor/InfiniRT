@@ -17,7 +17,9 @@ OUT = ROOT / "evidence"
 
 
 def driver_paths(driver):
-    paths = [Path(line) for line in driver.with_suffix(".paths").read_text().splitlines()]
+    paths = [
+        Path(line) for line in driver.with_suffix(".paths").read_text().splitlines()
+    ]
     if len(paths) != 2 or any(not p.is_absolute() or not p.is_dir() for p in paths):
         raise ValueError(f"Invalid library directories for {driver}")
     return paths

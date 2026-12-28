@@ -114,7 +114,8 @@ runtime::Error Reclaimer::retry_storage() {
   if (!has_retries.load() || managed_capture_active()) return runtime::kSuccess;
   int index = -1;
   Check(runtime::GetDevice(&index), "get storage retry device");
-  auto current = runtime::AllocationContext(Device(runtime_device_type(), index));
+  auto current =
+      runtime::AllocationContext(Device(runtime_device_type(), index));
   ReclaimNode* batch = nullptr;
   {
     std::lock_guard<std::mutex> lock(retry_mutex);

@@ -3,11 +3,13 @@
 #include <dlfcn.h>
 #include <infini/rt.h>
 #include <infini/rt/multistream_memory_pool.h>
+#include <infini/rt/stream_memory_pool.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <thread>
 
 #include "device_probe.h"
@@ -227,6 +229,69 @@ void retry_primary() {
   OK(cuDevicePrimaryCtxRelease(device));
 }
 
+// A warm owned stream must reject a different pushed context even when
+// cudaGetDevice still reports the same ordinal.
+void owned_stream_context() {
+  using namespace infini::rt;
+  Device d(Device::Type::kHygon, 0);
+  MultiStreamMemoryPool arena(d, {MemoryPoolPolicy::Arena, 1 << 20});
+  StreamMemoryPool pool(d, MemoryPoolPolicy::Arena);
+  auto reuse = [&] { pool.deallocate(pool.allocate(4096)); };
+  reuse();
+  CUdevice device{};
+  CUcontext primary{}, other{}, popped{};
+  OK(cuDeviceGet(&device, 0));
+  OK(cuDevicePrimaryCtxRetain(&primary, device));
+  OK(cuCtxPushCurrent(primary));
+  reuse();
+  OK(cuCtxPopCurrent(&popped));
+  CHECK(popped == primary);
+  OK(cuCtxCreate(&other, 0, device));
+  CHECK(other != primary);
+  bool rejected = false;
+  try {
+    reuse();
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  CHECK(rejected);
+  OK(cuCtxPopCurrent(&popped));
+  CHECK(popped == other);
+  OK(cuCtxDestroy(other));
+  OK(cuDevicePrimaryCtxRelease(device));
+  reuse();
+
+  // Native capture may consume warmed slices but never untouched capacity.
+  pool.begin_pin_mode();
+  OK(r::StreamBeginCapture(pool.stream(),
+                           r::StreamCaptureMode::kStreamCaptureModeRelaxed));
+  auto* warm = pool.allocate(4096);
+  bool reclaimed = false;
+  bool missed = false;
+  try {
+    pool.allocate_on_stream(4096, pool.stream(), [&] { reclaimed = true; });
+  } catch (const std::runtime_error&) {
+    missed = true;
+  }
+  CHECK(missed && !reclaimed);
+  OK(r::MemsetAsync(warm, 42, 4096, pool.stream()));
+  pool.deallocate(warm);
+  r::Graph graph{};
+  OK(r::StreamEndCapture(pool.stream(), &graph));
+  auto lease = pool.commit_pin_mode();
+  r::GraphExec exec{};
+  OK(r::GraphInstantiate(&exec, graph));
+  OK(r::GraphLaunch(exec, pool.stream()));
+  OK(r::StreamSynchronize(pool.stream()));
+  unsigned char value = 0;
+  OK(r::Memcpy(&value, warm, 1, r::kMemcpyDeviceToHost));
+  CHECK(value == 42);
+  OK(r::GraphExecDestroy(exec));
+  OK(r::GraphDestroy(graph));
+  lease.reset();
+  CHECK(arena.stats().active_allocations == 0);
+}
+
 void retry_context() {
   CUdevice device{};
   CUcontext a{}, b{}, popped{};
@@ -308,5 +373,6 @@ int main() {
   saved_record();
   retry_primary();
   OK(r::ReleaseMemoryPool());
+  owned_stream_context();
   retry_context();
 }

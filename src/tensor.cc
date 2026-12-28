@@ -49,21 +49,6 @@ void validate_range(Size cap, Size offset, Size bytes) {
     throw std::out_of_range("storage bounds");
 }
 
-void normalize(Layout& l) {
-  if (l.format)
-    throw std::invalid_argument("opaque format cannot be viewed as strided");
-  if (l.strides.empty()) {
-    l.strides.resize(l.shape.size());
-    Size stride = 1;
-    for (Size i = l.shape.size(); i-- > 0;) {
-      l.strides[i] = static_cast<Stride>(stride);
-      stride = mul(stride, l.shape[i]);
-    }
-  }
-  if (l.shape.size() != l.strides.size())
-    throw std::invalid_argument("stride rank mismatch");
-}
-
 LayoutInfo inspect(TensorView::ShapeView shape, DataType dtype,
                    TensorView::StridesView strides) {
   auto bytes = width(dtype);
@@ -104,8 +89,26 @@ LayoutInfo inspect(TensorView::ShapeView shape, DataType dtype,
   return {count, mul(before, bytes), mul(add(add(before, after), 1), bytes),
           contiguous, alias};
 }
+template <class Steps>
+Size dense_strides(const std::vector<Size>& dims, Steps& steps) {
+  Size count = 1;
+  for (Size i = dims.size(); i-- > 0;) {
+    steps[i] = static_cast<Stride>(count);
+    count = mul(count, dims[i]);
+  }
+  return count;
+}
 
-LayoutInfo inspect(const Layout& l) {
+LayoutInfo normalize(Layout& l) {
+  if (l.format)
+    throw std::invalid_argument("opaque format cannot be viewed as strided");
+  if (l.strides.empty()) {
+    l.strides.resize(l.shape.size());
+    auto n = dense_strides(l.shape, l.strides);
+    return {n, 0, mul(n, width(l.dtype)), true, Overlap::No};
+  }
+  if (l.shape.size() != l.strides.size())
+    throw std::invalid_argument("stride rank mismatch");
   return inspect({l.shape.data(), l.shape.size()}, l.dtype,
                  {l.strides.data(), l.strides.size()});
 }
@@ -267,8 +270,7 @@ std::atomic<uint64_t> next_id{1};
 
 LayoutInfo inspect_layout(const Layout& layout) {
   auto l = layout;
-  normalize(l);
-  return inspect(l);
+  return normalize(l);
 }
 LayoutInfo inspect_view(const TensorView& v) {
   if (v.device().index() < 0 ||
@@ -445,8 +447,8 @@ Tensor& Tensor::operator=(Tensor other) noexcept {
 }
 
 Tensor Tensor::bind(Storage s, Size offset, Layout l, Access access) {
-  normalize(l);
-  return checked_bind(std::move(s), offset, l, inspect(l), access);
+  auto info = normalize(l);
+  return checked_bind(std::move(s), offset, l, info, access);
 }
 Tensor Tensor::checked_bind(Storage s, Size offset, const Layout& l,
                             const LayoutInfo& info, Access access) {
@@ -467,8 +469,7 @@ Tensor Tensor::checked_bind(Storage s, Size offset, const Layout& l,
   return Tensor(std::move(s), offset, l.dtype, l.shape, l.strides);
 }
 Tensor Tensor::empty(Device d, Layout l, Allocator* a) {
-  normalize(l);
-  auto info = inspect(l);
+  auto info = normalize(l);
   if (info.internal_overlap != Overlap::No)
     throw std::invalid_argument("ambiguous output layout");
   auto s = a ? a->allocate(d, info.span_bytes)
@@ -508,9 +509,10 @@ Size Tensor::span_bytes() const {
 }
 
 Tensor Tensor::slice(Size axis, Size first, Size count, Size step) const {
-  if (axis >= ndim()) throw std::out_of_range("invalid slice axis");
-  TensorView::Shape dims(shape());
-  TensorView::Strides steps(strides());
+  const auto& source = view();
+  if (axis >= source.ndim()) throw std::out_of_range("invalid slice axis");
+  TensorView::Shape dims(source.shape());
+  TensorView::Strides steps(source.strides());
   Size n = dims[axis];
   if (!step || first > n ||
       (count && (first == n || count - 1 > (n - 1 - first) / step)))
@@ -522,8 +524,8 @@ Tensor Tensor::slice(Size axis, Size first, Size count, Size step) const {
     steps[axis] = s < 0 ? -stride : stride;
   }
   auto offset = byte_offset();
-  if (count && first && numel()) {
-    auto delta = mul(mul(first, magnitude(s)), element_size());
+  if (count && first && source.numel()) {
+    auto delta = mul(mul(first, magnitude(s)), source.element_size());
     offset = s < 0 ? offset - delta : offset + delta;
   }
   return Tensor(storage_, offset, dtype(), std::move(dims), std::move(steps));
@@ -540,16 +542,18 @@ Tensor Tensor::transpose(Size a, Size b) const {
 }
 
 Tensor Tensor::permute(const std::vector<Size>& axes) const {
-  if (axes.size() != ndim()) throw std::invalid_argument("axis rank");
-  TensorView::Shape dims(ndim());
-  TensorView::Strides steps(ndim());
-  TensorView::Shape seen(ndim(), 0);
+  const auto& source = view();
+  const auto rank = source.ndim();
+  if (axes.size() != rank) throw std::invalid_argument("axis rank");
+  TensorView::Shape dims(rank);
+  TensorView::Strides steps(rank);
+  TensorView::Shape seen(rank, 0);
   for (Size i = 0; i < axes.size(); ++i) {
     auto a = axes[i];
     if (a >= axes.size() || seen[a]++)
       throw std::invalid_argument("invalid permutation");
-    dims[i] = shape()[a];
-    steps[i] = strides()[a];
+    dims[i] = source.shape()[a];
+    steps[i] = source.strides()[a];
   }
   return Tensor(storage_, byte_offset(), dtype(), std::move(dims),
                 std::move(steps));
@@ -595,21 +599,18 @@ Tensor Tensor::unsqueeze(Size axis) const {
 Tensor Tensor::reshape_view(std::vector<Size> dims) const {
   // Match each run of regularly spaced elements to whole output axes.
   // A reshape may split a run but cannot cross a gap or transpose boundary.
-  auto old = shape();
-  auto step = strides();
-  // The reverse pass writes every stride, including across zero extents.
-  // Only allocate an owning vector when its buffer can be transferred.
+  const auto& source = view();
+  // dense_strides writes every element, including across zero extents.
   constexpr auto capacity = tensor_view_detail::kInlineMetadataCapacity;
   Stride local[capacity];
   TensorView::Strides heap(dims.size() > capacity ? dims.size() : 0);
   auto* result = dims.size() <= capacity ? local : heap.data();
-  Size count = 1;
-  for (Size j = dims.size(); j-- > 0;) {
-    result[j] = static_cast<Stride>(count);
-    count = mul(count, dims[j]);
-  }
-  if (count != numel()) throw std::invalid_argument("reshape element count");
-  if (count > 1 && !is_contiguous()) {
+  const auto count = dense_strides(dims, result);
+  if (count != source.numel())
+    throw std::invalid_argument("reshape element count");
+  if (count > 1 && !source.IsContiguous()) {
+    const auto old = source.shape();
+    const auto step = source.strides();
     Size end = dims.size();
     for (Size i = old.size(); i > 0;) {
       if (old[--i] == 1) continue;
@@ -636,13 +637,9 @@ Tensor Tensor::reshape_view(std::vector<Size> dims) const {
       if (used != run) throw std::invalid_argument("reshape requires a copy");
     }
   }
-  if (dims.size() <= capacity) {
-    return Tensor(storage_, byte_offset(), dtype(),
-                  TensorView::ShapeView{dims.data(), dims.size()},
-                  TensorView::StridesView{local, dims.size()});
-  }
-  return Tensor(storage_, byte_offset(), dtype(), TensorView::Shape(dims),
-                std::move(heap));
+  return Tensor(storage_, byte_offset(), source.dtype(),
+                TensorView::ShapeView{dims.data(), dims.size()},
+                TensorView::StridesView{result, dims.size()});
 }
 
 Tensor Tensor::broadcast_to(std::vector<Size> dims) const {

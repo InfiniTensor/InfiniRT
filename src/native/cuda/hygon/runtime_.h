@@ -172,6 +172,30 @@ struct Runtime<Device::Type::kHygon>
   }
 
  public:
+  // Keep this proof only for the lifetime of the Arena's service stream.
+  // DTK exposes an empty driver stack for the implicit primary context.
+  // A pushed context (even on the same device) must take the full path.
+  struct OwnedStreamContext {
+    void bind(int index, void* owner) noexcept {
+      void* current = nullptr;
+      bool implicit = false;
+      primary =
+          owner &&
+          ResolveContext(Driver(), &current, &implicit, index) == kSuccess &&
+          implicit && current == owner;
+    }
+    bool matches(int index) const noexcept {
+      if (!primary) return false;
+      CUcontext current = nullptr;
+      int selected = -1;
+      return Driver().current(&current) == CUDA_SUCCESS && !current &&
+             cudaGetDevice(&selected) == kSuccess && selected == index;
+    }
+
+   private:
+    bool primary = false;
+  };
+
   static Error ResolveActiveContext(void** current, bool* implicit) {
     return ResolveContext(Driver(), current, implicit);
   }

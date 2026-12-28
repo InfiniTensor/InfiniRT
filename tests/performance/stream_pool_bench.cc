@@ -148,10 +148,9 @@ void measure(const char* mode, Device device, r::Stream a, r::Stream b,
   MultiStreamMemoryPool pool(device, options);
   auto run = [&](int n) {
     if (mixed) {
-      constexpr size_t sizes[] = {2 * bytes, 1024, 2 * bytes, 4096,
-                                  65536, bytes / 2, 2 * bytes, 8192};
-      for (int i = 0; i < n; ++i)
-        pool.allocate_shared(sizes[i % 8], a);
+      constexpr size_t sizes[] = {2 * bytes, 1024,      2 * bytes, 4096,
+                                  65536,     bytes / 2, 2 * bytes, 8192};
+      for (int i = 0; i < n; ++i) pool.allocate_shared(sizes[i % 8], a);
       return;
     }
     for (int i = 0; i < n; ++i)

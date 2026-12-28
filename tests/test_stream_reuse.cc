@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "device_probe.h"
+#include "test_helper.h"
 
 #ifdef INFINI_RT_TEST_CPU_FAULTS
 #include "../src/extension_capabilities.h"
@@ -191,15 +192,7 @@ void ok(r::Error status) {
   if (status != r::kSuccess)
     throw std::runtime_error("runtime error " + std::to_string(status));
 }
-template <class F>
-void rejected(F operation) {
-  try {
-    operation();
-  } catch (const std::logic_error&) {
-    return;
-  }
-  throw std::runtime_error("unsafe pool operation accepted");
-}
+constexpr auto rejected = test::ExpectThrows<std::logic_error>;
 
 void verify(const void* data, int value) {
   std::vector<unsigned char> result(bytes);
