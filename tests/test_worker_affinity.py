@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -169,6 +169,207 @@ class PlacementTest(unittest.TestCase):
         with env, redirect_stdout(io.StringIO()) as output:
             bind.main(["--dry-run"])
         self.assertEqual(json.loads(output.getvalue())["policy"], "inherit")
+
+
+class PrebindTest(unittest.TestCase):
+    """Exercise the full sysfs path and simulate kernel affinity calls."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        write(self.root / "cpu/online", "0-3,8-11")
+        write(self.root / "node/node0/cpulist", "0-1,8-9")
+        write(self.root / "node/node3/cpulist", "2-3,10-11")
+        for cpu in range(4):
+            write(
+                self.root / f"cpu/cpu{cpu}/topology/thread_siblings_list",
+                f"{cpu},{cpu + 8}",
+            )
+
+        def start(patch):
+            self.addCleanup(patch.stop)
+            return patch.start()
+
+        self.full = {0, 1, 2, 3, 8, 9, 10, 11}
+        self.mask = self.full
+        start(mock.patch.dict(os.environ, {"LOCAL_RANK": "0"}, clear=True))
+        start(mock.patch.object(sys, "platform", "linux"))
+        start(mock.patch.object(os, "sysconf", return_value=len(self.full)))
+        self.tasks = start(mock.patch.object(os, "listdir", return_value=["1"]))
+        self.get_mask = start(mock.patch.object(os, "sched_getaffinity", create=True))
+        self.set_mask = start(mock.patch.object(os, "sched_setaffinity", create=True))
+        self.get_mask.side_effect = lambda pid: self.mask
+        self.set_mask.side_effect = lambda pid, cpus: setattr(self, "mask", set(cpus))
+        original = bind._prebind_cores
+        start(
+            mock.patch.object(bind, "_prebind_cores", lambda a: original(a, self.root))
+        )
+        start(mock.patch.object(bind, "accelerators", side_effect=AssertionError))
+        start(mock.patch.object(bind, "visible_devices", side_effect=AssertionError))
+
+    def test_verified_rank_order_and_subsets(self):
+        for group in ([1, 0], [1], [0, 1]):
+            for rank, slot in enumerate(group):
+                self.mask = self.full
+                os.environ.update(
+                    LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(len(group))
+                )
+                before = dict(os.environ)
+                rec = bind.prebind_worker([0, 3], group, local_rank=rank)
+                self.assertTrue(rec["applied"])
+                self.assertEqual(rec["before"], sorted(self.full))
+                self.assertEqual(rec["slot"], slot)
+                self.assertEqual(rec["after"], [[0, 1], [2, 3]][slot])
+                self.assertEqual(rec["cpus"], rec["after"])
+                self.set_mask.assert_called_with(0, rec["cpus"])
+                self.assertEqual(dict(os.environ), before)
+
+    def test_bad_mapping_or_rank(self):
+        for nodes, group in [
+            (None, [0]),
+            ([], [0]),
+            ([0], []),
+            ([0], [0, 0]),
+            ([0], [-1]),
+            ([0], [1]),
+            ([0], [False]),
+            ([0], "0"),
+            ([0, -1], [0]),
+            ([0, 9], [0]),
+            ([0] * 5, [0]),
+        ]:
+            self.assertFalse(bind.prebind_worker(nodes, group)["applied"])
+        self.assertFalse(bind.prebind_worker([0], [0], local_rank=1)["applied"])
+        del os.environ["LOCAL_RANK"]
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        for env in (
+            {"LOCAL_RANK": "x"},
+            {"LOCAL_WORLD_SIZE": "2"},
+            {"LOCAL_RANK": "1"},
+        ):
+            with mock.patch.dict(os.environ, env):
+                rec = bind.prebind_worker([0], [0], local_rank=0)
+                self.assertFalse(rec["applied"])
+        self.set_mask.assert_not_called()
+
+    def test_opt_out_and_non_linux(self):
+        for policy in ("off", "inherit", "unknown"):
+            with mock.patch.dict(os.environ, INFINIRT_CPU_AFFINITY=policy):
+                self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        self.get_mask.assert_not_called()
+        self.set_mask.assert_not_called()
+
+    def test_limits_and_races(self):
+        for mask in (self.full - {0}, self.full - {0} | {4}):
+            self.mask = mask
+            self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        self.get_mask.side_effect = [self.full, {0}]
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        self.get_mask.side_effect = OSError("unavailable")
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        self.set_mask.assert_not_called()
+
+    def test_missing_or_inconsistent_host_data(self):
+        self.tasks.return_value = ["1", "2"]
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        self.tasks.return_value = ["1"]
+        write(self.root / "cpu/cpu0/topology/thread_siblings_list", "2")
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        write(self.root / "cpu/cpu0/topology/thread_siblings_list", "0,8")
+        write(self.root / "node/node0/cpulist", "0,8")
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        (self.root / "cpu/online").unlink()
+        self.assertFalse(bind.prebind_worker([0], [0])["applied"])
+        self.set_mask.assert_not_called()
+
+    def test_denied_write_requires_unchanged_mask(self):
+        self.set_mask.side_effect = PermissionError("denied")
+        rec = bind.prebind_worker([0], [0])
+        self.assertFalse(rec["applied"])
+        self.assertEqual(rec["after"], sorted(self.full))
+        self.get_mask.side_effect = [self.full, self.full, {0}]
+        with self.assertRaises(RuntimeError):
+            bind.prebind_worker([0], [0])
+
+    @mock.patch.object(os, "execvp")
+    def test_bad_readback_stops_exec(self, execute):
+        for observed in ({2}, OSError("unavailable")):
+            self.get_mask.side_effect = [self.full, self.full, observed]
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bind.main(
+                    [
+                        "--policy",
+                        "prebind",
+                        "--slot-nodes",
+                        "0,3",
+                        "--rank-slots",
+                        "1",
+                        "--",
+                        "worker",
+                    ]
+                )
+            self.set_mask.assert_called_once_with(0, [2, 3])
+            self.set_mask.reset_mock()
+        execute.assert_not_called()
+
+    @mock.patch.object(os, "execvp")
+    def test_cli_preserves_env_and_command(self, execute):
+        args = ["--policy", "prebind", "--slot-nodes", "0,3", "--rank-slots", "1"]
+        command = ["worker", "x y", "--flag"]
+        before = dict(os.environ)
+        with redirect_stdout(io.StringIO()) as output:
+            bind.main(args + ["--dry-run"])
+        self.assertEqual(json.loads(output.getvalue())["cpus"], [2, 3])
+        execute.assert_not_called()
+        self.set_mask.assert_not_called()
+        with redirect_stderr(io.StringIO()):
+            bind.main(args[:-1] + ["bad", "--", *command])
+        self.set_mask.assert_not_called()
+        execute.assert_called_once_with("worker", command)
+        execute.reset_mock()
+        bind.main(args + ["--", *command])
+        execute.assert_called_once_with("worker", command)
+        self.set_mask.assert_called_once_with(0, [2, 3])
+        self.assertEqual(dict(os.environ), before)
+
+
+class PrebindExecTest(unittest.TestCase):
+    def test_real_exec_preserves_opt_out_and_argv(self):
+        env = dict(os.environ, LOCAL_RANK="0", INFINIRT_CPU_AFFINITY="off")
+        worker = [
+            sys.executable,
+            "-BS",
+            "-c",
+            (
+                "import json,os,sys; print(json.dumps([os.getpid(), "
+                "os.environ['INFINIRT_CPU_AFFINITY'], sys.argv[1:]]))"
+            ),
+            "--flag",
+            "x y",
+        ]
+        command = [
+            sys.executable,
+            "-BS",
+            bind.__file__,
+            "--policy",
+            "prebind",
+            "--slot-nodes",
+            "0",
+            "--rank-slots",
+            "0",
+            "--",
+            *worker,
+        ]
+        with subprocess.Popen(
+            command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) as proc:
+            output, log = proc.communicate()
+            self.assertEqual(proc.returncode, 0, log)
+            self.assertFalse(json.loads(log)["applied"])
+            self.assertEqual(json.loads(output), [proc.pid, "off", ["--flag", "x y"]])
 
 
 @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux CPU affinity required")

@@ -31,19 +31,28 @@ def cpu_list(text):
     return result
 
 
-def host_cores(allowed, root=Path("/sys/devices/system")):
+def host_cores(allowed, root=Path("/sys/devices/system"), *, strict=False):
     """Keep one allowed hardware thread per core, grouped by NUMA node."""
     remaining = set(allowed)
     cores = {}
     nodes = sorted((root / "node").glob("node[0-9]*/cpulist"))
     pools = [(int(p.parent.name[4:]), cpu_list(p.read_text())) for p in nodes]
+    if strict and sum(len(pool & allowed) for _, pool in pools) != len(allowed):
+        raise ValueError("Missing or inconsistent NUMA CPU lists.")
     for node, pool in pools or [(0, allowed)]:
         for cpu in sorted(remaining & pool):
             if cpu not in remaining:
                 continue
             path = root / "cpu" / f"cpu{cpu}" / "topology/thread_siblings_list"
-            remaining.difference_update(cpu_list(path.read_text()))
+            siblings = cpu_list(path.read_text())
+            if strict and (
+                cpu not in siblings or not (siblings & allowed) <= (pool & remaining)
+            ):
+                raise ValueError("Inconsistent CPU sibling list.")
+            remaining.difference_update(siblings)
             cores.setdefault(node, []).append(cpu)
+    if strict and remaining:
+        raise ValueError("Incomplete NUMA coverage.")
     return cores
 
 
@@ -222,11 +231,130 @@ def plan_worker(args, env):
     return result
 
 
+def _prebind_cores(allowed, root=Path("/sys/devices/system")):
+    """Only plan for a dedicated worker with the full online CPU set."""
+    if len(os.listdir("/proc/self/task")) != 1:
+        raise ValueError("Prebinding requires a single-threaded worker.")
+    online = cpu_list((root / "cpu/online").read_text())
+    if allowed != online or len(online) != os.sysconf("SC_NPROCESSORS_ONLN"):
+        raise ValueError("Existing CPU restriction or inconsistent online CPU set.")
+    return host_cores(allowed, root, strict=True)
+
+
+def _index(text):
+    if not text.strip().isdecimal():
+        raise ValueError("Expected a nonnegative decimal index.")
+    return int(text)
+
+
+def _worker_slot(slot_nodes, rank_slots, local_rank):
+    for values in (slot_nodes, rank_slots):
+        if (
+            not isinstance(values, (list, tuple))
+            or not values
+            or any(type(v) is not int or v < 0 for v in values)
+        ):
+            raise ValueError("Expected nonempty lists of nonnegative integers.")
+    if len(set(rank_slots)) != len(rank_slots) or max(rank_slots) >= len(slot_nodes):
+        raise ValueError("Duplicate or unknown physical slot.")
+
+    env_rank = os.environ.get("LOCAL_RANK")
+    if env_rank is not None:
+        env_rank = _index(env_rank)
+        if local_rank is None:
+            local_rank = env_rank
+    world = os.environ.get("LOCAL_WORLD_SIZE")
+    if (
+        type(local_rank) is not int
+        or not 0 <= local_rank < len(rank_slots)
+        or (env_rank is not None and local_rank != env_rank)
+        or (world is not None and _index(world) != len(rank_slots))
+    ):
+        raise ValueError("Missing or inconsistent local worker identity.")
+    return local_rank, rank_slots[local_rank]
+
+
+def prebind_worker(slot_nodes, rank_slots, *, local_rank=None, dry_run=False):
+    """Opt in just before exec in a dedicated, single-device rank process.
+
+    Supply verified NUMA nodes in full host slot order and a slot per local
+    rank. A skipped plan leaves the runtime policy intact. A RuntimeError
+    means affinity cannot be verified and the worker must not proceed.
+    """
+    result = {
+        "policy": "prebind",
+        "applied": False,
+        "reason": "",
+        "rank": None,
+        "slot": None,
+        "before": None,
+        "cpus": None,
+        "after": None,
+    }
+    policy = os.environ.get("INFINIRT_CPU_AFFINITY", "auto")
+    if sys.platform != "linux" or policy != "auto":
+        result["reason"] = "Unsupported platform or explicit affinity policy."
+        return result
+    try:
+        result["rank"], slot = _worker_slot(slot_nodes, rank_slots, local_rank)
+        result["slot"] = slot
+        get_mask = os.sched_getaffinity
+        set_mask = os.sched_setaffinity
+        allowed = get_mask(0)
+        result["before"] = sorted(allowed)
+        cores = _prebind_cores(allowed)
+        if not set(slot_nodes) <= cores.keys():
+            raise ValueError("Unknown NUMA node in physical slot inventory.")
+        target = partition(cores, slot_nodes, "auto")[slot]
+        if not target or not set(target) < allowed:
+            raise ValueError("No narrower CPU mask available.")
+        result["cpus"] = sorted(target)
+        if dry_run:
+            result["reason"] = "Dry run."
+            return result
+        if get_mask(0) != allowed:
+            raise ValueError("CPU affinity changed before binding.")
+    except (OSError, ValueError, AttributeError, NotImplementedError) as exc:
+        result["reason"] = str(exc)
+        return result
+
+    # A scheduler may have changed the mask. Never widen it on failed readback.
+    try:
+        set_mask(0, target)
+    except (OSError, NotImplementedError) as exc:
+        result["reason"] = f"Cannot set CPU affinity: {exc}"
+    try:
+        result["after"] = sorted(get_mask(0))
+    except (OSError, NotImplementedError) as exc:
+        raise RuntimeError("Cannot verify CPU affinity after prebind.") from exc
+    if result["reason"] and result["after"] == result["before"]:
+        return result
+    if result["reason"] or result["after"] != result["cpus"]:
+        raise RuntimeError("Unexpected CPU affinity after prebind.")
+    result["applied"] = True
+    return result
+
+
+def _indices(text):
+    if text is None:
+        return None
+    try:
+        return [_index(item) for item in text.split(",")]
+    except ValueError:
+        return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--policy", choices=["auto", "local", "balanced", "inherit"], default="auto"
+        "--policy",
+        choices=["auto", "local", "balanced", "inherit", "prebind"],
+        default="auto",
     )
+    parser.add_argument(
+        "--slot-nodes", help="verified NUMA nodes in host slot order (CSV)"
+    )
+    parser.add_argument("--rank-slots", help="physical slots in local rank order (CSV)")
     parser.add_argument("--devices", help="ordered device IDs for placement only")
     parser.add_argument(
         "--device-count", type=int, help="total host slots, ignoring PCI hints"
@@ -244,6 +372,25 @@ def main(argv=None):
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command and not args.dry_run:
         parser.error("Supply the original worker command after `--`.")
+    if args.policy == "prebind":
+        if args.devices is not None or args.device_count is not None:
+            parser.error("Prebind accepts only verified slot and rank mappings.")
+        try:
+            plan = prebind_worker(
+                _indices(args.slot_nodes),
+                _indices(args.rank_slots),
+                dry_run=args.dry_run,
+            )
+        except RuntimeError as exc:
+            parser.error(str(exc))
+        if args.dry_run:
+            print(json.dumps(plan))
+            return
+        if args.verbose or not plan["applied"]:
+            print(json.dumps(plan), file=sys.stderr, flush=True)
+        return os.execvp(command[0], command)
+    if args.slot_nodes is not None or args.rank_slots is not None:
+        parser.error("Slot and rank mappings require `--policy prebind`.")
     plan = {"policy": "inherit"}
     if args.policy != "inherit":
         try:

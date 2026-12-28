@@ -142,7 +142,8 @@ handle any external changes. The destructor also attempts cleanup.
 ## Optional placement before process startup
 
 Use the separate launcher only when placement is needed before application
-initialization. It sets `INFINIRT_CPU_AFFINITY=inherit` for the child,
+initialization. Except for the opt-in `prebind` policy described below,
+it sets `INFINIRT_CPU_AFFINITY=inherit` for the child,
 including when `--policy inherit` is requested. This keeps the launcher's
 decision in effect when the worker selects a device.
 
@@ -167,7 +168,43 @@ worker environment before invoking the prefix. Leave the supervisor unbound.
 The prefix preserves arguments, PID, device visibility, thread counts and
 memory policy. Use `--verbose` to log a single placement record to stderr.
 
-### How the launcher places workers
+### Prebind with a verified slot mapping
+
+Use `prebind` only in a dedicated single-device worker immediately before
+executing the training command, before any framework imports or thread
+pools. The scheduler or backend must verify device identities and provide
+both ordered lists. Every worker gets the same two lists.
+
+- `--slot-nodes` gives NUMA node IDs in full physical slot order.
+- `--rank-slots` gives distinct zero-based physical slot indices in local
+  rank order. Include all local ranks, even when each sees one device.
+  Reordering or selecting a subset leaves each slot's partition unchanged.
+
+```bash
+infinirt-bind --policy prebind --slot-nodes "$NODES_CSV" \
+    --rank-slots "$SLOTS_CSV" --verbose -- python train.py
+```
+
+The launcher uses `LOCAL_RANK` and checks `LOCAL_WORLD_SIZE` when present.
+It uses the same capacity and locality partition as `auto` without device
+discovery or visibility parsing. It preserves the original environment.
+Use `--dry-run` for the current rank's plan.
+
+A Python launcher can import `scripts/infinirt_bind.py` directly and call
+`prebind_worker(slot_nodes, rank_slots, local_rank=rank)` with integer lists.
+Only `applied=True` indicates a verified write. The result also records
+`rank`, `slot`, `before`, planned `cpus`, measured `after` and a skip `reason`.
+Fields unavailable at the point of a skip are `None`.
+
+On non-Linux systems, existing CPU restrictions, multiple threads, a
+non-`auto` runtime policy, unavailable topology or invalid mapping, prebind
+skips placement and the original command proceeds. A denied write can
+also proceed if the initial mask is verified unchanged. An uncertain or
+unexpected readback raises `RuntimeError` and stops the launch. Do not
+continue to exec in that case. The launcher never widens a mask to attempt
+recovery.
+
+### How the discovery policies place workers
 
 1. Read the process's Linux CPU affinity and NUMA topology. Keep one allowed
    hardware thread per physical core.
@@ -217,11 +254,12 @@ When no list is set, local ranks index the host inventory.
 | `local` | Place every slot on its reported NUMA node. Fail if a slot lacks local cores. |
 | `balanced` | Distribute slots by allowed core count without preferring PCI proximity. |
 | `inherit` | Skip discovery and binding. Use for a control run or an already pinned scheduler job. |
+| `prebind` | Use verified slot and rank mappings and preserve the runtime policy. See the skip conditions above. |
 
-Explicit invalid placement arguments and failures to apply or verify the
-CPU mask stop the launch. Check the dry run on a new host. Compare step
-times for the real workload with `--policy inherit` before enabling a
-deployment default. CPU-heavy optimizers and small transfers can favor
+For discovery policies, explicit invalid placement arguments and failures to
+apply or verify the CPU mask stop the launch. Check the dry run on a new
+host. Compare step times for the real workload with `--policy inherit`
+before enabling a deployment default. CPU-heavy optimizers and small transfers can favor
 different policies. The launcher does not run a benchmark at startup.
 
 Run the CPU-only regression suite with
