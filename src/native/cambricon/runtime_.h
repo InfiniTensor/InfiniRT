@@ -134,6 +134,8 @@ struct Runtime<Device::Type::kCambricon>
     return cnrtMemcpy(dst, const_cast<void*>(src), size, kind);
   };
 
+  static constexpr auto Memcpy2DAsync = cnrtMemcpy2DAsync;
+
   static constexpr auto MemcpyAsync = [](void* dst, const void* src,
                                          std::size_t size, auto kind,
                                          Stream stream) {

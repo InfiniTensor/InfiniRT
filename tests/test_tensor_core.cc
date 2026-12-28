@@ -180,6 +180,20 @@ void layouts(Device d, MemoryClient& maker, r::Stream s) {
       CHECK(data[4 * i + 1] == first && data[4 * i + 2] == first + 1);
     }
   }
+  // The longest axis is outside the heads. Preserve padding on both sides.
+  auto kv = x.reshape_view({2, 6, 2}).transpose(0, 1);
+  auto cache = maker.empty({{6, 2, 4}, f32, {}});
+  std::array<float, 48> cells{};
+  CHECK(r::Memcpy(cache.mutable_data(), cells.data(), cache.nbytes(),
+                  r::kMemcpyHostToDevice) == r::kSuccess);
+  cache.narrow(2, 1, 2).copy_from(kv, s);
+  CHECK(r::Memcpy(cells.data(), cache.data(), cache.nbytes(),
+                  r::kMemcpyDeviceToHost) == r::kSuccess);
+  for (int i = 0; i < 12; ++i) {
+    int first = 12 * (i % 2) + 2 * (i / 2);
+    CHECK(cells[4 * i] == 0 && cells[4 * i + 3] == 0);
+    CHECK(cells[4 * i + 1] == first && cells[4 * i + 2] == first + 1);
+  }
   auto reverse = rev.clone(&maker, s);
   CHECK(r::Memcpy(data.data(), reverse.data(), 96, r::kMemcpyDeviceToHost) ==
         r::kSuccess);

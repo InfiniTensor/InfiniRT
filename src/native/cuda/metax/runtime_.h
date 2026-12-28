@@ -125,6 +125,8 @@ struct Runtime<Device::Type::kMetax>
     return mcMemcpy(std::forward<decltype(args)>(args)...);
   };
 
+  static constexpr auto Memcpy2DAsync = mcMemcpy2DAsync;
+
   static constexpr auto MemcpyAsync = [](auto&&... args) {
     return mcMemcpyAsync(std::forward<decltype(args)>(args)...);
   };

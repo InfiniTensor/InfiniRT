@@ -110,6 +110,8 @@ struct Runtime<Device::Type::kNvidia>
 
   static constexpr auto Memcpy = cudaMemcpy;
 
+  static constexpr auto Memcpy2DAsync = cudaMemcpy2DAsync;
+
   static constexpr auto MemcpyAsync = cudaMemcpyAsync;
 
   static constexpr auto kMemcpyHostToHost = cudaMemcpyHostToHost;

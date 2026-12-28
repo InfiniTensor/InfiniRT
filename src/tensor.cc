@@ -9,6 +9,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "capture_scope.h"
@@ -664,8 +665,10 @@ Tensor Tensor::broadcast_to(std::vector<Size> dims) const {
 // Iterate maximal contiguous suffixes. Host code also handles reverse and
 // broadcast input. No temporary tensor, host staging or implicit dtype cast.
 namespace {
-template <class Copy>
-void copy_runs(Tensor& dst, const Tensor& src, Copy copy) {
+template <class Copy,
+          class Native = runtime::generated_detail::DefaultErrorRuntime>
+void copy_runs(Tensor& dst, const Tensor& src, Copy copy,
+               runtime::Stream device_stream = nullptr) {
   auto dims = src.shape();
   auto a = dst.strides(), b = src.strides();
   Size rank = dims.size(), run = 1;
@@ -684,19 +687,51 @@ void copy_runs(Tensor& dst, const Tensor& src, Copy copy) {
     return;
   }
 
-  // Decode the outer coordinates once per group of runs. Keep the original
-  // transfer order, including for negative and broadcast strides.
-  const Size inner = rank - 1;
+  // Batch the longest eligible device axis. For [tokens, heads, width]
+  // this can reduce a whole KV transpose to one transfer per head.
+  constexpr bool pitched =
+      !std::is_null_pointer_v<decltype(Native::Memcpy2DAsync)>;
+  Size inner = rank - 1;
+  Size batch = 0;
+  if constexpr (pitched) {
+    if (device_stream) {
+      // Amortize setup for short, unaligned rows and stay within signed
+      // 32-bit SDK pitch limits. Strides are in elements, pitches in bytes.
+      constexpr Size min_rows = 4;
+      constexpr auto max_dim = std::numeric_limits<int>::max();
+      const auto valid = [&](Stride s) {
+        return s >= Stride(run) && s <= max_dim / width;
+      };
+      for (Size i = rank; i-- > 0;) {
+        if (dims[i] >= min_rows && dims[i] > batch && dims[i] <= max_dim &&
+            valid(a[i]) && valid(b[i])) {
+          inner = i;
+          batch = dims[i];
+        }
+      }
+    }
+  }
   const Size rows = dims[inner];
   const Size groups = src.numel() / (run * rows);
   for (Size k = 0; k < groups; ++k) {
     Stride x = 0, y = 0;
     Size q = k;
-    for (Size i = inner; i-- > 0;) {
+    for (Size i = rank; i-- > 0;) {
+      if (i == inner) continue;
       auto index = Stride(q % dims[i]);
       q /= dims[i];
       x += index * a[i];
       y += index * b[i];
+    }
+    if constexpr (pitched) {
+      if (batch) {
+        detail::Check(
+            Native::Memcpy2DAsync(out + x * width, a[inner] * width,
+                                  in + y * width, b[inner] * width, bytes, rows,
+                                  Native::kMemcpyDeviceToDevice, device_stream),
+            "tensor device copy");
+        continue;
+      }
     }
     for (Size j = 0; j < rows; ++j) {
       const auto row = static_cast<Stride>(j);
@@ -746,7 +781,7 @@ void Tensor::copy_from(const Tensor& src, runtime::Stream stream) {
     // backend. Finish preceding work and use the blocking transfer API.
     if (host_dst || host_src)
       detail::Check(runtime::StreamSynchronize(stream), "prepare host copy");
-    copy_runs(*this, src, [&](void* dst, const void* in, Size n) {
+    auto transfer = [&](void* dst, const void* in, Size n) {
       if (host_dst || host_src)
         detail::Check(runtime::Memcpy(dst, in, n,
                                       host_dst ? runtime::kMemcpyDeviceToHost
@@ -756,7 +791,8 @@ void Tensor::copy_from(const Tensor& src, runtime::Stream stream) {
         detail::Check(runtime::MemcpyAsync(
                           dst, in, n, runtime::kMemcpyDeviceToDevice, stream),
                       "tensor device copy");
-    });
+    };
+    copy_runs(*this, src, transfer, host_dst || host_src ? nullptr : stream);
   });
   queue.drain();
 }
