@@ -18,7 +18,7 @@ struct ExtentLink {
 };
 
 template <class Block, ExtentLink<Block> Block::* Member,
-          std::size_t Block::* Key = &Block::size>
+          auto Key = &Block::size>
 class FreeExtents {
   static auto& link(Block* p) { return p->*Member; }
   static std::size_t key(Block* p) { return p->*Key; }

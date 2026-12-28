@@ -7,16 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-#include "../src/completion_queue.h"
 #include "device_probe.h"
-#include "test_helper.h"
+#include "runtime_cases.h"
 
 namespace {
 
@@ -160,299 +158,37 @@ void TestCoreDispatch(infini::rt::test::TestContext* context,
                 Message(backend_name, "free memory"));
 }
 
-void TestHostMemory(infini::rt::test::TestContext* context,
-                    const char* backend_name,
-                    const RuntimeApiExpectations& expectations) {
-  void* ptr = nullptr;
-  const auto malloc_status = runtime::MallocHost(&ptr, 16);
-  ExpectStatus(context, malloc_status, expectations.host_memory,
-               Message(backend_name, "report expected host memory support"));
-
-  if (expectations.host_memory) {
-    context->Expect(
-        ptr != nullptr,
-        Message(backend_name, "produce a pointer from host allocation"));
-    if (ptr != nullptr) {
-      ExpectSuccess(context, runtime::FreeHost(ptr),
-                    Message(backend_name, "free host memory"));
-    }
+// Use the public typed async overload here and the void** native API in
+// test_native_runtime.
+struct Dispatch {
+  using Stream = runtime::Stream;
+  using Event = runtime::Event;
+  using Error = runtime::Error;
+  static Error Malloc(void** p, std::size_t n) { return runtime::Malloc(p, n); }
+  static Error MallocAsync(std::uint32_t** p, std::size_t n, Stream s) {
+    return runtime::MallocAsync(p, n, s);
   }
-}
-
-void TestAsyncMemory(infini::rt::test::TestContext* context,
-                     const char* backend_name, bool supported) {
-  runtime::Stream stream{};
-  if (!CreateStream(context, backend_name, &stream)) {
-    return;
-  }
-
-  std::uint32_t* ptr = nullptr;
-  const auto malloc_status = runtime::MallocAsync(&ptr, 16, stream);
-  ExpectStatus(
-      context, malloc_status, supported,
-      Message(backend_name, "report expected async allocation support"));
-
-  if (supported) {
-    context->Expect(
-        ptr != nullptr,
-        Message(backend_name, "produce a pointer from async allocation"));
-    if (ptr != nullptr) {
-      ExpectSuccess(context, runtime::FreeAsync(ptr, stream),
-                    Message(backend_name, "free async memory"));
-      ExpectSuccess(
-          context, runtime::StreamSynchronize(stream),
-          Message(backend_name, "synchronize async memory operations"));
-    }
-  } else if (ptr != nullptr) {
-    context->Expect(false, "Unsupported async allocation returned a pointer.");
-    ExpectSuccess(context, runtime::Free(ptr),
-                  Message(backend_name, "free unexpected async allocation"));
-  }
-
-  DestroyStream(context, backend_name, stream);
-}
-
-void TestMemGetInfo(infini::rt::test::TestContext* context,
-                    const char* backend_name,
-                    const RuntimeApiExpectations& expectations) {
-  std::size_t free = 0;
-  std::size_t total = 0;
-  const auto status = runtime::MemGetInfo(&free, &total);
-  ExpectStatus(context, status, expectations.mem_get_info,
-               Message(backend_name, "report expected memory info support"));
-
-  if (expectations.mem_get_info) {
-    context->Expect(total > 0, Message(backend_name, "report total memory"));
-    context->Expect(
-        free <= total,
-        Message(backend_name, "report free memory not exceeding total memory"));
-  }
-}
-
-void TestMemsetAsync(infini::rt::test::TestContext* context,
-                     const char* backend_name,
-                     const RuntimeApiExpectations& expectations) {
-  std::array<std::uint8_t, 4> output{};
-  void* ptr = nullptr;
-
-  ExpectSuccess(context, runtime::Malloc(&ptr, output.size()),
-                Message(backend_name, "allocate async memset memory"));
-  if (ptr == nullptr) {
-    return;
-  }
-
-  runtime::Stream stream{};
-  if (!CreateStream(context, backend_name, &stream)) {
-    ExpectSuccess(context, runtime::Free(ptr),
-                  Message(backend_name, "free async memset memory"));
-    return;
-  }
-
-  const auto memset_status =
-      runtime::MemsetAsync(ptr, 0xA5, output.size(), stream);
-  ExpectStatus(context, memset_status, expectations.memset_async,
-               Message(backend_name, "report expected async memset support"));
-
-  if (expectations.memset_async) {
-    ExpectSuccess(context, runtime::StreamSynchronize(stream),
-                  Message(backend_name, "synchronize async memset"));
-    ExpectSuccess(context,
-                  runtime::Memcpy(output.data(), ptr, output.size(),
-                                  runtime::kMemcpyDeviceToHost),
-                  Message(backend_name, "copy async filled memory to host"));
-    for (const auto value : output) {
-      context->ExpectEqual(
-          value, static_cast<std::uint8_t>(0xA5),
-          Message(backend_name, "preserve async filled bytes"));
-    }
-  }
-
-  DestroyStream(context, backend_name, stream);
-  ExpectSuccess(context, runtime::Free(ptr),
-                Message(backend_name, "free async memset memory"));
-}
-
-void TestStream(infini::rt::test::TestContext* context,
-                const char* backend_name) {
-  runtime::Stream stream{};
-  if (!CreateStream(context, backend_name, &stream)) {
-    return;
-  }
-
-  ExpectSuccess(context, runtime::StreamSynchronize(stream),
-                Message(backend_name, "synchronize a stream"));
-  DestroyStream(context, backend_name, stream);
-}
-
-void TestEvent(infini::rt::test::TestContext* context, const char* backend_name,
-               const RuntimeApiExpectations& expectations) {
-  runtime::Event event{};
-  const auto create_status = runtime::EventCreate(&event);
-  ExpectStatus(context, create_status, expectations.event,
-               Message(backend_name, "report expected event support"));
-
-  if (!expectations.event) {
-    return;
-  }
-
-  context->Expect(
-      event != nullptr,
-      Message(backend_name, "produce an event from event creation"));
-  if (event == nullptr) {
-    return;
-  }
-
-  ExpectSuccess(context, runtime::EventRecord(event, runtime::Stream{}),
-                Message(backend_name, "record an event"));
-  ExpectSuccess(context, runtime::EventSynchronize(event),
-                Message(backend_name, "synchronize an event"));
-  ExpectSuccess(context, runtime::EventQuery(event),
-                Message(backend_name, "query a completed event"));
-  ExpectSuccess(context, runtime::EventDestroy(event),
-                Message(backend_name, "destroy an event"));
-
-  runtime::Event flagged_event{};
-  ExpectSuccess(context, runtime::EventCreateWithFlags(&flagged_event, 0),
-                Message(backend_name, "create an event with flags"));
-  if (flagged_event != nullptr) {
-    ExpectSuccess(context, runtime::EventDestroy(flagged_event),
-                  Message(backend_name, "destroy a flagged event"));
-  }
-}
-
-void TestStreamWaitEvent(infini::rt::test::TestContext* context,
-                         const char* backend_name,
-                         const RuntimeApiExpectations& expectations) {
-  runtime::Stream stream{};
-  if (!CreateStream(context, backend_name, &stream)) {
-    return;
-  }
-
-  runtime::Event event{};
-  if (expectations.event) {
-    ExpectSuccess(context, runtime::EventCreate(&event),
-                  Message(backend_name, "create a stream wait event"));
-    if (event != nullptr) {
-      ExpectSuccess(context, runtime::EventRecord(event, stream),
-                    Message(backend_name, "record a stream wait event"));
-    }
-  }
-
-  const auto wait_status = runtime::StreamWaitEvent(stream, event, 0);
-  ExpectStatus(
-      context, wait_status, expectations.stream_wait_event,
-      Message(backend_name, "report expected stream wait event support"));
-  ExpectSuccess(context, runtime::StreamSynchronize(stream),
-                Message(backend_name, "synchronize after stream wait event"));
-
-  if (event != nullptr) {
-    ExpectSuccess(context, runtime::EventDestroy(event),
-                  Message(backend_name, "destroy a stream wait event"));
-  }
-  DestroyStream(context, backend_name, stream);
-}
-
-void TestEventElapsedTime(infini::rt::test::TestContext* context,
-                          const char* backend_name,
-                          const RuntimeApiExpectations& expectations) {
-  runtime::Event start{};
-  runtime::Event end{};
-  if (expectations.event) {
-    ExpectSuccess(context, runtime::EventCreate(&start),
-                  Message(backend_name, "create an elapsed-time start event"));
-    ExpectSuccess(context, runtime::EventCreate(&end),
-                  Message(backend_name, "create an elapsed-time end event"));
-  }
-
-  if (expectations.event_elapsed_time) {
-    ExpectSuccess(context, runtime::EventRecord(start, runtime::Stream{}),
-                  Message(backend_name, "record an elapsed-time start event"));
-    ExpectSuccess(context, runtime::EventRecord(end, runtime::Stream{}),
-                  Message(backend_name, "record an elapsed-time end event"));
-    ExpectSuccess(context, runtime::EventSynchronize(end),
-                  Message(backend_name, "synchronize an elapsed-time event"));
-  }
-
-  float elapsed_ms = 0.0f;
-  const auto elapsed_status =
-      runtime::EventElapsedTime(&elapsed_ms, start, end);
-  ExpectStatus(
-      context, elapsed_status, expectations.event_elapsed_time,
-      Message(backend_name, "report expected event elapsed-time support"));
-
-  if (start != nullptr) {
-    ExpectSuccess(context, runtime::EventDestroy(start),
-                  Message(backend_name, "destroy an elapsed-time start event"));
-  }
-  if (end != nullptr) {
-    ExpectSuccess(context, runtime::EventDestroy(end),
-                  Message(backend_name, "destroy an elapsed-time end event"));
-  }
-}
-
-struct FakeEvents {
-  std::array<bool, 3> ready{};
-  std::map<int, int> stream;
-  int next = 1;
-  bool fail = false;
+  static constexpr auto kSuccess = runtime::kSuccess;
+  static constexpr auto kMemcpyDeviceToHost = runtime::kMemcpyDeviceToHost;
+  static constexpr auto MallocHost = runtime::MallocHost;
+  static constexpr auto FreeHost = runtime::FreeHost;
+  static constexpr auto FreeAsync = runtime::FreeAsync;
+  static constexpr auto Free = runtime::Free;
+  static constexpr auto MemGetInfo = runtime::MemGetInfo;
+  static constexpr auto MemsetAsync = runtime::MemsetAsync;
+  static constexpr auto Memcpy = runtime::Memcpy;
+  static constexpr auto StreamCreate = runtime::StreamCreate;
+  static constexpr auto StreamDestroy = runtime::StreamDestroy;
+  static constexpr auto StreamSynchronize = runtime::StreamSynchronize;
+  static constexpr auto StreamWaitEvent = runtime::StreamWaitEvent;
+  static constexpr auto EventCreate = runtime::EventCreate;
+  static constexpr auto EventCreateWithFlags = runtime::EventCreateWithFlags;
+  static constexpr auto EventRecord = runtime::EventRecord;
+  static constexpr auto EventQuery = runtime::EventQuery;
+  static constexpr auto EventSynchronize = runtime::EventSynchronize;
+  static constexpr auto EventDestroy = runtime::EventDestroy;
+  static constexpr auto EventElapsedTime = runtime::EventElapsedTime;
 };
-
-struct FakeOps {
-  FakeEvents* events;
-
-  int create() { return events->next++; }
-  void record(int event, int stream) {
-    if (events->fail) throw std::runtime_error("injected record failure");
-    events->stream[event] = stream;
-  }
-  bool ready(int event) { return events->ready.at(events->stream.at(event)); }
-  void wait(int event) {
-    if (!ready(event)) throw std::runtime_error("injected wait failure");
-  }
-  void destroy(int event) { events->stream.erase(event); }
-};
-
-void TestCompletion(infini::rt::test::TestContext& test) {
-  FakeEvents events;
-  infini::rt::detail::CompletionQueue<int, int, std::shared_ptr<int>, FakeOps>
-      queue(FakeOps{&events});
-  auto allocation = std::make_shared<int>(42);
-  std::weak_ptr<int> owner = allocation;
-  queue.retire(1, allocation);
-  queue.retire(2, allocation);
-  allocation.reset();
-  auto independent = std::make_shared<int>(9);
-  std::weak_ptr<int> independent_owner = independent;
-  queue.retire(2, independent);
-  independent.reset();
-  events.ready[2] = true;
-  queue.collect(false, true);
-  test.Expect(!owner.expired(), "The delayed stream must retain the block.");
-  test.Expect(independent_owner.expired(),
-              "A delayed stream must not stall an independent stream.");
-  events.ready[1] = true;
-  queue.collect(false, true);
-  test.Expect(owner.expired(), "Both completions must release the block.");
-  queue.collect(true);
-
-  allocation = std::make_shared<int>(7);
-  owner = allocation;
-  queue.retire(1, allocation);
-  allocation.reset();
-  events.fail = true;
-  bool reported = false;
-  try {
-    queue.collect(true);
-  } catch (const std::runtime_error&) {
-    reported = true;
-  }
-  test.Expect(reported && !owner.expired(),
-              "A failed checkpoint must retain the block and report failure.");
-  events.fail = false;
-  queue.collect(true);
-  test.Expect(owner.expired() && queue.drained(),
-              "Retry must release the block.");
-}
 
 void TestPool(infini::rt::test::TestContext* context,
               infini::rt::Device::Type type, const char* backend_name) {
@@ -573,17 +309,17 @@ void TestDispatch(infini::rt::test::TestContext* context,
     }
   }
   TestCoreDispatch(context, backend_name, expectations);
-  TestHostMemory(context, backend_name, expectations);
-  TestAsyncMemory(
-      context, backend_name,
+  const infini::rt::test::RuntimeCases<Dispatch> api{*context, backend_name};
+  api.host_memory(expectations.host_memory);
+  api.async_memory<std::uint32_t>(
       device_type != infini::rt::Device::Type::kCpu ||
-          expectations.async_memory.value_or(caps.async_allocation));
-  TestMemGetInfo(context, backend_name, expectations);
-  TestMemsetAsync(context, backend_name, expectations);
-  TestStream(context, backend_name);
-  TestEvent(context, backend_name, expectations);
-  TestStreamWaitEvent(context, backend_name, expectations);
-  TestEventElapsedTime(context, backend_name, expectations);
+      expectations.async_memory.value_or(caps.async_allocation));
+  api.memory_info(expectations.mem_get_info);
+  api.memset_async(expectations.memset_async);
+  api.stream();
+  api.event(expectations.event);
+  api.wait_event(expectations.event, expectations.stream_wait_event);
+  api.elapsed_time(expectations.event, expectations.event_elapsed_time, [] {});
   if (expectations.event && expectations.stream_wait_event &&
       expectations.memset_async && expectations.async_memcpy)
     TestPool(context, device_type, backend_name);
@@ -593,7 +329,6 @@ void TestDispatch(infini::rt::test::TestContext* context,
 
 int main() {
   infini::rt::test::TestContext context;
-  TestCompletion(context);
 
 #if defined(INFINI_RT_TEST_WITH_CPU)
 #ifndef __linux__

@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "device_probe.h"
+#include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
@@ -20,15 +21,7 @@ void check(bool ok) {
   if (!ok) throw std::runtime_error("multi-stream pool safety check failed");
 }
 
-template <class F>
-void rejected(F operation) {
-  try {
-    operation();
-  } catch (const std::logic_error&) {
-    return;
-  }
-  throw std::runtime_error("expected operation to be rejected");
-}
+constexpr auto rejected = test::ExpectThrows<std::logic_error>;
 
 void implicit_arena(Device d, r::Stream stream) {
   // No pool initialization or adapter at either framework entry point.

@@ -14,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "direct_allocation.h"
 #include "free_extents.h"
 #include "segment_provider.h"
 
@@ -45,26 +44,29 @@ struct PoolSpace {
   using Stream = runtime::Stream;
   struct Region;
   struct Lane;
-  struct Block {
-    Block(std::byte* data, std::size_t bytes, Region& r)
-        : ptr(data), size(bytes), region(r) {}
-    std::byte* ptr;
-    std::size_t size, requested = 0;
-    Region& region;
+  // Shared live ownership and stream ordering. Only reusable blocks carry
+  // spatial indexes. The immutable pool policy selects the concrete type.
+  struct Allocation {
+    std::byte* ptr = nullptr;
+    std::size_t size = 0, requested = 0;
     Stream primary{};
-    Lane* lane = nullptr;
-    bool shared = false, live = false, indexed = false;
-    bool parked = false;  // Protected by the index mutex.
-    // Only for paired framework callbacks. Linked while live, never while
-    // a block belongs to an idle index. In parallel mode the account
-    // mutex protects the owner list and counters across slots.
+    bool shared = false, live = false;
+    // In parallel mode the account mutex protects this list across slots.
     RawPoolClient* client = nullptr;
-    Block *client_prev = nullptr, *client_next = nullptr;
-    Block *before = nullptr, *after = nullptr, *next = nullptr;
+    Allocation *client_prev = nullptr, *client_next = nullptr;
     std::vector<Stream> readers;
     std::mutex order;
     std::size_t handoffs = 0;
-    std::unique_ptr<DirectAllocation> direct;
+  };
+  struct Block : Allocation {
+    Block(std::byte* data, std::size_t bytes, Region& r) : region(r) {
+      ptr = data;
+      size = bytes;
+    }
+    Region& region;
+    Lane* lane = nullptr;
+    bool indexed = false, parked = false;
+    Block *before = nullptr, *after = nullptr, *next = nullptr;
     NativeSegment segment;
     ExtentLink<Block> local, global;
 
@@ -256,7 +258,7 @@ struct PoolSpace {
     auto& spare = right.region.spare;
     if (spare.empty()) {
       assert(!right.live && !right.indexed && !right.handoffs &&
-             !right.direct && !right.segment.address && !right.tail);
+             !right.segment.address && !right.tail);
       right.readers.clear();
       spare = blocks.extract(right.ptr);
     } else {
@@ -296,6 +298,36 @@ struct PoolSpace {
     span->region.connect(*span);
     span->region.index(*span);
     return *span;
+  }
+
+  // During retirement, detach the entire selection before publishing any
+  // block. Coalescing can erase neighboring entries from the address index.
+  template <class Select>
+  Block* detach_idle(Select select) noexcept {
+    Block* head = nullptr;
+    for (auto& entry : blocks) {
+      auto& b = entry.second;
+      if (!b.indexed || !select(b)) continue;
+      unlink(b);
+      b.next = head;
+      head = &b;
+    }
+    return head;
+  }
+
+  // Preserve the old dependencies on rollback. Retrying the saved fences
+  // is enough unless another release or checkout has made the pool dirty.
+  void restore_idle(Block* head, bool completed) noexcept {
+    while (head) {
+      auto& b = *head;
+      head = std::exchange(b.next, nullptr);
+      if (completed) {
+        drop(b);
+        b.readers.clear();
+        b.primary = {};
+      }
+      publish(b, false);
+    }
   }
 
   struct Claim {
@@ -443,7 +475,7 @@ struct PoolSpace {
 // pool alive until all callbacks and any residual raw leases have retired.
 struct RawPoolClient {
   MultiStreamMemoryPool* pool = nullptr;
-  PoolSpace::Block* head = nullptr;
+  PoolSpace::Allocation* head = nullptr;
   // When there is no private quota, update counters in the same critical
   // section as the block instead of taking a second client lock.
   MemoryClientStats* inline_stats = nullptr;

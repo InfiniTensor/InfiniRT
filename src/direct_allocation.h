@@ -7,12 +7,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "device_scope.h"
 #include "event_ops.h"
 #include "native_memory.h"
+#include "pool_space.h"
 #include "reclamation.h"
 
 namespace infini::rt::detail {
@@ -20,23 +21,20 @@ class DirectRetirement;
 
 // The node is allocated before Malloc. Neither deferral from an observer
 // nor a failed cleanup needs a host allocation to preserve ownership.
-struct DirectAllocation : ReclaimNode {
+struct DirectAllocation : ReclaimNode, PoolSpace::Allocation {
   Device device;
   runtime::GraphContext context;
   std::byte* data = nullptr;
-  std::size_t size = 0;
-  runtime::Stream stream{};
-  std::vector<runtime::Stream> readers;
+  std::size_t physical_bytes = 0;
   std::shared_ptr<DirectRetirement> retirement;
 
-  static std::unique_ptr<DirectAllocation> create(
-      Device device, runtime::GraphContext context, std::size_t bytes,
-      const std::shared_ptr<DirectRetirement>& retirement) {
+  static std::unique_ptr<DirectAllocation> create(Device device,
+                                                  runtime::GraphContext context,
+                                                  std::size_t bytes) {
     auto block = std::make_unique<DirectAllocation>();
     block->device = device;
     block->context = context;
-    block->size = bytes;
-    block->retirement = retirement;
+    block->physical_bytes = bytes;
     void* addr = nullptr;
     Check(runtime::AllocatePhysical(&addr, bytes), "direct allocation");
     block->data = static_cast<std::byte*>(addr);
@@ -49,18 +47,25 @@ struct DirectAllocation : ReclaimNode {
 // reference back to the list.
 class DirectRetirement {
  public:
+  // Under the pool index lock. An allocation only retains its retirement
+  // owner after extraction, so the live table never owns itself.
+  std::unordered_map<std::byte*, std::unique_ptr<DirectAllocation>> allocations;
+
   // Register before removing the block from the pool under its index lock.
   void begin() noexcept { ++pending_; }
   bool pending() const noexcept { return pending_.load() != 0; }
 
-  static void submit(std::unique_ptr<DirectAllocation> block) noexcept {
+  static void submit(
+      std::unique_ptr<DirectAllocation> block,
+      const std::shared_ptr<DirectRetirement>& retirement) noexcept {
+    block->retirement = retirement;
     auto* node = block.release();
     node->destroy = [](ReclaimNode* item) noexcept {
       auto* b = static_cast<DirectAllocation*>(item);
       auto owner = std::move(b->retirement);
       owner->finish(b);
     };
-    if (!Reclaimer::Scope::defer(node, node->device, node->size))
+    if (!Reclaimer::Scope::defer(node, node->device, node->physical_bytes))
       node->destroy(node);
   }
 
@@ -99,8 +104,8 @@ class DirectRetirement {
     bool submitted = false;
     try {
       PoolCleanupScope guard(b->device, b->context);
-      if (b->stream && b->device.type() != Device::Type::kCpu) {
-        error = runtime::StreamSynchronize(b->stream);
+      if (b->primary && b->device.type() != Device::Type::kCpu) {
+        error = runtime::StreamSynchronize(b->primary);
         for (auto s : b->readers)
           if (error == runtime::kSuccess) error = runtime::StreamSynchronize(s);
       }
@@ -112,7 +117,7 @@ class DirectRetirement {
       error = static_cast<runtime::Error>(1);
     }
     if (error != runtime::kSuccess) {
-      PhysicalPhase::report(error, b->size);
+      PhysicalPhase::report(error, b->physical_bytes);
       std::lock_guard<std::mutex> lock(mutex_);
       if (!submitted) {
         b->next = std::exchange(retry_, b);
@@ -120,7 +125,7 @@ class DirectRetirement {
       }
       diagnostics_.last_error = error;
       ++diagnostics_.ambiguous_blocks;
-      diagnostics_.ambiguous_bytes += b->size;
+      diagnostics_.ambiguous_bytes += b->physical_bytes;
     }
     delete b;
     --pending_;

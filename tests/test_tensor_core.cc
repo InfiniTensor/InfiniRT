@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "device_probe.h"
+#include "test_helper.h"
 
 namespace {
 using namespace infini::rt;
@@ -21,15 +22,7 @@ namespace r = infini::rt::runtime;
   do {                                      \
     if (!(x)) throw std::runtime_error(#x); \
   } while (false)
-template <class F>
-void reject(F f) {
-  try {
-    f();
-  } catch (const std::exception&) {
-    return;
-  }
-  throw std::runtime_error("expected rejection");
-}
+constexpr auto reject = test::ExpectThrows<std::exception>;
 static_assert(!std::is_constructible_v<TensorView, Tensor&&>);
 static_assert(!std::is_constructible_v<TensorView, Tensor&>);
 static_assert(!std::is_convertible_v<const Tensor&, TensorView>);

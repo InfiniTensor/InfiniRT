@@ -136,64 +136,57 @@ void TestDevice(infini::rt::test::TestContext* context) {
   const Device cpu{Device::Type::kCpu};
   const Device nvidia{Device::Type::kNvidia, 1};
 
-  context->ExpectEqual(cpu.type(), Device::Type::kCpu,
-                       "CPU device should keep its type.");
-  context->ExpectEqual(cpu.index(), 0, "CPU device should default to index 0.");
-  context->ExpectEqual(nvidia.index(), 1,
-                       "Device should keep an explicit index.");
-  context->ExpectEqual(Device::TypeFromString("cpu"), Device::Type::kCpu,
-                       "Device should parse the CPU name.");
-  context->ExpectEqual(Device::StringFromType(Device::Type::kNvidia), "nvidia",
-                       "Device should stringify the NVIDIA type.");
-  context->ExpectEqual(cpu.ToString(), std::string{"cpu:0"},
-                       "Device should stringify type and index.");
-  context->Expect(cpu != nvidia, "Different devices should not compare equal.");
+  RT_EXPECT(context, cpu.type() == Device::Type::kCpu);
+  RT_EXPECT(context, cpu.index() == 0);
+  RT_EXPECT(context, nvidia.index() == 1);
+  RT_EXPECT(context, Device::TypeFromString("cpu") == Device::Type::kCpu);
+  RT_EXPECT(context, Device::StringFromType(Device::Type::kNvidia) == "nvidia");
+  RT_EXPECT(context, cpu.ToString() == std::string{"cpu:0"});
+  RT_EXPECT(context, cpu != nvidia);
 }
 
 void TestDataType(infini::rt::test::TestContext* context) {
-  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kInt8),
-                       std::size_t{1}, "int8 should have one byte.");
-  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kFloat32),
-                       std::size_t{4}, "float32 should have four bytes.");
-  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kFloat64),
-                       "float64", "float64 should have a stable name.");
-  context->ExpectEqual(infini::rt::kStringToDataType.at("uint16"),
-                       DataType::kUInt16, "uint16 should parse by name.");
-  context->Expect(DataType::kBool != DataType::kUInt8,
-                  "bool must be distinct from uint8.");
-  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kBool),
-                       std::size_t{1}, "bool should use one byte.");
-  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kBool), "bool",
-                       "bool should have a stable name.");
-  context->ExpectEqual(infini::rt::kStringToDataType.at("bool"),
-                       DataType::kBool, "bool should parse by name.");
-  context->ExpectEqual(infini::rt::kStringToDataType.at("uint8"),
-                       DataType::kUInt8, "uint8 should remain distinct.");
-  context->Expect(
+  RT_EXPECT(context,
+            infini::rt::kDataTypeToSize.at(DataType::kInt8) == std::size_t{1});
+  RT_EXPECT(context, infini::rt::kDataTypeToSize.at(DataType::kFloat32) ==
+                         std::size_t{4});
+  RT_EXPECT(context,
+            infini::rt::kDataTypeToDesc.at(DataType::kFloat64) == "float64");
+  RT_EXPECT(context,
+            infini::rt::kStringToDataType.at("uint16") == DataType::kUInt16);
+  RT_EXPECT(context, DataType::kBool != DataType::kUInt8);
+  RT_EXPECT(context,
+            infini::rt::kDataTypeToSize.at(DataType::kBool) == std::size_t{1});
+  RT_EXPECT(context, infini::rt::kDataTypeToDesc.at(DataType::kBool) == "bool");
+  RT_EXPECT(context,
+            infini::rt::kStringToDataType.at("bool") == DataType::kBool);
+  RT_EXPECT(context,
+            infini::rt::kStringToDataType.at("uint8") == DataType::kUInt8);
+  RT_EXPECT(
+      context,
       std::is_same_v<
-          infini::rt::TypeMapType<Device::Type::kCpu, DataType::kBool>, bool>,
-      "CPU bool should map to C++ bool.");
+          infini::rt::TypeMapType<Device::Type::kCpu, DataType::kBool>, bool>);
 
-  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kComplex32),
-                       std::size_t{4}, "complex32 should have four bytes.");
-  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kComplex32),
-                       "complex32", "complex32 should have a stable name.");
-  context->ExpectEqual(infini::rt::kStringToDataType.at("complex32"),
-                       DataType::kComplex32, "complex32 should parse by name.");
+  RT_EXPECT(context, infini::rt::kDataTypeToSize.at(DataType::kComplex32) ==
+                         std::size_t{4});
+  RT_EXPECT(context, infini::rt::kDataTypeToDesc.at(DataType::kComplex32) ==
+                         "complex32");
+  RT_EXPECT(context, infini::rt::kStringToDataType.at("complex32") ==
+                         DataType::kComplex32);
 
-  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kComplex64),
-                       std::size_t{8}, "complex64 should have eight bytes.");
-  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kComplex64),
-                       "complex64", "complex64 should have a stable name.");
-  context->ExpectEqual(infini::rt::kStringToDataType.at("complex64"),
-                       DataType::kComplex64, "complex64 should parse by name.");
+  RT_EXPECT(context, infini::rt::kDataTypeToSize.at(DataType::kComplex64) ==
+                         std::size_t{8});
+  RT_EXPECT(context, infini::rt::kDataTypeToDesc.at(DataType::kComplex64) ==
+                         "complex64");
+  RT_EXPECT(context, infini::rt::kStringToDataType.at("complex64") ==
+                         DataType::kComplex64);
 
-  context->ExpectEqual(infini::rt::kDataTypeToSize.at(DataType::kComplex128),
-                       std::size_t{16}, "complex128 should have 16 bytes.");
-  context->ExpectEqual(infini::rt::kDataTypeToDesc.at(DataType::kComplex128),
-                       "complex128", "complex128 should have a stable name.");
-  context->ExpectEqual(infini::rt::kStringToDataType.at("complex128"),
-                       DataType::kComplex128, "complex128 should parse.");
+  RT_EXPECT(context, infini::rt::kDataTypeToSize.at(DataType::kComplex128) ==
+                         std::size_t{16});
+  RT_EXPECT(context, infini::rt::kDataTypeToDesc.at(DataType::kComplex128) ==
+                         "complex128");
+  RT_EXPECT(context, infini::rt::kStringToDataType.at("complex128") ==
+                         DataType::kComplex128);
 }
 
 void TestTensorViewRanks(infini::rt::test::TestContext* context) {
@@ -251,35 +244,19 @@ void TestTensorLikeValueAccessors(infini::rt::test::TestContext* context) {
                                      {3, 1}};
   const TensorView tensor{tensor_like};
 
-  context->ExpectEqual(
-      tensor.data(), static_cast<const void*>(tensor_like.data_value),
-      "`TensorView` should preserve `TensorLike` data returned by value.");
-  context->ExpectEqual(
-      tensor.shape(), tensor_like.shape_value,
-      "`TensorView` should own shape metadata returned by value.");
-  context->ExpectEqual(
-      tensor.dtype(), tensor_like.dtype_value,
-      "`TensorView` should preserve `TensorLike` dtype returned by value.");
-  context->ExpectEqual(
-      tensor.device(), tensor_like.device_value,
-      "`TensorView` should preserve `TensorLike` device returned by value.");
-  context->ExpectEqual(
-      tensor.strides(), tensor_like.strides_value,
-      "`TensorView` should own stride metadata returned by value.");
-  context->ExpectEqual(tensor.numel(), std::size_t{6},
-                       "`TensorLike` construction should preserve the shape.");
-  context->Expect(tensor.IsContiguous(),
-                  "`TensorLike` construction should preserve contiguity.");
-  context->ExpectEqual(tensor_like.data_call_count, std::size_t{1},
-                       "`TensorView` should evaluate data exactly once.");
-  context->ExpectEqual(tensor_like.shape_call_count, std::size_t{1},
-                       "`TensorView` should evaluate shape exactly once.");
-  context->ExpectEqual(tensor_like.dtype_call_count, std::size_t{1},
-                       "`TensorView` should evaluate dtype exactly once.");
-  context->ExpectEqual(tensor_like.device_call_count, std::size_t{1},
-                       "`TensorView` should evaluate device exactly once.");
-  context->ExpectEqual(tensor_like.strides_call_count, std::size_t{1},
-                       "`TensorView` should evaluate strides exactly once.");
+  RT_EXPECT(context,
+            tensor.data() == static_cast<const void*>(tensor_like.data_value));
+  RT_EXPECT(context, tensor.shape() == tensor_like.shape_value);
+  RT_EXPECT(context, tensor.dtype() == tensor_like.dtype_value);
+  RT_EXPECT(context, tensor.device() == tensor_like.device_value);
+  RT_EXPECT(context, tensor.strides() == tensor_like.strides_value);
+  RT_EXPECT(context, tensor.numel() == std::size_t{6});
+  RT_EXPECT(context, tensor.IsContiguous());
+  RT_EXPECT(context, tensor_like.data_call_count == std::size_t{1});
+  RT_EXPECT(context, tensor_like.shape_call_count == std::size_t{1});
+  RT_EXPECT(context, tensor_like.dtype_call_count == std::size_t{1});
+  RT_EXPECT(context, tensor_like.device_call_count == std::size_t{1});
+  RT_EXPECT(context, tensor_like.strides_call_count == std::size_t{1});
 }
 
 void TestTensorViewOperations(infini::rt::test::TestContext* context) {
@@ -290,88 +267,59 @@ void TestTensorViewOperations(infini::rt::test::TestContext* context) {
   const std::vector<std::ptrdiff_t> strides{3, 1};
   const TensorView tensor{data.data(), shape, DataType::kFloat32, cpu};
 
-  context->ExpectEqual(tensor.element_size(), std::size_t{4},
-                       "`TensorView` should compute element size.");
-  context->ExpectEqual(tensor.size(0), std::size_t{2},
-                       "`TensorView` should expose dimension sizes.");
-  context->ExpectEqual(tensor.size(-1), std::size_t{3},
-                       "`TensorView` should support negative dimension sizes.");
-  context->ExpectEqual(tensor.stride(0), std::ptrdiff_t{3},
-                       "`TensorView` should expose dimension strides.");
-  context->ExpectEqual(
-      tensor.stride(-1), std::ptrdiff_t{1},
-      "`TensorView` should support negative dimension strides.");
+  RT_EXPECT(context, tensor.element_size() == std::size_t{4});
+  RT_EXPECT(context, tensor.size(0) == std::size_t{2});
+  RT_EXPECT(context, tensor.size(-1) == std::size_t{3});
+  RT_EXPECT(context, tensor.stride(0) == std::ptrdiff_t{3});
+  RT_EXPECT(context, tensor.stride(-1) == std::ptrdiff_t{1});
 
   const TensorView indexed = tensor[1];
   const TensorView negative_indexed = tensor[-1];
   const std::vector<std::size_t> indexed_shape{3};
   const std::vector<std::ptrdiff_t> indexed_strides{1};
-  context->ExpectEqual(indexed.shape(), indexed_shape,
-                       "Indexing should remove the leading dimension.");
-  context->ExpectEqual(indexed.strides(), indexed_strides,
-                       "Indexing should remove the leading stride.");
-  context->ExpectEqual(
-      indexed.data(), static_cast<const void*>(data.data() + 3),
-      "Indexing should offset the data pointer by the leading stride.");
-  context->ExpectEqual(
-      negative_indexed.data(), indexed.data(),
-      "Negative indexing should select the matching leading element.");
+  RT_EXPECT(context, indexed.shape() == indexed_shape);
+  RT_EXPECT(context, indexed.strides() == indexed_strides);
+  RT_EXPECT(context,
+            indexed.data() == static_cast<const void*>(data.data() + 3));
+  RT_EXPECT(context, negative_indexed.data() == indexed.data());
 
   const TensorView reverse_strided{data.data() + 3, shape, DataType::kFloat32,
                                    cpu, std::vector<std::ptrdiff_t>{-3, 1}};
   const TensorView reverse_indexed = reverse_strided[1];
-  context->ExpectEqual(
-      reverse_indexed.data(), static_cast<const void*>(data.data()),
-      "Indexing should preserve a negative leading-stride offset.");
+  RT_EXPECT(context,
+            reverse_indexed.data() == static_cast<const void*>(data.data()));
 
   const TensorView transposed = tensor.T();
   const std::vector<std::size_t> transposed_shape{3, 2};
   const std::vector<std::ptrdiff_t> transposed_strides{1, 3};
-  context->ExpectEqual(transposed.shape(), transposed_shape,
-                       "Transposing should swap the complete shape.");
-  context->ExpectEqual(transposed.strides(), transposed_strides,
-                       "Transposing should swap the complete strides.");
-  context->Expect(!transposed.IsContiguous(),
-                  "A transposed matrix should not be contiguous.");
+  RT_EXPECT(context, transposed.shape() == transposed_shape);
+  RT_EXPECT(context, transposed.strides() == transposed_strides);
+  RT_EXPECT(context, !transposed.IsContiguous());
 
   const TensorView equal_tensor{equal_data.data(), shape, DataType::kFloat32,
                                 cpu, strides};
   const TensorView strided{data.data(), shape, DataType::kFloat32, cpu,
                            std::vector<std::ptrdiff_t>{4, 1}};
-  context->Expect(std::equal_to<TensorView>{}(tensor, equal_tensor),
-                  "Equivalent `TensorView` objects should compare equal.");
-  context->Expect(
-      !std::equal_to<TensorView>{}(tensor, strided),
-      "Different strides should make `TensorView` objects unequal.");
-  context->ExpectEqual(
-      std::hash<TensorView>{}(tensor), std::hash<TensorView>{}(equal_tensor),
-      "Equivalent `TensorView` objects should have equal hashes.");
-  context->Expect(!strided.IsContiguous(),
-                  "`TensorView` with row padding should not be contiguous.");
+  RT_EXPECT(context, std::equal_to<TensorView>{}(tensor, equal_tensor));
+  RT_EXPECT(context, !std::equal_to<TensorView>{}(tensor, strided));
+  RT_EXPECT(context, std::hash<TensorView>{}(tensor) ==
+                         std::hash<TensorView>{}(equal_tensor));
+  RT_EXPECT(context, !strided.IsContiguous());
 
   const auto first_shape_view = tensor.shape();
   const auto second_shape_view = tensor.shape();
   const auto first_strides_view = tensor.strides();
   const auto second_strides_view = tensor.strides();
-  context->Expect(
-      first_shape_view.data() == second_shape_view.data(),
-      "Repeated shape access should reference the same owned metadata.");
-  context->Expect(
-      first_strides_view.data() == second_strides_view.data(),
-      "Repeated stride access should reference the same owned metadata.");
+  RT_EXPECT(context, first_shape_view.data() == second_shape_view.data());
+  RT_EXPECT(context, first_strides_view.data() == second_strides_view.data());
 
   const TensorView copied{tensor};
-  context->Expect(copied.shape().data() != tensor.shape().data(),
-                  "A `TensorView` copy should own independent shape metadata.");
-  context->Expect(
-      copied.strides().data() != tensor.strides().data(),
-      "A `TensorView` copy should own independent stride metadata.");
+  RT_EXPECT(context, copied.shape().data() != tensor.shape().data());
+  RT_EXPECT(context, copied.strides().data() != tensor.strides().data());
 
   TensorView::Shape owned_temporary_shape =
       TensorView{data.data(), shape}.shape();
-  context->ExpectEqual(
-      owned_temporary_shape, shape,
-      "Shape access on a temporary `TensorView` should return owned metadata.");
+  RT_EXPECT(context, owned_temporary_shape == shape);
 }
 
 void TestTensorViewHeapRepresentations(infini::rt::test::TestContext* context) {
@@ -386,54 +334,39 @@ void TestTensorViewHeapRepresentations(infini::rt::test::TestContext* context) {
                          DataType::kFloat32, cpu,
                          TensorView::Strides{strides.begin(), strides.end()}};
 
-  context->ExpectEqual(split.ndim(), std::size_t{9},
-                       "Split metadata should preserve its rank.");
-  context->ExpectEqual(split.size(8), std::size_t{2},
-                       "Split metadata should support scalar shape access.");
-  context->ExpectEqual(split.stride(8), std::ptrdiff_t{1},
-                       "Split metadata should support scalar stride access.");
-  context->ExpectEqual(split.numel(), std::size_t{512},
-                       "Split metadata should preserve its element count.");
+  RT_EXPECT(context, split.ndim() == std::size_t{9});
+  RT_EXPECT(context, split.size(8) == std::size_t{2});
+  RT_EXPECT(context, split.stride(8) == std::ptrdiff_t{1});
+  RT_EXPECT(context, split.numel() == std::size_t{512});
 
-  context->Expect(std::equal_to<TensorView>{}(combined, split),
-                  "Combined and split metadata should compare equal.");
-  context->ExpectEqual(
-      std::hash<TensorView>{}(combined), std::hash<TensorView>{}(split),
-      "Combined and split metadata should have the same hash.");
+  RT_EXPECT(context, std::equal_to<TensorView>{}(combined, split));
+  RT_EXPECT(context, std::hash<TensorView>{}(combined) ==
+                         std::hash<TensorView>{}(split));
 
   const TensorView indexed = split[1];
   const std::vector<std::size_t> indexed_shape(8, 2);
   const std::vector<std::ptrdiff_t> indexed_strides{128, 64, 32, 16,
                                                     8,   4,  2,  1};
-  context->ExpectEqual(indexed.shape(), indexed_shape,
-                       "High-rank indexing should preserve the shape suffix.");
-  context->ExpectEqual(indexed.strides(), indexed_strides,
-                       "High-rank indexing should preserve the stride suffix.");
-  context->ExpectEqual(indexed.data(),
-                       static_cast<const void*>(data.data() + 256),
-                       "High-rank indexing should preserve the data offset.");
+  RT_EXPECT(context, indexed.shape() == indexed_shape);
+  RT_EXPECT(context, indexed.strides() == indexed_strides);
+  RT_EXPECT(context,
+            indexed.data() == static_cast<const void*>(data.data() + 256));
 
   const TensorView copied{split};
-  context->ExpectEqual(copied.shape(), shape,
-                       "Copying split metadata should preserve its shape.");
-  context->ExpectEqual(copied.strides(), strides,
-                       "Copying split metadata should preserve its strides.");
+  RT_EXPECT(context, copied.shape() == shape);
+  RT_EXPECT(context, copied.strides() == strides);
 
   TensorView split_move_source{
       data.data(), TensorView::Shape{shape.begin(), shape.end()},
       DataType::kFloat32, cpu,
       TensorView::Strides{strides.begin(), strides.end()}};
   TensorView moved{std::move(split_move_source)};
-  context->ExpectEqual(moved.shape(), shape,
-                       "Moving split metadata should preserve its shape.");
-  context->ExpectEqual(moved.strides(), strides,
-                       "Moving split metadata should preserve its strides.");
+  RT_EXPECT(context, moved.shape() == shape);
+  RT_EXPECT(context, moved.strides() == strides);
 
   TensorView::Strides owned_temporary_strides =
       TensorView{data.data(), shape}.strides();
-  context->ExpectEqual(owned_temporary_strides, strides,
-                       "Stride access on a temporary `TensorView` should "
-                       "return owned metadata.");
+  RT_EXPECT(context, owned_temporary_strides == strides);
 }
 
 }  // namespace

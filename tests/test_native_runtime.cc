@@ -7,7 +7,7 @@
 #include <iostream>
 
 #include "device_probe.h"
-#include "test_helper.h"
+#include "runtime_cases.h"
 
 namespace {
 
@@ -32,16 +32,6 @@ void ExpectSuccess(infini::rt::test::TestContext* context,
 void ExpectFailure(infini::rt::test::TestContext* context,
                    typename Runtime::Error status, const char* message) {
   context->Expect(status != Runtime::kSuccess, message);
-}
-
-void ExpectStatus(infini::rt::test::TestContext* context,
-                  typename Runtime::Error status, bool expect_success,
-                  const char* message) {
-  if (expect_success) {
-    ExpectSuccess(context, status, message);
-  } else {
-    ExpectFailure(context, status, message);
-  }
 }
 
 int SelectDevice() {
@@ -99,24 +89,6 @@ void TestMallocAndFree(infini::rt::test::TestContext* context) {
   }
 }
 
-void TestHostMemory(infini::rt::test::TestContext* context) {
-  void* ptr = nullptr;
-  const auto malloc_status = Runtime::MallocHost(&ptr, 16);
-  ExpectStatus(context, malloc_status, kSupportsHostMemory,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected host memory support.");
-
-  if constexpr (kSupportsHostMemory) {
-    context->Expect(ptr != nullptr, INFINI_RT_TEST_BACKEND_NAME
-                    " runtime host allocation should produce a pointer.");
-    if (ptr != nullptr) {
-      ExpectSuccess(context, Runtime::FreeHost(ptr),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should free host memory.");
-    }
-  }
-}
-
 void TestAsyncMemory(infini::rt::test::TestContext* context) {
 #ifdef INFINI_RT_TEST_PROBE_ASYNC_MEMORY
   auto status = Runtime::kSuccess;
@@ -130,52 +102,8 @@ void TestAsyncMemory(infini::rt::test::TestContext* context) {
 #else
   constexpr bool supported = INFINI_RT_TEST_SUPPORTS_ASYNC_MEMORY != 0;
 #endif
-  typename Runtime::Stream stream{};
-  if (!CreateStream(context, &stream)) {
-    return;
-  }
-
-  void* ptr = nullptr;
-  const auto malloc_status = Runtime::MallocAsync(&ptr, 16, stream);
-  ExpectStatus(context, malloc_status, supported,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected async allocation support.");
-
-  if (supported) {
-    context->Expect(ptr != nullptr, INFINI_RT_TEST_BACKEND_NAME
-                    " runtime async allocation should produce a pointer.");
-    if (ptr != nullptr) {
-      ExpectSuccess(context, Runtime::FreeAsync(ptr, stream),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should free async memory.");
-      ExpectSuccess(context, Runtime::StreamSynchronize(stream),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should synchronize async memory operations.");
-    }
-  } else if (ptr != nullptr) {
-    context->Expect(false, "Unsupported async allocation returned a pointer.");
-    ExpectSuccess(context, Runtime::Free(ptr),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should free unexpected async allocation.");
-  }
-
-  DestroyStream(context, stream);
-}
-
-void TestMemGetInfo(infini::rt::test::TestContext* context) {
-  std::size_t free = 0;
-  std::size_t total = 0;
-  const auto status = Runtime::MemGetInfo(&free, &total);
-  ExpectStatus(context, status, kSupportsMemGetInfo,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected memory info support.");
-
-  if constexpr (kSupportsMemGetInfo) {
-    context->Expect(total > 0, INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should report total memory.");
-    context->Expect(free <= total, INFINI_RT_TEST_BACKEND_NAME
-                    " runtime free memory should not exceed total memory.");
-  }
+  infini::rt::test::RuntimeCases<Runtime>{*context, INFINI_RT_TEST_BACKEND_NAME}
+      .async_memory(supported);
 }
 
 void TestMemcpyRoundTrip(infini::rt::test::TestContext* context) {
@@ -280,107 +208,6 @@ void TestMemset(infini::rt::test::TestContext* context) {
   }
 }
 
-void TestMemsetAsync(infini::rt::test::TestContext* context) {
-  std::array<std::uint8_t, 4> output{};
-  void* ptr = nullptr;
-
-  ExpectSuccess(context, Runtime::Malloc(&ptr, output.size()),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should allocate async memset memory.");
-  if (ptr == nullptr) {
-    return;
-  }
-
-  typename Runtime::Stream stream{};
-  if (!CreateStream(context, &stream)) {
-    ExpectSuccess(context, Runtime::Free(ptr),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should free async memset memory.");
-    return;
-  }
-
-  const auto memset_status =
-      Runtime::MemsetAsync(ptr, 0xA5, output.size(), stream);
-  ExpectStatus(context, memset_status, kSupportsMemsetAsync,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected async memset support.");
-
-  if constexpr (kSupportsMemsetAsync) {
-    ExpectSuccess(context, Runtime::StreamSynchronize(stream),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should synchronize async memset.");
-    ExpectSuccess(context,
-                  Runtime::Memcpy(output.data(), ptr, output.size(),
-                                  Runtime::kMemcpyDeviceToHost),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should copy async filled memory to host.");
-    for (const auto value : output) {
-      context->ExpectEqual(value, static_cast<std::uint8_t>(0xA5),
-                           INFINI_RT_TEST_BACKEND_NAME
-                           " runtime should preserve async filled bytes.");
-    }
-  }
-
-  DestroyStream(context, stream);
-  ExpectSuccess(context, Runtime::Free(ptr),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should free async memset memory.");
-}
-
-void TestStream(infini::rt::test::TestContext* context) {
-  typename Runtime::Stream stream{};
-  if (!CreateStream(context, &stream)) {
-    return;
-  }
-
-  ExpectSuccess(context, Runtime::StreamSynchronize(stream),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should synchronize a stream.");
-  DestroyStream(context, stream);
-}
-
-void TestEvent(infini::rt::test::TestContext* context) {
-  typename Runtime::Event event{};
-  const auto create_status = Runtime::EventCreate(&event);
-  ExpectStatus(context, create_status, kSupportsEvent,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected event support.");
-
-  if constexpr (!kSupportsEvent) {
-    return;
-  }
-
-  context->Expect(event != typename Runtime::Event{},
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime event creation should produce an event.");
-  if (event == typename Runtime::Event{}) {
-    return;
-  }
-
-  ExpectSuccess(context,
-                Runtime::EventRecord(event, typename Runtime::Stream{}),
-                INFINI_RT_TEST_BACKEND_NAME " runtime should record an event.");
-  ExpectSuccess(context, Runtime::EventSynchronize(event),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should synchronize an event.");
-  ExpectSuccess(context, Runtime::EventQuery(event),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should query a completed event.");
-  ExpectSuccess(context, Runtime::EventDestroy(event),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should destroy an event.");
-
-  typename Runtime::Event flagged_event{};
-  ExpectSuccess(context, Runtime::EventCreateWithFlags(&flagged_event, 0),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should create an event with flags.");
-  if (flagged_event != typename Runtime::Event{}) {
-    ExpectSuccess(context, Runtime::EventDestroy(flagged_event),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should destroy a flagged event.");
-  }
-}
-
 template <typename DeviceRuntime>
 void TestEventStatus(infini::rt::test::TestContext* context) {
   infini::rt::set_runtime_device_type(INFINI_RT_TEST_DEVICE_TYPE);
@@ -396,113 +223,38 @@ void TestEventStatus(infini::rt::test::TestContext* context) {
   }
 }
 
-void TestStreamWaitEvent(infini::rt::test::TestContext* context) {
-  typename Runtime::Stream stream{};
-  if (!CreateStream(context, &stream)) {
-    return;
-  }
-
-  typename Runtime::Event event{};
-  if constexpr (kSupportsEvent) {
-    ExpectSuccess(context, Runtime::EventCreate(&event),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should create a stream wait event.");
-    if (event != typename Runtime::Event{}) {
-      ExpectSuccess(context, Runtime::EventRecord(event, stream),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should record a stream wait event.");
-    }
-  }
-
-  const auto wait_status = Runtime::StreamWaitEvent(stream, event, 0);
-  ExpectStatus(context, wait_status, kSupportsStreamWaitEvent,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected stream wait event support.");
-  ExpectSuccess(context, Runtime::StreamSynchronize(stream),
-                INFINI_RT_TEST_BACKEND_NAME
-                " runtime should synchronize after stream wait event.");
-
-  if constexpr (kSupportsEvent) {
-    if (event != typename Runtime::Event{}) {
-      ExpectSuccess(context, Runtime::EventDestroy(event),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should destroy a stream wait event.");
-    }
-  }
-  DestroyStream(context, stream);
-}
-
 void TestEventElapsedTime(infini::rt::test::TestContext* context) {
-  typename Runtime::Event start{};
-  typename Runtime::Event end{};
-  if constexpr (kSupportsEvent) {
-    ExpectSuccess(context, Runtime::EventCreate(&start),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should create an elapsed-time start event.");
-    ExpectSuccess(context, Runtime::EventCreate(&end),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should create an elapsed-time end event.");
-  }
-
-  if constexpr (kSupportsEventElapsedTime) {
-    ExpectSuccess(context,
-                  Runtime::EventRecord(start, typename Runtime::Stream{}),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should record an elapsed-time start event.");
+  const infini::rt::test::RuntimeCases<Runtime> api{
+      *context, INFINI_RT_TEST_BACKEND_NAME};
+  [[maybe_unused]] float ms =
+      api.elapsed_time(kSupportsEvent, kSupportsEventElapsedTime, [&] {
 #ifdef WITH_ASCEND
-    if constexpr (INFINI_RT_TEST_DEVICE_TYPE ==
-                  infini::rt::Device::Type::kAscend) {
-      void* scratch = nullptr;
-      constexpr std::size_t size = 1 << 20;
-      ExpectSuccess(context, Runtime::Malloc(&scratch, size),
-                    "Allocate timing scratch.");
-      if (scratch) {
-        for (int i = 0; i < 8; ++i)
-          ExpectSuccess(context,
-                        Runtime::MemsetAsync(scratch, i, size,
-                                             typename Runtime::Stream{}),
-                        "Enqueue timed memset.");
-        ExpectSuccess(context,
-                      Runtime::StreamSynchronize(typename Runtime::Stream{}),
-                      "Finish timed writes.");
-        ExpectSuccess(context, Runtime::Free(scratch),
-                      "Release timing scratch.");
-      }
-    }
+        if constexpr (INFINI_RT_TEST_DEVICE_TYPE ==
+                      infini::rt::Device::Type::kAscend) {
+          void* scratch = nullptr;
+          constexpr std::size_t size = 1 << 20;
+          ExpectSuccess(context, Runtime::Malloc(&scratch, size),
+                        "Allocate timing scratch.");
+          if (scratch) {
+            for (int i = 0; i < 8; ++i)
+              ExpectSuccess(context,
+                            Runtime::MemsetAsync(scratch, i, size,
+                                                 typename Runtime::Stream{}),
+                            "Enqueue timed memset.");
+            ExpectSuccess(
+                context, Runtime::StreamSynchronize(typename Runtime::Stream{}),
+                "Finish timed writes.");
+            ExpectSuccess(context, Runtime::Free(scratch),
+                          "Release timing scratch.");
+          }
+        }
 #endif
-    ExpectSuccess(context,
-                  Runtime::EventRecord(end, typename Runtime::Stream{}),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should record an elapsed-time end event.");
-    ExpectSuccess(context, Runtime::EventSynchronize(end),
-                  INFINI_RT_TEST_BACKEND_NAME
-                  " runtime should synchronize an elapsed-time event.");
-  }
-
-  float elapsed_ms = 0.0f;
-  const auto elapsed_status =
-      Runtime::EventElapsedTime(&elapsed_ms, start, end);
+      });
 #ifdef WITH_ASCEND
   if constexpr (INFINI_RT_TEST_DEVICE_TYPE == infini::rt::Device::Type::kAscend)
-    context->Expect(elapsed_ms > 0,
+    context->Expect(ms > 0,
                     "Ascend timing events must report positive elapsed time.");
 #endif
-  ExpectStatus(context, elapsed_status, kSupportsEventElapsedTime,
-               INFINI_RT_TEST_BACKEND_NAME
-               " runtime should report expected event elapsed-time support.");
-
-  if constexpr (kSupportsEvent) {
-    if (start != typename Runtime::Event{}) {
-      ExpectSuccess(context, Runtime::EventDestroy(start),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should destroy an elapsed-time start event.");
-    }
-    if (end != typename Runtime::Event{}) {
-      ExpectSuccess(context, Runtime::EventDestroy(end),
-                    INFINI_RT_TEST_BACKEND_NAME
-                    " runtime should destroy an elapsed-time end event.");
-    }
-  }
 }
 
 #ifdef WITH_METAX
@@ -568,17 +320,19 @@ int main() {
   TestMetaXAllocationRecovery(&context);
 #endif
   TestMallocAndFree(&context);
-  TestHostMemory(&context);
+  const infini::rt::test::RuntimeCases<Runtime> api{
+      context, INFINI_RT_TEST_BACKEND_NAME};
+  api.host_memory(kSupportsHostMemory);
   TestAsyncMemory(&context);
-  TestMemGetInfo(&context);
+  api.memory_info(kSupportsMemGetInfo);
   TestMemcpyRoundTrip(&context);
   TestMemcpyAsync(&context);
   TestMemset(&context);
-  TestMemsetAsync(&context);
-  TestStream(&context);
-  TestEvent(&context);
+  api.memset_async(kSupportsMemsetAsync);
+  api.stream();
+  api.event(kSupportsEvent);
   TestEventStatus<Runtime>(&context);
-  TestStreamWaitEvent(&context);
+  api.wait_event(kSupportsEvent, kSupportsStreamWaitEvent);
   TestEventElapsedTime(&context);
 
   return context.ExitCode();

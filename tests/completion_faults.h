@@ -7,6 +7,8 @@
 #include <thread>
 #include <utility>
 
+#include "test_helper.h"
+
 #if defined(__linux__) && defined(INFINI_RT_HAS_GRAPH_API)
 // Interpose only the generic entry points in this test executable. Force a
 // pending handoff independently of replay speed or SDK host callback support.
@@ -63,10 +65,7 @@ Error EventSynchronize(Event event) {
   if (std::exchange(fail_wait, false)) return injected_error;
   if (hold_wait.load()) {
     entered_wait.store(true);
-    const auto limit =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (hold_wait.load() && std::chrono::steady_clock::now() < limit)
-      std::this_thread::yield();
+    test::WaitForFlag(hold_wait, false, std::chrono::seconds(5));
   }
   return Backend::EventSynchronize(reinterpret_cast<Backend::Event>(event));
 }
