@@ -95,7 +95,8 @@ Error GetDevice(int* index) {
   return cudaGetDevice(index);
 }
 
-Error SetDevice(int index) {
+// Inject failure at the device selection used by temporary resource guards.
+Error generated_detail::NativeSetDevice(int index) {
   if (fail_set) {
     fail_set = false;
     return cudaErrorUnknown;

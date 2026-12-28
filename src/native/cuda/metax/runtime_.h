@@ -36,6 +36,10 @@ struct Runtime<Device::Type::kMetax>
 
   static constexpr auto SetDevice = mcSetDevice;
 
+  static bool PciBusId(int device, char* id, int capacity) {
+    return mcDeviceGetPCIBusId(id, capacity, device) == kSuccess;
+  }
+
   static constexpr auto GetDevice = mcGetDevice;
 
   static constexpr auto GetDeviceCount = mcGetDeviceCount;

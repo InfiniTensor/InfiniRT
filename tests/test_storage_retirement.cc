@@ -52,7 +52,8 @@ Error GetDevice(int* index) {
   return kSuccess;
 }
 
-Error SetDevice(int index) {
+// Inject failure at the device selection used by temporary resource guards.
+Error generated_detail::NativeSetDevice(int index) {
   if (runtime_device_type() != Device::Type::kCpu)
     return generated_detail::DefaultErrorRuntime::SetDevice(index);
   return std::exchange(fail_selection, false) ? static_cast<Error>(1)
