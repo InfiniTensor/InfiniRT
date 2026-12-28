@@ -35,6 +35,13 @@ rt::Malloc(&ptr, 1024);
 rt::Free(ptr);
 ```
 
+## Worker placement
+
+On Linux, a successful accelerator `runtime::SetDevice` can narrow the
+calling thread's CPU mask. Set `INFINIRT_CPU_AFFINITY=inherit` before
+launch to opt out. See [worker affinity](../worker-affinity.md) for the
+topology requirements, thread inheritance and multi-device behavior.
+
 ## CUDA Runtime API Alignment
 
 The `infini::rt::runtime` namespace follows CUDA Runtime API naming, call

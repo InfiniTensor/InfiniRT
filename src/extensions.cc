@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "automatic_affinity.h"
 #include "device_scope.h"
 #include "extension_capabilities.h"
 #ifdef WITH_NVIDIA
@@ -64,6 +65,15 @@ auto stream_context() {
 }
 #endif
 }  // namespace
+
+Error SetDevice(int device) {
+  const auto status = generated_detail::NativeSetDevice(device);
+#ifdef __linux__
+  if (status == kSuccess && runtime_device_type() != Type::kCpu)
+    detail::OnDeviceSelected(device, Native::PciBusId);
+#endif
+  return status;
+}
 
 const MemoryCapabilities& MemorySupport(Type type) noexcept {
   if (type == Type::kCpu) {
@@ -186,7 +196,7 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   void *current = nullptr, *owner = nullptr;
   result.native_status = Native::StreamContext(stream, &current, &owner);
   if (bind && !result.native_status && !current) {
-    result.native_status = SetDevice(index);
+    result.native_status = generated_detail::NativeSetDevice(index);
     if (!result.native_status)
       result.native_status = Native::StreamContext(stream, &current, &owner);
   }
@@ -207,7 +217,7 @@ static GraphContext ResolveContext(Stream stream, [[maybe_unused]] bool bind) {
   }
   result.native_status = current_context()(&current);
   if (bind && !result.native_status && !current) {
-    result.native_status = SetDevice(index);
+    result.native_status = generated_detail::NativeSetDevice(index);
     if (!result.native_status)
       result.native_status = current_context()(&current);
   }

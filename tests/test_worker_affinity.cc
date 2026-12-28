@@ -10,8 +10,15 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <thread>
+
+#include "automatic_affinity.h"
 
 namespace {
 
@@ -52,6 +59,90 @@ cpu_set_t Mask(int tid) {
 }
 
 bool Same(const cpu_set_t& a, const cpu_set_t& b) { return CPU_EQUAL(&a, &b); }
+
+thread_local int queries;
+
+bool Query(int index, char* id, int size) {
+  ++queries;
+  // Visible order is reversed. Ignore the bridge and the other vendor.
+  std::snprintf(id, size, "0000:%02X:00.0", index ? 0xa0 : 0xe0);
+  return index >= 0 && index < 2;
+}
+
+void TestAutomatic(TestContext& test, std::array<cpu_set_t, 2>& bound) {
+  namespace fs = std::filesystem;
+  using infini::rt::detail::OnDeviceSelected;
+  const auto original = Mask(0);
+  char root[] = "affinity-XXXXXX";
+  if (!mkdtemp(root)) {
+    test.Expect(false, "Cannot create PCI fixture.");
+    return;
+  }
+  for (int bus : {0xa0, 0xb0, 0xc0, 0xe0}) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "0000:%02x:00.0", bus);
+    const auto path = fs::path(root) / name;
+    fs::create_directory(path);
+    std::ofstream(path / "vendor") << (bus == 0xb0 ? "0x1111" : "0x2222");
+    std::ofstream(path / "class") << (bus == 0xc0 ? "0x068000" : "0x030200");
+    std::ofstream(path / "numa_node") << -1;
+  }
+  for (auto policy : {"inherit", "off", "invalid"}) {
+    setenv("INFINIRT_CPU_AFFINITY", policy, 1);
+    std::thread([&] {
+      OnDeviceSelected(0, Query, root);
+      test.Expect(!queries && Same(original, Mask(0)), "Opt-out ignored.");
+    }).join();
+  }
+  unsetenv("INFINIRT_CPU_AFFINITY");
+  std::thread([&] {
+    OnDeviceSelected(99, Query, root);
+    test.Expect(Same(original, Mask(0)), "Failed discovery changed affinity.");
+  }).join();
+  cpu_set_t narrow{};
+  for (int i = 0; i < CPU_SETSIZE; ++i) {
+    if (CPU_ISSET(i, &original)) {
+      CPU_SET(i, &narrow);
+      break;
+    }
+  }
+  if (CPU_COUNT(&original) > 1) {
+    std::thread([&] {
+      if (sched_setaffinity(0, sizeof(narrow), &narrow)) return;
+      OnDeviceSelected(0, Query, root);
+      test.Expect(!queries && Same(narrow, Mask(0)), "Narrow mask changed.");
+    }).join();
+  }
+  for (int index : {0, 1}) {
+    std::thread([&] {
+      errno = EDOM;
+      OnDeviceSelected(index, Query, root);
+      test.Expect(errno == EDOM, "Topology lookup changed errno.");
+      bound[index] = Mask(0);
+      for (int i = 0; i < 1000; ++i) OnDeviceSelected(index, Query, root);
+      test.Expect(queries <= 1, "Repeated selection repeated topology lookup.");
+      OnDeviceSelected(1 - index, Query, root);
+      OnDeviceSelected(index, Query, root);
+      test.Expect(Same(original, Mask(0)), "Multi-device thread stayed bound.");
+    }).join();
+    setenv("INFINIRT_CPU_AFFINITY", "auto", 1);
+  }
+  if (!Same(bound[0], original) || !Same(bound[1], original)) {
+    cpu_set_t overlap;
+    CPU_AND(&overlap, &bound[0], &bound[1]);
+    test.Expect(
+        !CPU_COUNT(&overlap) && CPU_COUNT(&bound[0]) && CPU_COUNT(&bound[1]),
+        "Visible devices share CPUs.");
+    std::thread([&] {
+      OnDeviceSelected(0, Query, root);
+      if (sched_setaffinity(0, sizeof(narrow), &narrow)) return;
+      OnDeviceSelected(1, Query, root);
+      test.Expect(Same(narrow, Mask(0)), "External placement was overwritten.");
+    }).join();
+  }
+  test.Expect(Same(original, Mask(0)), "Controller mask changed.");
+  fs::remove_all(root);
+}
 
 void Run(TestContext& test, int first, int second, const cpu_set_t& original) {
   const std::vector<int> nodes{-1, -1};
@@ -182,6 +273,8 @@ void Run(TestContext& test, int first, int second, const cpu_set_t& original) {
 int main() {
   infini::rt::test::TestContext test;
 #if defined(__linux__)
+  std::array<cpu_set_t, 2> bound{};
+  TestAutomatic(test, bound);
   IdleThread first;
   IdleThread second;
   const auto original = Mask(0);
@@ -191,6 +284,12 @@ int main() {
     if (probe.state() == State::kUnavailable) return 77;
     probe.Observe(100ns);
     if (probe.state() == State::kUnavailable) return 77;
+    const auto online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online > 0 && CPU_COUNT(&original) >= online) {
+      test.Expect(
+          Same(Mask(first.tid), bound[1]) && Same(Mask(second.tid), bound[0]),
+          "Automatic placement did not follow physical PCI order.");
+    }
   }
   Run(test, first.tid, second.tid, original);
 #else

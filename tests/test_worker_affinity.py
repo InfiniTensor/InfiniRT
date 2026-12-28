@@ -173,6 +173,24 @@ class PlacementTest(unittest.TestCase):
 
 @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux CPU affinity required")
 class ExecTest(unittest.TestCase):
+    def test_explicit_inherit_survives_runtime_initialization(self):
+        env = dict(os.environ, INFINIRT_CPU_AFFINITY="auto")
+        child = subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                bind.__file__,
+                "--policy",
+                "inherit",
+                "--",
+                sys.executable,
+                "-c",
+                "import os; print(os.environ['INFINIRT_CPU_AFFINITY'])",
+            ],
+            env=env,
+        )
+        self.assertEqual(child.strip(), b"inherit")
+
     def test_exec_argv_and_affinity(self):
         allowed = os.sched_getaffinity(0)
         env = dict(
