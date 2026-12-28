@@ -1,4 +1,5 @@
 #include <infini/rt.h>
+#include <infini/rt/tensor_base.h>
 #if defined(INFINI_RT_CONSUMER_BACKEND_HYGON)
 #include <infini/rt/hygon/driver_.h>
 #endif
@@ -7,6 +8,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+namespace {
+
+class TensorLike : public infini::rt::TensorBase<TensorLike> {
+ public:
+  explicit TensorLike(const infini::rt::TensorView& view) : view_{view} {}
+
+  auto data() const { return view_.data(); }
+  auto shape() const { return view_.shape(); }
+  auto strides() const { return view_.strides(); }
+  auto dtype() const { return view_.dtype(); }
+  auto device() const { return view_.device(); }
+
+ private:
+  const infini::rt::TensorView& view_;
+};
+
+}  // namespace
 
 int main() {
   std::vector<float> data{1.0f, 2.0f, 3.0f, 4.0f};
@@ -41,6 +60,15 @@ int main() {
       explicit_view.shape() != shape ||
       explicit_view.strides() != explicit_strides ||
       explicit_view.size(0) != 2 || explicit_view.stride(0) != 1) {
+    return 1;
+  }
+
+  const TensorLike tensor{explicit_view};
+  const auto borrowed = tensor.as_tensor_view();
+  if (tensor.numel() != 4 || borrowed.data() != data.data() ||
+      borrowed.shape() != shape || borrowed.strides() != explicit_strides ||
+      borrowed.dtype() != explicit_view.dtype() ||
+      borrowed.device() != device) {
     return 1;
   }
 

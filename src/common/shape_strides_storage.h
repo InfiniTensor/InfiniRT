@@ -1,6 +1,7 @@
 #ifndef INFINI_RT_COMMON_SHAPE_STRIDES_STORAGE_H_
 #define INFINI_RT_COMMON_SHAPE_STRIDES_STORAGE_H_
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -16,6 +18,26 @@
 #include "common/small_vector.h"
 
 namespace infini::rt::detail {
+
+// A rank-zero tensor has one element. A zero anywhere in the shape
+// makes the tensor empty, even after a prefix that would overflow.
+template <bool check_overflow, typename Shape>
+constexpr std::size_t Numel(const Shape& shape) noexcept(!check_overflow) {
+  std::size_t count = 1;
+  const auto end = std::end(shape);
+  for (auto it = std::begin(shape); it != end; ++it) {
+    const std::size_t extent = *it;
+    if constexpr (check_overflow) {
+      if (extent == 0) return 0;
+      if (count > std::numeric_limits<std::size_t>::max() / extent) {
+        if (std::find(it, end, 0) != end) return 0;
+        throw std::length_error("tensor element count overflows");
+      }
+    }
+    count *= extent;
+  }
+  return count;
+}
 
 struct DefaultStridesTag {};
 
@@ -95,7 +117,8 @@ class ShapeStridesStorage {
   }
 
   ShapeStridesStorage(const ShapeStridesStorage& other) {
-    InitializeRanges(other.shape(), other.strides());
+    // The source already owns validated, immutable metadata.
+    InitializeRanges<false>(other.shape(), other.strides());
   }
 
   ShapeStridesStorage(ShapeStridesStorage&& other) noexcept {
@@ -270,7 +293,7 @@ class ShapeStridesStorage {
     }
   }
 
-  template <typename ShapeRange, typename StridesRange>
+  template <bool validate = true, typename ShapeRange, typename StridesRange>
   void InitializeRanges(const ShapeRange& shape, const StridesRange& strides) {
     if constexpr (IsForwardRange<ShapeRange>::value &&
                   IsForwardRange<StridesRange>::value) {
@@ -279,6 +302,9 @@ class ShapeStridesStorage {
       Initialize(shape_size, strides_size,
                  [&](Size* shape_destination, Stride* strides_destination) {
                    CopyRange(shape, shape_destination);
+                   if constexpr (validate) {
+                     Numel<true>(ShapeView{shape_destination, shape_size});
+                   }
                    CopyRange(strides, strides_destination);
                  });
     } else {
@@ -322,6 +348,7 @@ class ShapeStridesStorage {
         strides.capacity() > inline_capacity) {
       const std::uint32_t narrowed_shape_size = NarrowSize(shape_size);
       const std::uint32_t narrowed_strides_size = NarrowSize(strides_size);
+      Numel<true>(shape);
       ShapeAllocation shape_allocation = shape.ReleaseHeap();
       StridesAllocation strides_allocation = strides.ReleaseHeap();
       ActivateSplit(std::move(shape_allocation), std::move(strides_allocation),
@@ -364,6 +391,7 @@ class ShapeStridesStorage {
       Initialize(shape_size, shape_size,
                  [&](Size* shape_destination, Stride* strides_destination) {
                    CopyRange(shape, shape_destination);
+                   Numel<true>(ShapeView{shape_destination, shape_size});
                    FillDefaultStrides(shape_destination, shape_size,
                                       strides_destination);
                  });
