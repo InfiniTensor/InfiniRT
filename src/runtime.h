@@ -45,6 +45,7 @@ struct RuntimeBase {
 
   // Managed operations opt in only to guarantees supplied by the backend.
   // Query support alone does not promise visibility on a different stream.
+  static constexpr auto Memcpy2DAsync = nullptr;
   static constexpr bool SupportsStreamQuery() { return false; }
   static constexpr bool kStreamQueryIsFence = false;
   static constexpr unsigned kDependencyEventSlots = 0;

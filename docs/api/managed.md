@@ -119,8 +119,10 @@ stream. Use explicit streams outside graph capture. Submit producer work
 before starting the copy. An opaque import or an unregistered pointer use
 still requires the caller to order prior accesses. A single-stream pool
 accepts only its own stream. Custom strategies without stream ordering
-reject a foreign stream. The generic fallback transfers each joint contiguous
-run separately. Prefer a specialized kernel for large transposes. Peer
+reject a foreign stream. Backends with native 2D copy support can batch
+regular rows on the same device stream. This preserves the blocking contract
+and needs no staging allocation. Other layouts fall back to individual
+contiguous runs. Prefer a specialized kernel for large transposes. Peer
 device transfers and implicit conversions are unsupported.
 
 Subregions retain their parent's identity. `t.byte_offset()` is relative

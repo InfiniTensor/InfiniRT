@@ -277,6 +277,8 @@ struct Runtime<Device::Type::kHygon>
  public:
   static constexpr auto Memcpy = &MemcpyImpl;
 
+  static constexpr auto Memcpy2DAsync = cudaMemcpy2DAsync;
+
   static constexpr auto MemcpyAsync = [](auto&&... args) {
     return cudaMemcpyAsync(std::forward<decltype(args)>(args)...);
   };
