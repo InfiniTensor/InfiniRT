@@ -393,7 +393,7 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
       throw std::invalid_argument("invalid allocation lifetime");
     auto device = device_;
     detail::RequireExplicitStream(device, stream);
-    const bool capture = owned_stream_capture.value_or(false);
+    bool capture = owned_stream_capture.value_or(false);
     std::optional<detail::DeviceScope> guard;
     if (owned_stream_capture.has_value()) {
       // The single-stream pool owns this stream through retirement.
@@ -416,8 +416,9 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
     }
     const bool direct = plan->policy == MemoryPoolPolicy::Direct;
     const auto size = direct ? bytes : layout.rounded(bytes);
-    // A stream-owning client has already checked capture above its borrow.
-    // Only active capture and service-stream readiness need the full index.
+    // Warm, reader-free hits on the owning stream require only host metadata.
+    // They are valid even during native capture. Defer the SDK query until
+    // the first miss, before considering fresh space or other streams.
     const bool ordinary = !capture && !ready;
     if (ordinary && local && lifetime == AllocationLifetime::Temporary) {
       Slot& slot = *local;
@@ -469,6 +470,14 @@ struct MultiStreamMemoryPool::State::Cache : detail::ReclaimNode,
           }
         }
       }
+    }
+    if (owned_stream_capture && !capture && caps.capture_query) {
+      lock.unlock();
+      runtime::CaptureState status;
+      detail::Check(runtime::StreamGetCaptureState(stream, &status),
+                    "query pool stream capture");
+      capture = status != runtime::CaptureState::Detached;
+      lock.lock();
     }
     collect();
     if (!direct) {
