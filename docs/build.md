@@ -18,10 +18,33 @@ InfiniRT uses CMake and C++17.
 -DINFINI_RT_BUILD_TESTING=ON
 -DINFINI_RT_BUILD_PERFORMANCE_TESTING=ON
 -DINFINI_RT_BUILD_DOCS=ON
+-DINFINI_RT_ENABLE_NVML=ON
+-DINFINI_RT_BUILD_TELEMETRY_EXAMPLE=ON
 ```
 
 Only one GPU backend can be enabled in a build. CPU can be enabled together
 with a GPU backend. If no backend option is enabled, CPU is enabled by default.
+
+## Iluvatar CoreX toolchain
+
+The Iluvatar configuration looks for `clang++` in `/usr/local/corex/bin` and
+uses `ILUVATAR_ARCH=ivcore20` by default. Set `CMAKE_CUDA_COMPILER` and
+`ILUVATAR_ARCH` to match the CoreX SDK and target GPU when needed. The default
+`CMAKE_CUDA_ARCHITECTURES=OFF` prevents CMake
+from adding another architecture flag; an explicitly configured value is
+preserved. An existing build directory may retain its previous CUDA flags and
+architectures: use a fresh build directory or update its CMake cache when
+reconfiguring.
+
+## Hygon SDK and host driver
+
+DTK supplies the CUDA-compatible compiler and Runtime, plus the RSMI headers
+and library used by Telemetry. HYHAL provides driver-side userspace components.
+Container deployments need access to the host devices and compatible driver
+libraries; a DTK installation may require the host `/opt/hyhal` directory.
+The configured architecture is detected from `rocminfo` when available and
+otherwise defaults to `gfx906`; set `HYGON_ARCH` when a different target is
+required.
 
 ## CPU Build
 
@@ -54,11 +77,18 @@ The NVIDIA backend requires the CUDA toolkit. The installed public headers may
 include CUDA headers, so consumers also need access to the CUDA include
 directory when compiling against an NVIDIA build.
 
+Telemetry adapters use optional management SDK headers and dynamically
+load their libraries. See [hardware telemetry](api/telemetry.md) for the
+supported backends, optional example, and device-scope requirements.
+
 ## Generated Public Headers
 
 During CMake configuration, InfiniRT generates backend-specific public headers
 under `generated/include`. The generated headers match the backend options used
 for that build and are installed with the hand-written headers.
+
+Generation writes into the source tree. Use separate source copies when building
+different backend configurations, or reconfigure before switching between them.
 
 The recommended consumer include remains:
 

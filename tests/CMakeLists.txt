@@ -46,6 +46,16 @@ add_infini_rt_test(test_smoke test_smoke.cc)
 add_test(NAME test_generate_public_headers
          COMMAND ${Python_EXECUTABLE}
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_generate_public_headers.py)
+
+add_infini_rt_test(test_telemetry test_telemetry.cc)
+add_test(NAME test_telemetry_header_search COMMAND "${CMAKE_COMMAND}"
+    "-DINFINI_RT_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DINFINI_RT_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/test_telemetry_header_search.cmake")
+if(WITH_CPU)
+    target_compile_definitions(test_telemetry PRIVATE INFINI_RT_TEST_WITH_CPU=1)
+endif()
+
 add_infini_rt_test(test_core test_core.cc)
 add_infini_rt_test(test_device_guard test_device_guard.cc)
 add_infini_rt_test(test_small_vector test_small_vector.cc)
