@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.18)
+project(TelemetryProbeTest LANGUAGES CXX)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CheckTelemetryAdapter.cmake")
+
+# Reuse the same header path to detect stale results after an SDK change.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/nvml.h" sdk)
+function(check_sdk header expected)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nvml.h" "${header}")
+    infinirt_check_telemetry_adapter(compatible nvidia "${CMAKE_CURRENT_BINARY_DIR};${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT "${compatible}" STREQUAL "${expected}")
+        message(FATAL_ERROR "Expected `compatible` to be ${expected}, got ${compatible}.")
+    endif()
+endfunction()
+
+check_sdk("${sdk}" TRUE)
+string(REPLACE "nvmlDeviceGetMigMode" "MissingMigMode" missing "${sdk}")
+check_sdk("${missing}" FALSE)
+string(REPLACE "unsigned*, unsigned*" "unsigned*, const unsigned*" wrong "${sdk}")
+check_sdk("${wrong}" FALSE)
+check_sdk("${sdk}" TRUE)

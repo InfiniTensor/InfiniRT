@@ -1,16 +1,20 @@
 #ifndef INFINI_RT_TELEMETRY_COMMON_H_
 #define INFINI_RT_TELEMETRY_COMMON_H_
 
-#include <dlfcn.h>
 #include <infini/rt/telemetry.h>
 
 #include <chrono>
 
 namespace infini::rt::telemetry::detail {
-// Update when appending metric IDs. Public enum values and layouts remain
-// frozen.
+
+// The public metric IDs are contiguous, starting at one.
 inline constexpr std::size_t kMetricCacheSize =
     static_cast<std::size_t>(MetricId::kMemoryUtilizationRatio) + 1;
+
+inline bool Known(MetricId id) {
+  const auto index = static_cast<std::size_t>(id);
+  return index > 0 && index < kMetricCacheSize;
+}
 
 inline std::uint64_t Now() {
   return static_cast<std::uint64_t>(
@@ -19,12 +23,15 @@ inline std::uint64_t Now() {
           .count());
 }
 
-inline bool ValidPercent(unsigned value) { return value <= 100; }
-inline double PercentRatio(unsigned value) { return value / 100.0; }
-
-template <typename T>
-T Symbol(void* library, const char* name) {
-  return reinterpret_cast<T>(dlsym(library, name));
+inline void FailBatch(MetricResult* results, std::size_t count,
+                      MetricStatus status, std::int32_t error = 0) {
+  for (std::size_t i = 0; i < count; ++i) {
+    if (results[i].status != MetricStatus::kQueryFailed) continue;
+    results[i].status = status;
+    results[i].backend_error = error;
+  }
 }
+
 }  // namespace infini::rt::telemetry::detail
+
 #endif

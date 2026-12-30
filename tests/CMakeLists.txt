@@ -56,6 +56,36 @@ if(WITH_CPU)
     target_compile_definitions(test_telemetry PRIVATE INFINI_RT_TEST_WITH_CPU=1)
 endif()
 
+# Test dispatch to the other adapters without loading vendor SDKs.
+add_executable(test_telemetry_adapters test_telemetry_adapters.cc ../src/telemetry.cc)
+target_include_directories(test_telemetry_adapters BEFORE PRIVATE
+    telemetry_mock ../include ../generated/include ../src)
+target_compile_definitions(test_telemetry_adapters PRIVATE
+    INFINI_RT_MOCK_VENDOR_ADAPTERS=1 INFINI_RT_HAS_CNDEV=1
+    INFINI_RT_HAS_ASCEND_DCMI=1 INFINI_RT_HAS_MXSML=1 INFINI_RT_HAS_MTML=1
+    INFINI_RT_HAS_IXML=1 INFINI_RT_HAS_HYGON_RSMI=1)
+add_test(NAME test_telemetry_adapters COMMAND test_telemetry_adapters)
+
+# Build the production query and NVIDIA adapter with an isolated fake SDK.
+# No GPU, CUDA libraries, or management driver are required.
+if(UNIX)
+    find_package(Threads REQUIRED)
+    add_executable(test_telemetry_mock test_telemetry_mock.cc
+        ../src/telemetry.cc ../src/telemetry/nvidia.cc)
+    target_compile_definitions(test_telemetry_mock PRIVATE INFINI_RT_HAS_NVML=1)
+    target_include_directories(test_telemetry_mock BEFORE PRIVATE
+        telemetry_mock ../include ../generated/include)
+    target_link_libraries(test_telemetry_mock PRIVATE Threads::Threads)
+    add_test(NAME test_telemetry_mock COMMAND test_telemetry_mock)
+    foreach(case no-library no-init no-mig no-uuid)
+        add_test(NAME test_telemetry_${case} COMMAND test_telemetry_mock ${case})
+    endforeach()
+    add_test(NAME test_telemetry_sdk_probe COMMAND "${CMAKE_COMMAND}"
+        -S "${CMAKE_CURRENT_SOURCE_DIR}/telemetry_mock"
+        -B "${CMAKE_CURRENT_BINARY_DIR}/telemetry-probe"
+        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
+endif()
+
 add_infini_rt_test(test_core test_core.cc)
 add_infini_rt_test(test_device_guard test_device_guard.cc)
 add_infini_rt_test(test_small_vector test_small_vector.cc)
@@ -76,6 +106,8 @@ if(WITH_CPU)
 endif()
 
 if(WITH_NVIDIA)
+    add_infini_rt_test(test_telemetry_device test_telemetry_device.cc)
+    set_tests_properties(test_telemetry_device PROPERTIES SKIP_RETURN_CODE 77)
     add_infini_rt_test(test_reusable_memory_pool_capture
                       test_reusable_memory_pool_capture.cc)
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)

@@ -1,21 +1,19 @@
-#include "capabilities.h"
-#include "common.h"
-#include "pcie_capacity.h"
-#include "telemetry_backend.h"
+#include "vendor.h"
+
 // clang-format off
 #include <cuda_runtime_api.h>
 #include <rocm_smi.h>
 // clang-format on
-#include <array>
+
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <memory>
 #include <mutex>
 
 namespace infini::rt::telemetry::detail {
+
 namespace {
+
 MetricStatus Status(rsmi_status_t status) {
   if (status == RSMI_STATUS_SUCCESS) return MetricStatus::kSuccess;
   if (status == RSMI_STATUS_NOT_SUPPORTED ||
@@ -27,55 +25,75 @@ MetricStatus Status(rsmi_status_t status) {
 
 struct Mapping {
   MetricStatus status{MetricStatus::kDeviceUnmappable};
+
   int error{};
+
   std::uint32_t index{};
+
   char bus[32]{};
+
   std::uint64_t time{};
-  std::shared_ptr<std::mutex> query_mutex;
 };
 
 struct Rsmi {
   void* so{};
+
   MetricStatus status{MetricStatus::kLibraryUnavailable};
+
   int error{};
+
   decltype(&rsmi_init) init{};
+
   decltype(&rsmi_num_monitor_devices) count{};
+
   decltype(&rsmi_dev_pci_id_get) pci_id{};
+
 #ifdef INFINI_RT_RSMI_HAS_NAME
   decltype(&rsmi_dev_name_get) name{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_MEMORY_TOTAL
   decltype(&rsmi_dev_memory_total_get) total{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_MEMORY_USAGE
   decltype(&rsmi_dev_memory_usage_get) used{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_COMPUTE
   decltype(&rsmi_dev_busy_percent_get) compute{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_MEMORY_BUSY
   decltype(&rsmi_dev_memory_busy_percent_get) memory_busy{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_CLOCK
   decltype(&rsmi_dev_gpu_clk_freq_get) clock{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_POWER
   decltype(&rsmi_dev_power_ave_get) power{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_POWER_GET
   decltype(&rsmi_dev_power_get) power_get{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_POWER_CAP
   decltype(&rsmi_dev_power_cap_get) power_cap{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_TEMPERATURE
   decltype(&rsmi_dev_temp_metric_get) temperature{};
 #endif
+
 #ifdef INFINI_RT_RSMI_HAS_PCIE
   decltype(&rsmi_dev_pci_bandwidth_get) pcie{};
 #endif
+
   std::mutex mutex;
-  std::map<int, Mapping> devices;
+
   Rsmi() {
     so = dlopen("librocm_smi64.so", RTLD_NOW | RTLD_LOCAL);
     // Runtime-only installations may omit the unversioned library link.
@@ -126,7 +144,8 @@ struct Rsmi {
     status = Status(rc);
   }
 };
-// Deliberately process-lifetime: no shutdown can race an in-flight query.
+
+// Keep RSMI alive until process exit to protect active queries.
 Rsmi& Library() {
   static Rsmi* instance = new Rsmi;
   return *instance;
@@ -143,9 +162,6 @@ bool ParseBus(const char* bus, std::uint64_t* bdf) {
 }
 
 Mapping Map(Rsmi& lib, int ordinal, int runtime_count) {
-  std::lock_guard<std::mutex> lock(lib.mutex);
-  auto it = lib.devices.find(ordinal);
-  if (it != lib.devices.end()) return it->second;
   Mapping map;
   auto cuda = cudaDeviceGetPCIBusId(map.bus, sizeof(map.bus), ordinal);
   if (cuda != cudaSuccess) {
@@ -177,7 +193,7 @@ Mapping Map(Rsmi& lib, int ordinal, int runtime_count) {
   for (std::uint32_t i = 0; i < count; ++i) {
     std::uint64_t bdf = 0;
     rc = lib.pci_id(i, &bdf);
-    // An unreadable entry might be another matching device; do not guess.
+    // An unreadable entry might be another matching device.
     if (rc != RSMI_STATUS_SUCCESS) {
       map.status = Status(rc);
       map.error = static_cast<int>(rc);
@@ -191,49 +207,25 @@ Mapping Map(Rsmi& lib, int ordinal, int runtime_count) {
   if (matches != 1) return map;
   map.time = Now();
   map.status = MetricStatus::kSuccess;
-  map.query_mutex = std::make_shared<std::mutex>();
-  lib.devices.emplace(ordinal, map);
   return map;
 }
-bool Supported(MetricId id) {
-  return VendorCandidate(Device::Type::kHygon, id);
-}
+
 }  // namespace
 
-QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
-                       std::size_t count, MetricResult* results) {
-  int runtime_count = 0;
-  if (cudaGetDeviceCount(&runtime_count) != cudaSuccess)
-    return QueryStatus::kError;
-  if (device.index() >= runtime_count) return QueryStatus::kInvalidDevice;
-#ifndef INFINI_RT_HYGON_ASSUME_WHOLE
-  for (std::size_t i = 0; i < count; ++i)
-    if (Supported(requests[i].id))
-      results[i].status = MetricStatus::kDeviceUnmappable;
-  return QueryStatus::kSuccess;
-#endif
-  bool wanted = false;
-  for (std::size_t i = 0; i < count; ++i) wanted |= Supported(requests[i].id);
-  if (!wanted) return QueryStatus::kSuccess;
+void QueryHygon(const QueryContext& query) {
+  const auto& device = query.device;
+  const auto runtime_count = query.device_count;
   auto& lib = Library();
-  Mapping map;
-  if (lib.status == MetricStatus::kSuccess)
-    map = Map(lib, device.index(), runtime_count);
-  else {
-    map.status = lib.status;
-    map.error = lib.error;
+  std::lock_guard<std::mutex> lock(lib.mutex);
+  if (lib.status != MetricStatus::kSuccess) {
+    FailBatch(query.results, query.count, lib.status, lib.error);
+    return;
   }
+  auto map = Map(lib, device.index(), runtime_count);
   if (map.status != MetricStatus::kSuccess) {
-    for (std::size_t i = 0; i < count; ++i)
-      if (Supported(requests[i].id)) {
-        results[i].status = map.status;
-        results[i].backend_error = map.error;
-      }
-    return QueryStatus::kSuccess;
+    FailBatch(query.results, query.count, map.status, map.error);
+    return;
   }
-  std::lock_guard<std::mutex> lock(*map.query_mutex);
-  std::array<MetricResult, kMetricCacheSize> cache{};
-  std::array<bool, kMetricCacheSize> done{};
   bool total_done = false, used_done = false;
   std::uint64_t total = 0, used = 0, total_time = 0, used_time = 0;
   rsmi_status_t total_rc = RSMI_STATUS_NOT_SUPPORTED,
@@ -244,30 +236,14 @@ QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
   rsmi_status_t pcie_rc = RSMI_STATUS_NOT_SUPPORTED;
   std::uint64_t pcie_time = 0;
 #endif
-  for (std::size_t i = 0; i < count; ++i) {
-    auto id = requests[i].id;
-    if (!Supported(id)) continue;
-    auto index = static_cast<std::size_t>(id);
-    if (index >= cache.size()) {
-      results[i].status = MetricStatus::kNotSupported;
-      continue;
-    }
-    auto& out = cache[index];
-    if (done[index]) {
-      results[i] = out;
-      continue;
-    }
-    done[index] = true;
-    out.id = id;
-    out.status = MetricStatus::kNotSupported;
+  ReadBatch(query, [&](MetricId id, MetricResult& out) {
     rsmi_status_t rc = RSMI_STATUS_NOT_SUPPORTED;
     if (id == MetricId::kPciBusId) {
       std::snprintf(out.string_value, sizeof(out.string_value), "%s", map.bus);
       out.type = ValueType::kString;
       out.status = MetricStatus::kSuccess;
       out.observation_time_ns = map.time;
-    } else if (id == MetricId::kMemoryTotal || id == MetricId::kMemoryFree ||
-               id == MetricId::kMemoryUsedRatio) {
+    } else if (id == MetricId::kMemoryTotal || id == MetricId::kMemoryFree) {
       if (!total_done) {
         total_done = true;
 #ifdef INFINI_RT_RSMI_HAS_MEMORY_TOTAL
@@ -297,10 +273,7 @@ QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
         if (!total || total == std::numeric_limits<std::uint64_t>::max() ||
             (id != MetricId::kMemoryTotal && used > total))
           out.status = MetricStatus::kQueryFailed;
-        else if (id == MetricId::kMemoryUsedRatio) {
-          out.type = ValueType::kDouble;
-          out.double_value = static_cast<double>(used) / total;
-        } else {
+        else {
           out.type = ValueType::kUint64;
           out.uint64_value =
               id == MetricId::kMemoryTotal ? total : total - used;
@@ -386,8 +359,7 @@ QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
         if (rc == RSMI_STATUS_SUCCESS && type != RSMI_AVERAGE_POWER &&
             type != RSMI_CURRENT_POWER) {
           out.status = MetricStatus::kQueryFailed;
-          results[i] = out;
-          continue;
+          return;
         }
       }
 #endif
@@ -406,8 +378,7 @@ QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
         if (rc == RSMI_STATUS_SUCCESS &&
             (temp < 0 || temp == std::numeric_limits<std::int64_t>::max())) {
           out.status = MetricStatus::kQueryFailed;
-          results[i] = out;
-          continue;
+          return;
         }
         value = static_cast<std::uint64_t>(temp);
       }
@@ -450,15 +421,13 @@ QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
                          : rate == 16000000000ULL ? 4
                          : rate == 32000000000ULL ? 5
                                                   : 0;
-          std::uint64_t capacity = 0;
-          if (!gen || !PcieCapacity(gen, lanes, &capacity))
+          if (!gen || !lanes || lanes > 32)
             out.status = MetricStatus::kNotSupported;
           else {
             out.status = MetricStatus::kSuccess;
             out.type = ValueType::kUint64;
-            out.uint64_value = id == MetricId::kPcieLinkGeneration ? gen
-                               : id == MetricId::kPcieLinkWidth    ? lanes
-                                                                   : capacity;
+            out.uint64_value =
+                id == MetricId::kPcieLinkGeneration ? gen : lanes;
           }
         }
       } else
@@ -466,8 +435,7 @@ QueryStatus QueryHygon(const Device& device, const MetricRequest* requests,
         out.status = Status(rc);
       out.backend_error = static_cast<int>(rc);
     }
-    results[i] = out;
-  }
-  return QueryStatus::kSuccess;
+  });
 }
+
 }  // namespace infini::rt::telemetry::detail

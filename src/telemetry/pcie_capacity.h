@@ -1,9 +1,12 @@
 #ifndef INFINI_RT_TELEMETRY_PCIE_CAPACITY_H_
 #define INFINI_RT_TELEMETRY_PCIE_CAPACITY_H_
+
 #include <cstdint>
+
 namespace infini::rt::telemetry::detail {
-// One direction after line encoding; excludes protocol overhead. PCIe 6+ is
-// deliberately omitted because its FLIT/FEC accounting differs.
+
+// Calculate one-way capacity after line encoding, excluding protocol overhead.
+// PCIe 6 and later use different FLIT and FEC accounting.
 inline bool PcieCapacity(unsigned generation, unsigned lanes,
                          std::uint64_t* bytes_per_second) {
   constexpr std::uint64_t rates[] = {0,
@@ -20,5 +23,7 @@ inline bool PcieCapacity(unsigned generation, unsigned lanes,
   *bytes_per_second = rates[generation] * numerator * lanes / (denominator * 8);
   return true;
 }
+
 }  // namespace infini::rt::telemetry::detail
+
 #endif

@@ -177,7 +177,7 @@ struct Runtime<Device::Type::kHygon>
 
   static constexpr auto GraphInstantiate = [](GraphExec* graph_exec,
                                               Graph graph) {
-    return cudaGraphInstantiate(graph_exec, graph, nullptr, nullptr, 0);
+    return cudaGraphInstantiate(graph_exec, graph);
   };
 
   static constexpr auto GraphExecDestroy = [](auto&&... args) {

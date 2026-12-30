@@ -8,12 +8,11 @@
 
 namespace infini::rt::telemetry {
 
-// Values are per explicitly requested device. Names and UUIDs are strings;
-// capacities are bytes; clocks are MHz; temperatures are degrees Celsius;
-// powers are watts; throughput and link capacity are bytes/second; utilization
-// and bandwidth ratios are doubles. PCIe TX/RX are device-relative. The link
-// capacity is theoretical, after line encoding and before protocol overhead.
-// See telemetry.md for per-backend semantics.
+// Each metric describes the requested device. Capacities use bytes, clocks
+// use MHz, temperature uses degrees Celsius and power uses watts. Throughput
+// and link capacity use bytes per second. PCIe directions are device-relative.
+// Link capacity accounts for line encoding and excludes protocol overhead.
+// See `docs/api/telemetry.md` for vendor-specific measurements.
 enum class MetricId : std::uint32_t {
   kDeviceName = 1,
   kDeviceUuid = 2,
@@ -41,12 +40,14 @@ enum class MetricId : std::uint32_t {
   // Never use this for memory capacity consumption or inferred byte throughput.
   kMemoryUtilizationRatio = 20,
 };
+
 enum class QueryStatus : std::uint32_t {
   kSuccess = 0,
   kInvalidArgument = 1,
   kInvalidDevice = 2,
   kError = 3,
 };
+
 enum class MetricStatus : std::uint32_t {
   kSuccess = 0,
   kNotSupported = 1,
@@ -57,6 +58,7 @@ enum class MetricStatus : std::uint32_t {
   kQueryFailed = 6,
   kDeviceUnmappable = 7,
 };
+
 enum class ValueType : std::uint32_t {
   kNone = 0,
   kUint64 = 1,
@@ -67,44 +69,66 @@ enum class ValueType : std::uint32_t {
 struct MetricRequest {
   MetricId id;
 };
-// Results correspond positionally to requests. Read a value field only when
-// status is kSuccess and type selects that field; zero can be a valid value.
+
+// Results follow request order. When `status` is `MetricStatus::kSuccess`,
+// read the field indicated by `type`. Zero is a valid measurement.
 struct MetricResult {
   MetricId id{};
+
   MetricStatus status{MetricStatus::kQueryFailed};
+
   ValueType type{ValueType::kNone};
+
   std::uint64_t uint64_value{};
+
   double double_value{};
+
   char string_value[128]{};
-  // UTC Unix nanoseconds, recorded by software after the underlying call.
-  // A zero value means unknown. Hardware sample and window are not inferred;
-  // sampling_window_ns may be set when the vendor documents the window.
+
+  // Software records the observation time in nanoseconds since the Unix epoch.
+  // Zero indicates an unknown timestamp or sampling window.
   std::uint64_t observation_time_ns{};
+
   std::uint64_t hardware_sample_time_ns{};
+
   std::uint64_t sampling_window_ns{};
-  // Raw backend error when available, zero otherwise.
+
+  // The raw backend error is zero when unavailable.
   std::int32_t backend_error{};
 };
 
-// Queries the explicit device without changing the calling thread's current
-// device or synchronizing it. For count > 0, requests and results must point
-// to non-overlapping arrays of at least count elements. For count == 0 either
-// may be null. If results is non-null and requests is null, count result
-// elements are initialized before kInvalidArgument is returned.
+struct QueryOptions {
+  // Only set this for a deployment known to expose whole physical devices.
+  // Required for Ascend, Hygon and Iluvatar, and for Cambricon when
+  // CNDev cannot check both MIM and sMLU modes.
+  // This never overrides a failed identity check or a detected partition.
+  bool whole_device_confirmed = false;
+};
+
+// Query a Runtime-visible logical device without changing the current device
+// or synchronizing it. An unverified mapping or a detected partition yields
+// `kDeviceUnmappable` for metrics that require a whole device.
 //
-// QueryStatus reports argument, device or overall dispatch errors. kSuccess
-// means request processing completed, not that all metrics succeeded. Results
-// are initialized before device/dispatch errors, and each requested metric has
-// its own status. Unknown IDs are reported as kNotSupported. A backend without
-// an adapter may be unable to validate a nonnegative device index.
+// For a nonzero `count`, supply non-overlapping `requests` and `results` arrays
+// with at least `count` elements each. Either pointer may be null for an empty
+// query. A valid output array is initialized even if validation fails.
 //
-// Concurrent calls with independent arrays are supported; device mapping and
-// vendor calls may be serialized. A batch is not an atomic hardware snapshot.
-// Values and observation timestamps may be shared when metrics use one SDK
-// call. No sampling thread is created. Mapping caches assume device visibility
-// and topology remain stable for the process lifetime.
+// `QueryStatus::kSuccess` indicates that dispatch completed. Check each
+// result's `status` before reading it. Unknown IDs return `kNotSupported`. A
+// backend without an adapter may be unable to validate a nonnegative device
+// index.
+//
+// Concurrent calls may use independent output arrays. Vendor calls may be
+// serialized. Metrics in a batch can share samples and timestamps. The batch
+// does not represent an atomic hardware snapshot.
 QueryStatus Query(const Device& device, const MetricRequest* requests,
                   std::size_t count, MetricResult* results);
 
+// Supply per-call scope information for SDKs without partition detection.
+QueryStatus QueryWithOptions(const Device& device,
+                             const MetricRequest* requests, std::size_t count,
+                             MetricResult* results, QueryOptions options);
+
 }  // namespace infini::rt::telemetry
+
 #endif

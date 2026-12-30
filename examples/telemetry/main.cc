@@ -8,11 +8,15 @@
 
 using namespace infini::rt;
 using namespace infini::rt::telemetry;
+
 struct Description {
   MetricId id;
+
   const char* name;
+
   const char* unit;
 };
+
 constexpr Description metrics[] = {
     {MetricId::kDeviceName, "DeviceName", ""},
     {MetricId::kDeviceUuid, "DeviceUuid", ""},
@@ -34,6 +38,7 @@ constexpr Description metrics[] = {
     {MetricId::kPowerUsage, "PowerUsage", "W"},
     {MetricId::kChipTemperature, "ChipTemperature", "C"},
     {MetricId::kPowerLimit, "PowerLimit", "W"}};
+
 const char* StatusName(MetricStatus s) {
   switch (s) {
     case MetricStatus::kSuccess:
@@ -55,40 +60,31 @@ const char* StatusName(MetricStatus s) {
   }
   return "unknown";
 }
+
 int main(int argc, char** argv) {
   const int index = argc > 1 ? std::atoi(argv[1]) : 0;
   Device::Type type = Device::Type::kNvidia;
   std::string backend = "nvidia";
+  QueryOptions options;
   for (int i = 2; i < argc; ++i) {
     const std::string arg(argv[i]);
-    if (arg == "--backend=moore") {
-      type = Device::Type::kMoore;
-      backend = "moore";
-    } else if (arg == "--backend=metax") {
-      type = Device::Type::kMetax;
-      backend = "metax";
-    } else if (arg == "--backend=iluvatar") {
-      type = Device::Type::kIluvatar;
-      backend = "iluvatar";
-    } else if (arg == "--backend=ascend") {
-      type = Device::Type::kAscend;
-      backend = "ascend";
-    } else if (arg == "--backend=thead") {
-      type = Device::Type::kThead;
-      backend = "thead";
-    } else if (arg == "--backend=hygon") {
-      type = Device::Type::kHygon;
-      backend = "hygon";
-    } else if (arg == "--backend=cambricon") {
-      type = Device::Type::kCambricon;
-      backend = "cambricon";
-    } else if (arg == "--backend=mars") {
-      type = Device::Type::kMars;
-      backend = "mars";
-    } else if (arg == "--backend=cpu") {
-      type = Device::Type::kCpu;
-      backend = "cpu";
-    } else if (arg != "--backend=nvidia") {
+    if (arg == "--whole-device") {
+      options.whole_device_confirmed = true;
+      continue;
+    }
+    bool matched = false;
+    for (int ordinal = 0; ordinal < static_cast<int>(Device::Type::kCount);
+         ++ordinal) {
+      const auto candidate = static_cast<Device::Type>(ordinal);
+      const std::string name(Device::StringFromType(candidate));
+      if (arg == "--backend=" + name) {
+        type = candidate;
+        backend = name;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
       std::cerr << "Unknown option: " << arg << '\n';
       return 1;
     }
@@ -98,8 +94,8 @@ int main(int argc, char** argv) {
   for (std::size_t i = 0; i < requests.size(); ++i)
     requests[i].id = metrics[i].id;
   const Device device{type, index};
-  const auto status =
-      Query(device, requests.data(), requests.size(), results.data());
+  const auto status = QueryWithOptions(device, requests.data(), requests.size(),
+                                       results.data(), options);
   std::cout << backend << " logical device " << index
             << " query-status=" << static_cast<int>(status) << '\n';
   if (status != QueryStatus::kSuccess) return 1;

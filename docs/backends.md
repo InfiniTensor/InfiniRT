@@ -19,9 +19,6 @@ backend.
 | Ascend | `WITH_ASCEND` | Requires Ascend toolkit. |
 | T-Head | `WITH_THEAD` | Requires T-Head toolkit. |
 
-The T-Head Runtime backend is part of InfiniRT; its telemetry adapter contains
-reserved logic that has not been verified on hardware.
-
 Only one accelerator backend can be enabled at a time. CPU can be enabled
 together with the selected accelerator backend.
 
@@ -64,6 +61,6 @@ consumer that includes `<infini/rt.h>`.
 
 ## Hardware telemetry
 
-The independent [hardware telemetry API](api/telemetry.md) documents metric
-support, management SDK dependencies, scope restrictions, and verification
-status. Runtime support does not imply telemetry support.
+The [hardware telemetry API](api/telemetry.md) supports NVIDIA, Cambricon,
+Ascend, MetaX, Moore Threads, Iluvatar and Hygon on Linux. See the API
+reference for per-platform metrics, optional SDKs and whole-device checks.

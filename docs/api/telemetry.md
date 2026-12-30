@@ -35,9 +35,8 @@ int main() {
 ```
 
 For an optional example, configure `INFINI_RT_BUILD_TELEMETRY_EXAMPLE=ON`
-and run `infinirt_telemetry_example 0 --backend=nvidia`. The example also
-accepts `moore`, `metax`, `iluvatar`, `ascend`, `hygon` and `cambricon` for
-the corresponding adapters; metric availability depends on the backend.
+and run `infinirt_telemetry_example 0 --backend=nvidia`. Use `--backend=cpu`
+to exercise CPU fallback.
 
 ## API Reference
 
@@ -62,7 +61,7 @@ except that PCIe throughput/capacity ratios can exceed one.
 
 | Metric ID (`k` prefix) | Type / unit | Meaning |
 | --- | --- | --- |
-| DeviceName, DeviceUuid, PciBusId | string | Device name, vendor UUID, and PCI address; Ascend name is the DCMI chip name |
+| DeviceName, DeviceUuid, PciBusId | string | Device name, vendor UUID, and PCI address |
 | MemoryTotal, MemoryFree | uint64, B | Device memory total and free capacity; free does not guarantee allocatable memory |
 | MemoryUsedRatio | double, ratio | Capacity used / total; reservations and rounding depend on backend |
 | ComputeUtilizationRatio | double, ratio | Vendor-reported device or principal compute-engine utilization; not occupancy, FLOPS or remaining compute capacity |
@@ -80,10 +79,11 @@ converted. Capacity and throughput are not guaranteed available bandwidth.
 Ratios are not bus busy-time measurements and are not clamped. Different SDK
 calls in a batch do not form an atomic snapshot.
 
-## Backend Support
+## Backend support
 
-`Yes` means implemented, conditional on the SDK, device and permissions;
-it does not imply hardware validation. `—` means not implemented.
+The team tested all seven original adapters on hardware. The table describes
+implemented metrics. Availability depends on SDK version, hardware, driver
+and permissions. The shared dispatch and scope checks have separate mock tests.
 
 | Metric group | NVIDIA | Moore Threads | MetaX | Iluvatar | Ascend | Hygon | Cambricon |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -96,124 +96,89 @@ it does not imply hardware validation. `—` means not implemented.
 | PCIe generation / width / capacity | Yes | Yes | Yes | Yes | — | Yes | Yes |
 | PCIe TX/RX throughput / ratios | Yes | — | Yes | Yes | — | — | — |
 
-T-Head telemetry has reserved, unverified adapter logic and is excluded from
-this table.
+Memory activity and compute utilization use vendor-specific counters.
+Ascend reports HBM bandwidth utilization and overall NPU activity. Hygon
+reports memory busy time and device busy time. Iluvatar exposes IXML memory
+and GPU utilization. Moore Threads uses graphics core utilization, Cambricon
+uses average MLU core utilization and MetaX uses GPU utilization.
 
-The `MemoryUtilizationRatio` metric uses vendor-specific measurements:
+Ascend reports HBM capacity usage via DCMI type 6, independently of the
+total and free readings. Ascend and Cambricon capacities use 1024² bytes
+per reported unit. Other adapters derive the used ratio from total and free
+bytes. Hygon reads VRAM usage and subtracts it from total to calculate free
+memory. Iluvatar and MetaX convert PCIe counters using 1000 B per KB.
 
-| Backend | Measurement |
+## Device scope
+
+The device index is the Runtime-visible logical ordinal in this process.
+For each query the NVIDIA adapter reads the CUDA PCI address and UUID for
+that ordinal, locates the NVML handle by PCI address, and verifies the UUID.
+An NVML enumeration index is never used as a CUDA ordinal.
+
+Only verified whole devices (bare metal or GPU passthrough) are accepted.
+NVML must report virtualization mode and either disabled MIG or a GPU without
+MIG support. A missing scope symbol, ambiguous mapping, mismatched UUID,
+vGPU or active MIG yields `kDeviceUnmappable` for all known metrics. The
+adapter never substitutes parent-card values for a partition. Mapping and
+scope are checked again for every batch, including after a successful query.
+Moore Threads verifies device identity and MPC mode. MetaX checks the
+device identity and virtualization mode. Cambricon verifies PCI address and
+UUID and checks MIM and sMLU when CNDev exposes them.
+
+Ascend, Iluvatar and Hygon require the caller to confirm whole-device
+deployment for each query. Cambricon requires this confirmation when it
+cannot check both partition modes. Without confirmation these adapters
+return `kDeviceUnmappable` for affected metrics. Use the following only
+for a known whole-device deployment, never for a partition or a virtual
+device of unknown scope.
+
+```cpp
+tel::QueryOptions options;
+options.whole_device_confirmed = true;
+auto status = tel::QueryWithOptions(rt::Device{rt::Device::Type::kAscend, 0},
+                                    requests, 2, results, options);
+```
+
+The example accepts `infinirt_telemetry_example 0 --backend=ascend --whole-device`.
+Confirmation cannot override an identity mismatch or a detected partition.
+Ascend still checks the ACL to DCMI device ID round trip, Iluvatar checks
+PCI address and UUID, and Hygon checks the Runtime to RSMI mapping.
+
+## Status codes
+
+| Metric status | Meaning |
 | --- | --- |
-| NVIDIA | Fraction of the NVML sample period with global memory reads or writes. |
-| Ascend | DCMI HBM bandwidth utilization; the sampling window is unspecified. |
-| Hygon | RSMI percentage of time device memory is in use; the sampling window is unspecified. |
-| Iluvatar | Vendor-reported memory activity; sampling semantics depend on the SDK. |
-| Moore Threads, MetaX, Cambricon | Not implemented. |
+| `kBackendNotEnabled` | Runtime was built without the requested backend. |
+| `kNotImplemented` | No implementation for this metric or enabled backend, including Kunlun. |
+| `kNotSupported` | Unknown metric, CPU fallback, missing optional reading symbol or unsupported device metric. |
+| `kLibraryUnavailable` | Management adapter disabled, SDK absent or incompatible, or missing library or initialization symbol. |
+| `kDeviceUnmappable` | The adapter could not verify the requested device scope. |
+| `kPermissionDenied` | The driver denied access to a reading. |
+| `kQueryFailed` | A reading failed or contained invalid values. |
+| `kSuccess` | The value is available in the indicated field. |
 
-The metric is intended to describe memory activity or resource use, rather than
-capacity usage. Values and sampling windows may differ across backends.
+## Sampling and concurrency
 
-NVIDIA compute utilization is the fraction of the NVML sample period with at
-least one kernel executing. Moore Threads reports graphics core utilization;
-Hygon reports device busy time when any sub-block is working; Ascend reports
-NPU overall utilization; Cambricon reports average MLU core utilization;
-MetaX reports GPU utilization with an undocumented sampling method. Iluvatar
-reports device utilization through IXML; sampling semantics depend on the SDK.
+Each call owns a batch cache. Duplicate requests, shared memory and
+utilization readings, and PCIe calculations reuse their dependencies within
+that batch. A failed dependency propagates its status to the derived metric.
+Concurrent calls must supply independent output arrays.
 
-Core clock domains differ: NVIDIA uses SM, Ascend uses AI Core, Hygon uses
-system clock, and Moore Threads uses graphics core clock. Temperature sensor
-locations can also differ: Hygon uses the edge sensor, while Moore Threads
-reports graphics core temperature. Memory clock interpretation may vary by SDK
-and should not be used alone to infer bandwidth.
-
-Hygon queries average power first. If that function is missing or reports the
-metric as unsupported, it uses the optional generic RSMI power query, which can
-report average or instantaneous power. NVIDIA reports instantaneous power on
-GA100 and older devices, and one-second average power on Ampere devices other than GA100
-and newer devices. NVIDIA and Moore Threads describe power usage as including
-the device and associated circuitry. Other sampling windows and sensor scopes
-require verification.
-
-Hygon VRAM free is total minus used. PCIe generation comes from the current
-transfer rate, not the frequency-array index. PCIe throughput and ratios are
-not implemented. RSMI's integer unique ID is not exposed as a UUID.
-
-NVIDIA PCIe throughput uses the NVML KB/s contract, interpreted as 1000 B/s
-per KB/s, with a documented 20 ms interval. Iluvatar IXML KB/s and MetaX
-MXSML KBytes/s use the same decimal convention; their direction, traffic scope,
-window and unit behavior still require target SDK and hardware verification.
-For MetaX, TX/RX direction is inferred from the device-scoped counter names.
-Ascend HBM total/free uses DCMI `memory_size` and `memory_usage`, interpreted
-as units of 1024² bytes. That convention and device scope require validation
-against the target SDK and `npu-smi`. Its capacity ratio uses the separately
-reported, percentage-resolution DCMI type 6 value.
-
-Cambricon memory is CNDev physical total/used in MiB; free is total minus used.
-Core clock is IPU frequency, and chip temperature is the chip-top sensor.
-PCIe throughput and memory clock are not implemented.
-
-CPU telemetry metrics are unsupported.
-
-## Status Codes
-
-Overall `QueryStatus` is `kSuccess`, `kInvalidArgument`, `kInvalidDevice` or
-`kError`. Metric statuses are `kSuccess`, `kNotSupported` (unknown metric,
-missing optional symbol or vendor unsupported), `kBackendNotEnabled`,
-`kLibraryUnavailable`, `kNotImplemented`, `kPermissionDenied`, `kQueryFailed`
-and `kDeviceUnmappable`. These statuses apply independently to each requested
-metric, so one failed metric does not prevent others from succeeding. Missing
-or incompatible SDK declarations, runtime libraries, or optional symbols can
-produce different statuses depending on the backend and failure stage. For
-example, an Ascend build that finds DCMI headers but lacks required adapter
-declarations reports `kNotImplemented` for its candidate metrics; absent DCMI
-headers report `kLibraryUnavailable`. `backend_error` is diagnostic and may be
-zero when no backend error code is available.
-
-## Sampling and Concurrency
-
-`observation_time_ns` is software UTC Unix nanoseconds after observation, or
-zero when unknown; a cached PCI ID keeps its original observation time.
+`observation_time_ns` records software UTC Unix nanoseconds after observation.
 `hardware_sample_time_ns` and `sampling_window_ns` are zero when unknown.
-NVIDIA PCIe throughput reports the documented 20 ms window. NVML utilization
-has a device-dependent window; exact sample time and freshness are unavailable.
-Query frequency is not the hardware refresh frequency. Query overhead and
-sampling behavior vary by driver and device; request only required metrics on
-latency-sensitive paths.
+NVML PCIe throughput is converted from KB/s using 1000 B per KB and a
+20 ms window. Compute utilization measures time with at least one kernel
+running. Memory utilization measures time with global memory reads or
+writes. Core clock uses the SM domain.
 
-Calls with independent output arrays may run concurrently. The NVIDIA handle
-cache uses a mutex only for mapping; Moore, MetaX, Iluvatar and Hygon
-serialize queries on the same mapped device. Cambricon serializes CNDev queries
-process-wide. Ascend does not add per-device serialization; concurrent DCMI
-behavior depends on the SDK. Vendor libraries and
-successful mappings are retained for process lifetime to avoid teardown races;
-initialization failures may require process restart. Restart after device
-visibility, topology, partition, or device-reset changes. Lazy mapping can
-allocate host memory; there is no background sampling thread.
+## Build and verification
 
-## Build and Dependencies
-
-Telemetry is part of `infinirt` for every build. Management headers are private
-and management libraries are loaded dynamically. Consumers do not need them
-to compile or link, but the corresponding management library is required at
-runtime to query metrics. `INFINI_RT_ENABLE_NVML=OFF` disables the NVIDIA
-adapter. Optional NVML, MTML, MXSML, IXML, DCMI, RSMI and CNDev headers are
-detected at configuration time; a missing adapter does not disable the existing
-Runtime. Their per-metric symbols are resolved at runtime. Some SDK compatibility
-checks require a set of declarations before compiling the adapter, even if an
-individual metric would not be queried. No DCGM or CUPTI dependency is added.
-
-MetaX discovery searches the MACA and driver include directories, including
-their `mxsml` subdirectories. Moore discovery searches the MUSA include
-directory and its `mtml` subdirectory. If the normal search fails, the build
-recursively searches the configured SDK directories for management headers,
-without following directory symlinks within them. If that fallback finds
-multiple directories, specify the matching directory explicitly; the build
-does not choose an arbitrary SDK version. A found directory is cached until
-cleared. The headers must still be installed and compatible with the
-management library available at runtime.
-
-When automatic header discovery does not find an installed management SDK,
-pass the applicable CMake cache variables as directories containing the named
-headers (the two MetaX headers may be in the same directory):
+Linux builds select one accelerator backend, optionally alongside CPU.
+CMake compiles the selected adapter against management SDK headers without
+linking the management library. If a feature group is missing, CMake retries
+with the compatible groups. Incompatible required declarations disable the
+adapter while keeping Runtime available. Libraries are loaded on first use.
+To supply headers outside the default search paths, set the matching variable.
 
 | CMake variable | Header |
 | --- | --- |
@@ -226,49 +191,14 @@ headers (the two MetaX headers may be in the same directory):
 | `INFINI_RT_DCMI_INCLUDE_DIR` | `dcmi_interface_api.h` |
 | `INFINI_RT_RSMI_INCLUDE_DIR` | `rocm_smi.h` and its SDK dependencies |
 
-For example, add `-DINFINI_RT_DCMI_INCLUDE_DIR=/path/to/dcmi/include` to the
-Ascend CMake configuration. Runtime SDK paths and libraries still follow the
-existing backend configuration; these variables only locate management headers.
+Use `INFINI_RT_ENABLE_NVML=OFF` to skip NVML discovery or
+`INFINI_RT_ASCEND_HBM_BW=OFF` to disable the DCMI HBM bandwidth reading.
 
-The NVIDIA adapter maps the CUDA-visible device by PCI address and UUID, and
-rejects MIG-enabled or unverifiable devices. Moore checks UUID, PCI identity,
-active virtual devices and MPC state. MetaX checks Runtime UUID against exactly
-one non-virtual MXSML device and validates the management handle UUID. These
-identity rules must be checked with the deployed SDK.
-
-Cambricon maps the CNRT device by PCI address, verifies CNDev PCI identity and
-UUID against CNRT, and rejects duplicate visible PCI addresses. Enabled MIM or
-sMLU modes are rejected when the SDK reports them. Unsupported or absent mode
-queries cannot rule out every partition; use whole physical devices and verify
-the mapping and scope on the target system. CNDev is loaded dynamically.
-
-Hygon matches CUDA-visible PCI identities to exactly one RSMI PCI identity and
-rejects duplicate BDFs and nonzero partition IDs. Neither check proves physical
-device scope across all virtual-device mechanisms. The adapter assumes a whole
-physical device by default; set `INFINI_RT_HYGON_ASSUME_WHOLE=OFF` to refuse
-queries when that assumption is not justified. Recheck after topology or
-visibility changes. The SDK headers are private, and `librocm_smi64.so` is
-dynamically loaded; it must be in the loader search path, for example via an
-existing DTK environment. Container deployments may also need a compatible
-host HYHAL installation for driver-side runtime dependencies.
-See the [RSMI declarations](https://github.com/HYGON-AI/hcu-dcgm/blob/02824fe989092bea7ce37dc48135b18fe2a1250d/pkg/dcgm/include/rocm_smi.h).
-
-Iluvatar, Hygon and Ascend assume whole physical devices by default.
-This avoids a separate build flag for ordinary whole-device deployments, but is
-not partition detection. Iluvatar cannot reliably detect partitions; Ascend's
-ACL/DCMI ID round trip does not distinguish every vNPU. When a Runtime device
-is a partition, a successful mapping may refer to the parent device and report
-whole-device metrics. Set the corresponding option to `OFF` to refuse such
-queries when whole-device scope is uncertain:
-
-| Backend | Whole-device assumption (default `ON`) |
-| --- | --- |
-| Iluvatar | `INFINI_RT_IXML_ASSUME_WHOLE` |
-| Hygon | `INFINI_RT_HYGON_ASSUME_WHOLE` |
-| Ascend | `INFINI_RT_ASCEND_ASSUME_WHOLE` |
-
-Ascend HBM bandwidth utilization is also enabled by default through
-`INFINI_RT_ASCEND_HBM_BW=ON`. DCMI type 10 may return a meaningless zero in
-PCIe passthrough VMs and their containers; set it to `OFF` in these environments
-or when the metric scope is unknown. Re-evaluate the settings after deployment
-or visibility changes.
+With `INFINI_RT_BUILD_TESTING=ON`, run
+`ctest --test-dir build -R telemetry --output-on-failure`.
+On Unix, the mock suite exercises mapping, missing symbols, partial errors,
+concurrency and incompatible headers without a GPU.
+NVIDIA builds also include `test_telemetry_device`. It checks CUDA ordinal
+mapping and current-device preservation and reports a skip if no verified
+device can be sampled. On a two-GPU host, repeat that test in separate
+processes with `CUDA_VISIBLE_DEVICES=0,1` and `CUDA_VISIBLE_DEVICES=1,0`.

@@ -1,20 +1,18 @@
-#include "common.h"
-#include "pcie_capacity.h"
-#include "telemetry_backend.h"
-
-// clang-format off
 #include <cuda_runtime_api.h>
+#include <dlfcn.h>
 #include <nvml.h>
-// clang-format on
 
-#include <array>
 #include <cstdio>
 #include <cstring>
-#include <map>
-#include <mutex>
+#include <type_traits>
+
+#include "batch.h"
+#include "telemetry_backend.h"
 
 namespace infini::rt::telemetry::detail {
+
 namespace {
+
 MetricStatus Status(nvmlReturn_t result) {
   switch (result) {
     case NVML_SUCCESS:
@@ -31,107 +29,135 @@ MetricStatus Status(nvmlReturn_t result) {
   }
 }
 
-struct Mapping {
-  MetricStatus status;
-  nvmlDevice_t handle;
-  int error;
-  char bus[32];
-  std::uint64_t bus_observation_time_ns;
-};
-
-struct Nvml {
-  void* library = nullptr;
-  decltype(&nvmlInit_v2) init = nullptr;
-  decltype(&nvmlDeviceGetHandleByPciBusId_v2) handle = nullptr;
-  decltype(&nvmlDeviceGetUUID) uuid = nullptr;
-  decltype(&nvmlDeviceGetMigMode) mig_mode = nullptr;
-  decltype(&nvmlDeviceGetName) name = nullptr;
-  decltype(&nvmlDeviceGetMemoryInfo) memory = nullptr;
-  decltype(&nvmlDeviceGetUtilizationRates) utilization = nullptr;
-  decltype(&nvmlDeviceGetClockInfo) clock = nullptr;
-  decltype(&nvmlDeviceGetCurrPcieLinkGeneration) pcie_generation = nullptr;
-  decltype(&nvmlDeviceGetCurrPcieLinkWidth) pcie_width = nullptr;
-  decltype(&nvmlDeviceGetPcieThroughput) pcie_throughput = nullptr;
-  decltype(&nvmlDeviceGetPowerUsage) power = nullptr;
-  decltype(&nvmlDeviceGetTemperature) temperature = nullptr;
-  decltype(&nvmlDeviceGetPowerManagementLimit) power_limit = nullptr;
-  MetricStatus ready = MetricStatus::kLibraryUnavailable;
-  std::int32_t init_error = 0;
-  std::mutex mutex;
-  std::map<int, Mapping> handles;
-
-  Nvml() {
-    library = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!library) return;
-#define LOAD(member, name) member = Symbol<decltype(member)>(library, name)
-    LOAD(init, "nvmlInit_v2");
-    LOAD(handle, "nvmlDeviceGetHandleByPciBusId_v2");
-    LOAD(uuid, "nvmlDeviceGetUUID");
-    LOAD(mig_mode, "nvmlDeviceGetMigMode");
-    LOAD(name, "nvmlDeviceGetName");
-    LOAD(memory, "nvmlDeviceGetMemoryInfo");
-    LOAD(utilization, "nvmlDeviceGetUtilizationRates");
-    LOAD(clock, "nvmlDeviceGetClockInfo");
-    LOAD(pcie_generation, "nvmlDeviceGetCurrPcieLinkGeneration");
-    LOAD(pcie_width, "nvmlDeviceGetCurrPcieLinkWidth");
-    LOAD(pcie_throughput, "nvmlDeviceGetPcieThroughput");
-    LOAD(power, "nvmlDeviceGetPowerUsage");
-    LOAD(temperature, "nvmlDeviceGetTemperature");
-    LOAD(power_limit, "nvmlDeviceGetPowerManagementLimit");
-#undef LOAD
-    if (!init || !handle || !uuid) return;
-    const auto result = init();
-    init_error = static_cast<std::int32_t>(result);
-    ready = result == NVML_SUCCESS ? MetricStatus::kSuccess : Status(result);
-  }
-};
-
-// Process lifetime by design: no destructor can race in-flight queries at exit.
-// The OS releases the NVML reference and loader handle on process termination.
-Nvml& Library() {
-  static Nvml* instance = new Nvml;
-  return *instance;
+Observation Observe(nvmlReturn_t status) {
+  return {Status(status), status == NVML_ERROR_FUNCTION_NOT_FOUND ? 0 : Now(),
+          static_cast<std::int32_t>(status)};
 }
 
-Mapping Map(Nvml& nvml, int index) {
-  {
-    std::lock_guard<std::mutex> lock(nvml.mutex);
-    auto it = nvml.handles.find(index);
-    if (it != nvml.handles.end()) return it->second;
+// Check each declaration against the ABI of the symbol passed to `dlsym`.
+// CMake compiles this translation unit before enabling the adapter.
+struct Nvml {
+  using Text = nvmlReturn_t (*)(nvmlDevice_t, char*, unsigned);
+
+  using Scalar = nvmlReturn_t (*)(nvmlDevice_t, unsigned*);
+
+  nvmlReturn_t (*init)() = nullptr;
+
+  nvmlReturn_t (*handle)(const char*, nvmlDevice_t*) = nullptr;
+
+  Text uuid = nullptr;
+
+  nvmlReturn_t (*mig_mode)(nvmlDevice_t, unsigned*, unsigned*) = nullptr;
+
+  nvmlReturn_t (*virtualization)(nvmlDevice_t,
+                                 nvmlGpuVirtualizationMode_t*) = nullptr;
+
+  Text name = nullptr;
+
+  nvmlReturn_t (*memory)(nvmlDevice_t, nvmlMemory_t*) = nullptr;
+
+  nvmlReturn_t (*utilization)(nvmlDevice_t, nvmlUtilization_t*) = nullptr;
+
+  nvmlReturn_t (*clock)(nvmlDevice_t, nvmlClockType_t, unsigned*) = nullptr;
+
+  Scalar pcie_generation = nullptr;
+
+  Scalar pcie_width = nullptr;
+
+  nvmlReturn_t (*pcie_throughput)(nvmlDevice_t, nvmlPcieUtilCounter_t,
+                                  unsigned*) = nullptr;
+
+  Scalar power = nullptr;
+
+  nvmlReturn_t (*temperature)(nvmlDevice_t, nvmlTemperatureSensors_t,
+                              unsigned*) = nullptr;
+
+  Scalar power_limit = nullptr;
+
+  MetricStatus ready = MetricStatus::kLibraryUnavailable;
+
+  std::int32_t init_error = 0;
+
+  Nvml() {
+    // The loader reference and NVML initialization live for the process
+    // lifetime.
+    void* library = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+#define LOAD(member, symbol)                                          \
+  static_assert(std::is_same_v<decltype(member), decltype(&symbol)>); \
+  member = reinterpret_cast<decltype(member)>(dlsym(library, #symbol))
+    LOAD(init, nvmlInit_v2);
+    LOAD(handle, nvmlDeviceGetHandleByPciBusId_v2);
+    LOAD(uuid, nvmlDeviceGetUUID);
+    LOAD(mig_mode, nvmlDeviceGetMigMode);
+    LOAD(virtualization, nvmlDeviceGetVirtualizationMode);
+    LOAD(name, nvmlDeviceGetName);
+    LOAD(memory, nvmlDeviceGetMemoryInfo);
+    LOAD(utilization, nvmlDeviceGetUtilizationRates);
+    LOAD(clock, nvmlDeviceGetClockInfo);
+    LOAD(pcie_generation, nvmlDeviceGetCurrPcieLinkGeneration);
+    LOAD(pcie_width, nvmlDeviceGetCurrPcieLinkWidth);
+    LOAD(pcie_throughput, nvmlDeviceGetPcieThroughput);
+    LOAD(power, nvmlDeviceGetPowerUsage);
+    LOAD(temperature, nvmlDeviceGetTemperature);
+    LOAD(power_limit, nvmlDeviceGetPowerManagementLimit);
+#undef LOAD
+    if (!init) return;
+    if (!handle || !uuid || !mig_mode || !virtualization) {
+      ready = MetricStatus::kDeviceUnmappable;
+      return;
+    }
+    const auto result = init();
+    init_error = static_cast<std::int32_t>(result);
+    ready = Status(result);
   }
-  Mapping result{MetricStatus::kQueryFailed, nullptr, 0, {}, 0};
+};
+
+struct Mapping {
+  nvmlDevice_t handle{};
+
+  char bus[32]{};
+
+  char uuid[128]{};
+
+  std::uint64_t bus_time_ns{};
+
+  std::uint64_t uuid_time_ns{};
+};
+
+// Resolve the CUDA-visible ordinal on each call. PCI identifies a candidate
+// parent only. Confirm its scope and UUID before exposing any NVML readings.
+Observation Map(const Nvml& nvml, int index, Mapping& mapping) {
   cudaDeviceProp properties{};
   auto error = cudaGetDeviceProperties(&properties, index);
-  if (error != cudaSuccess) {
-    result.error = static_cast<int>(error);
-    return result;
-  }
-  error = cudaDeviceGetPCIBusId(result.bus, sizeof(result.bus), index);
-  if (error != cudaSuccess) {
-    result.error = static_cast<int>(error);
-    return result;
-  }
-  result.bus_observation_time_ns = Now();
-  nvmlDevice_t handle = nullptr;
-  auto status = nvml.handle(result.bus, &handle);
+  if (error == cudaSuccess)
+    error = cudaDeviceGetPCIBusId(mapping.bus, sizeof(mapping.bus), index);
+  if (error != cudaSuccess)
+    return {MetricStatus::kQueryFailed, Now(), static_cast<int>(error)};
+  mapping.bus_time_ns = Now();
+
+  auto status = nvml.handle(mapping.bus, &mapping.handle);
   if (status != NVML_SUCCESS)
-    return {Status(status), nullptr, static_cast<int>(status), {}, 0};
-  // Conservatively refuse MIG-enabled devices, including when CUDA reports a
-  // parent UUID. If MIG mode cannot be established, do not guess the scope.
-  if (!nvml.mig_mode)
-    return {MetricStatus::kDeviceUnmappable, nullptr, 0, {}, 0};
-  unsigned int current = 0, pending = 0;
-  status = nvml.mig_mode(handle, &current, &pending);
-  // NVML documents NOT_SUPPORTED as the device not supporting MIG. A UUID
-  // match is still required; all other errors retain their failure status.
-  if (status != NVML_SUCCESS && status != NVML_ERROR_NOT_SUPPORTED)
-    return {Status(status), nullptr, static_cast<int>(status), {}, 0};
-  if (status == NVML_SUCCESS && current != 0)
-    return {MetricStatus::kDeviceUnmappable, nullptr, 0, {}, 0};
-  char uuid[128]{};
-  status = nvml.uuid(handle, uuid, sizeof(uuid));
+    return {MetricStatus::kDeviceUnmappable, Now(), static_cast<int>(status)};
+
+  nvmlGpuVirtualizationMode_t mode{};
+  status = nvml.virtualization(mapping.handle, &mode);
+  if (status != NVML_SUCCESS ||
+      (mode != NVML_GPU_VIRTUALIZATION_MODE_NONE &&
+       mode != NVML_GPU_VIRTUALIZATION_MODE_PASSTHROUGH))
+    return {MetricStatus::kDeviceUnmappable, Now(), static_cast<int>(status)};
+
+  unsigned current = 0, pending = 0;
+  status = nvml.mig_mode(mapping.handle, &current, &pending);
+  // `NVML_ERROR_NOT_SUPPORTED` indicates a device without MIG support.
+  if (status != NVML_ERROR_NOT_SUPPORTED &&
+      (status != NVML_SUCCESS || current != 0))
+    return {MetricStatus::kDeviceUnmappable, Now(), static_cast<int>(status)};
+
+  status = nvml.uuid(mapping.handle, mapping.uuid, sizeof(mapping.uuid));
   if (status != NVML_SUCCESS)
-    return {Status(status), nullptr, static_cast<int>(status), {}, 0};
+    return {MetricStatus::kDeviceUnmappable, Now(), static_cast<int>(status)};
+  mapping.uuid_time_ns = Now();
   const auto* b = reinterpret_cast<const unsigned char*>(properties.uuid.bytes);
   char expected[64];
   std::snprintf(expected, sizeof(expected),
@@ -139,222 +165,65 @@ Mapping Map(Nvml& nvml, int index) {
                 "02x%02x%02x",
                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
                 b[10], b[11], b[12], b[13], b[14], b[15]);
-  if (std::strcmp(uuid, expected) != 0)
-    return {MetricStatus::kDeviceUnmappable, nullptr, 0, {}, 0};
-  result.status = MetricStatus::kSuccess;
-  result.handle = handle;
-  {
-    std::lock_guard<std::mutex> lock(nvml.mutex);
-    return nvml.handles.emplace(index, result).first->second;
-  }
+  if (std::strncmp(mapping.uuid, expected, sizeof(mapping.uuid)) != 0)
+    return {MetricStatus::kDeviceUnmappable, Now()};
+  return {MetricStatus::kSuccess, mapping.uuid_time_ns};
 }
 
-class Batch {
+class NvidiaBatch final : public Batch {
  public:
-  Batch(Nvml& nvml, const Mapping& mapping)
-      : nvml_(nvml),
-        device_(mapping.handle),
-        bus_(mapping.bus),
-        bus_observation_time_ns_(mapping.bus_observation_time_ns) {}
-  MetricResult Get(MetricId id) {
-    const auto n = static_cast<unsigned>(id);
-    if (n == 0 || n >= done_.size()) {
-      MetricResult result{};
-      result.id = id;
-      result.status = MetricStatus::kNotSupported;
-      return result;
-    }
-    if (!done_[n]) Load(id);
-    return results_[n];
-  }
+  NvidiaBatch(const Nvml& nvml, const Mapping& mapping)
+      : nvml_(nvml), mapping_(mapping), device_(mapping.handle) {}
 
  private:
-  void Set(MetricId id, nvmlReturn_t status, std::uint64_t time) {
-    auto n = static_cast<unsigned>(id);
-    done_[n] = true;
-    results_[n].id = id;
-    results_[n].status = Status(status);
-    results_[n].backend_error = static_cast<int>(status);
-    results_[n].observation_time_ns =
-        status == NVML_ERROR_FUNCTION_NOT_FOUND ? 0 : time;
-  }
-  void Uint(MetricId id, std::uint64_t value) {
-    auto& r = results_[static_cast<unsigned>(id)];
-    if (r.status == MetricStatus::kSuccess) {
-      r.type = ValueType::kUint64;
-      r.uint64_value = value;
-    }
-  }
-  void Double(MetricId id, double value) {
-    auto& r = results_[static_cast<unsigned>(id)];
-    if (r.status == MetricStatus::kSuccess) {
-      r.type = ValueType::kDouble;
-      r.double_value = value;
-    }
-  }
-  void String(MetricId id, const char* value) {
-    auto& r = results_[static_cast<unsigned>(id)];
-    if (r.status == MetricStatus::kSuccess) {
-      r.type = ValueType::kString;
-      std::snprintf(r.string_value, sizeof(r.string_value), "%s", value);
-    }
-  }
-  void Load(MetricId id) {
+  void LoadRaw(MetricId id) override {
     if (id == MetricId::kPciBusId) {
-      Set(id, NVML_SUCCESS, bus_observation_time_ns_);
-      String(id, bus_);
+      String(id, {MetricStatus::kSuccess, mapping_.bus_time_ns}, mapping_.bus);
       return;
     }
-    if (id == MetricId::kPcieTxBandwidthRatio ||
-        id == MetricId::kPcieRxBandwidthRatio) {
-      const auto traffic = Get(id == MetricId::kPcieTxBandwidthRatio
-                                   ? MetricId::kPcieTxThroughput
-                                   : MetricId::kPcieRxThroughput);
-      if (traffic.status != MetricStatus::kSuccess) {
-        auto& out = results_[static_cast<unsigned>(id)];
-        out = traffic;
-        out.id = id;
-        done_[static_cast<unsigned>(id)] = true;
-        return;
-      }
-      const auto capacity = Get(MetricId::kPcieLinkPayloadCapacity);
-      if (capacity.status != MetricStatus::kSuccess ||
-          capacity.uint64_value == 0) {
-        auto& out = results_[static_cast<unsigned>(id)];
-        out = capacity;
-        out.id = id;
-        done_[static_cast<unsigned>(id)] = true;
-        if (capacity.status == MetricStatus::kSuccess) {
-          out.status = MetricStatus::kQueryFailed;
-          out.type = ValueType::kNone;
-        }
-        return;
-      }
-      const auto time =
-          traffic.observation_time_ns > capacity.observation_time_ns
-              ? traffic.observation_time_ns
-              : capacity.observation_time_ns;
-      Set(id, NVML_SUCCESS, time);
-      results_[static_cast<unsigned>(id)].sampling_window_ns =
-          traffic.sampling_window_ns;
-      Double(id, static_cast<double>(traffic.uint64_value) /
-                     static_cast<double>(capacity.uint64_value));
+    if (id == MetricId::kDeviceUuid) {
+      String(id, {MetricStatus::kSuccess, mapping_.uuid_time_ns},
+             mapping_.uuid);
       return;
     }
-    if (id == MetricId::kPcieTxThroughput ||
-        id == MetricId::kPcieRxThroughput) {
-      unsigned int kb_per_second = 0;
-      const auto status =
-          nvml_.pcie_throughput
-              ? nvml_.pcie_throughput(device_,
-                                      id == MetricId::kPcieTxThroughput
-                                          ? NVML_PCIE_UTIL_TX_BYTES
-                                          : NVML_PCIE_UTIL_RX_BYTES,
-                                      &kb_per_second)
-              : NVML_ERROR_FUNCTION_NOT_FOUND;
-      Set(id, status, Now());
-      // NVML specifies KB/s. NVIDIA's monitoring sample uses 1000 KB/MB;
-      // SI prefixes define one MB as 10^6 bytes.
-      Uint(id, static_cast<std::uint64_t>(kb_per_second) * 1000ULL);
-      if (status == NVML_SUCCESS)
-        results_[static_cast<unsigned>(id)].sampling_window_ns = 20000000ULL;
-      return;
-    }
-    if (id == MetricId::kPcieLinkPayloadCapacity) {
-      auto gen = Get(MetricId::kPcieLinkGeneration);
-      if (gen.status != MetricStatus::kSuccess) {
-        auto& out = results_[static_cast<unsigned>(id)];
-        out = gen;
-        out.id = id;
-        done_[static_cast<unsigned>(id)] = true;
-        return;
-      }
-      auto width = Get(MetricId::kPcieLinkWidth);
-      if (width.status != MetricStatus::kSuccess) {
-        auto& out = results_[static_cast<unsigned>(id)];
-        out = width;
-        out.id = id;
-        done_[static_cast<unsigned>(id)] = true;
-        return;
-      }
-      auto time = gen.observation_time_ns > width.observation_time_ns
-                      ? gen.observation_time_ns
-                      : width.observation_time_ns;
-      if (gen.uint64_value == 0 || width.uint64_value == 0 ||
-          width.uint64_value > 32) {
-        Set(id, NVML_ERROR_UNKNOWN, time);
-        results_[static_cast<unsigned>(id)].backend_error = 0;
-        return;
-      }
-      // Keep NVML's existing distinction between invalid values and a newer
-      // unsupported generation while sharing the encoding calculation.
-      if (gen.uint64_value > 5) {
-        Set(id, NVML_ERROR_NOT_SUPPORTED, time);
-        results_[static_cast<unsigned>(id)].backend_error = 0;
-        return;
-      }
-      std::uint64_t capacity = 0;
-      if (!PcieCapacity(static_cast<unsigned>(gen.uint64_value),
-                        static_cast<unsigned>(width.uint64_value), &capacity)) {
-        Set(id, NVML_ERROR_UNKNOWN, time);
-        results_[static_cast<unsigned>(id)].backend_error = 0;
-        return;
-      }
-      Set(id, NVML_SUCCESS, time);
-      Uint(id, capacity);
+    if (id == MetricId::kDeviceName) {
+      char text[128]{};
+      const auto status = nvml_.name ? nvml_.name(device_, text, sizeof(text))
+                                     : NVML_ERROR_FUNCTION_NOT_FOUND;
+      text[sizeof(text) - 1] = 0;
+      String(id, Observe(status), text);
       return;
     }
     if (id == MetricId::kMemoryTotal || id == MetricId::kMemoryFree ||
         id == MetricId::kMemoryUsedRatio) {
-      nvmlMemory_t mem{};
-      auto s = nvml_.memory ? nvml_.memory(device_, &mem)
-                            : NVML_ERROR_FUNCTION_NOT_FOUND;
-      auto t = Now();
-      for (auto key : {MetricId::kMemoryTotal, MetricId::kMemoryFree,
-                       MetricId::kMemoryUsedRatio})
-        Set(key, s, t);
-      Uint(MetricId::kMemoryTotal, mem.total);
-      Uint(MetricId::kMemoryFree, mem.free);
-      if (s == NVML_SUCCESS && (mem.total == 0 || mem.free > mem.total)) {
-        for (auto key : {MetricId::kMemoryTotal, MetricId::kMemoryFree,
-                         MetricId::kMemoryUsedRatio}) {
-          auto& result = results_[static_cast<unsigned>(key)];
-          result.status = MetricStatus::kQueryFailed;
-          result.type = ValueType::kNone;
-        }
-      } else
-        Double(
-            MetricId::kMemoryUsedRatio,
-            mem.total ? double(mem.total - mem.free) / double(mem.total) : 0.0);
+      nvmlMemory_t memory{};
+      const auto status = nvml_.memory ? nvml_.memory(device_, &memory)
+                                       : NVML_ERROR_FUNCTION_NOT_FOUND;
+      Memory(Observe(status), memory.total, memory.free);
       return;
     }
     if (id == MetricId::kComputeUtilizationRatio ||
         id == MetricId::kMemoryUtilizationRatio) {
-      nvmlUtilization_t util{};
-      auto s = nvml_.utilization ? nvml_.utilization(device_, &util)
-                                 : NVML_ERROR_FUNCTION_NOT_FOUND;
-      auto t = Now();
-      Set(MetricId::kComputeUtilizationRatio, s, t);
-      Set(MetricId::kMemoryUtilizationRatio, s, t);
-      if (s == NVML_SUCCESS && !ValidPercent(util.gpu)) {
-        results_[static_cast<unsigned>(MetricId::kComputeUtilizationRatio)]
-            .status = MetricStatus::kQueryFailed;
-      }
-      if (s == NVML_SUCCESS && !ValidPercent(util.memory)) {
-        results_[static_cast<unsigned>(MetricId::kMemoryUtilizationRatio)]
-            .status = MetricStatus::kQueryFailed;
-      }
-      Double(MetricId::kComputeUtilizationRatio, PercentRatio(util.gpu));
-      Double(MetricId::kMemoryUtilizationRatio, PercentRatio(util.memory));
+      nvmlUtilization_t utilization{};
+      const auto status = nvml_.utilization
+                              ? nvml_.utilization(device_, &utilization)
+                              : NVML_ERROR_FUNCTION_NOT_FOUND;
+      const auto sample = Observe(status);
+      Percent(MetricId::kComputeUtilizationRatio, sample, utilization.gpu);
+      Percent(MetricId::kMemoryUtilizationRatio, sample, utilization.memory);
       return;
     }
-    if (id == MetricId::kDeviceName || id == MetricId::kDeviceUuid) {
-      char text[128]{};
-      auto fn = id == MetricId::kDeviceName ? nvml_.name : nvml_.uuid;
-      auto s =
-          fn ? fn(device_, text, sizeof(text)) : NVML_ERROR_FUNCTION_NOT_FOUND;
-      Set(id, s, Now());
-      String(id, text);
+    if (id == MetricId::kPcieTxThroughput ||
+        id == MetricId::kPcieRxThroughput) {
+      unsigned kb_per_second = 0;
+      const auto counter = id == MetricId::kPcieTxThroughput
+                               ? NVML_PCIE_UTIL_TX_BYTES
+                               : NVML_PCIE_UTIL_RX_BYTES;
+      const auto status =
+          nvml_.pcie_throughput
+              ? nvml_.pcie_throughput(device_, counter, &kb_per_second)
+              : NVML_ERROR_FUNCTION_NOT_FOUND;
+      Uint(id, Observe(status), kb_per_second * 1000ULL, 20000000ULL);
       return;
     }
     unsigned int value = 0;
@@ -387,50 +256,36 @@ class Batch {
       default:
         break;
     }
-    Set(id, s, Now());
     if (id == MetricId::kPowerUsage || id == MetricId::kPowerLimit)
-      Double(id, value / 1000.0);
+      Double(id, Observe(s), value / 1000.0);
     else
-      Uint(id, value);
+      Uint(id, Observe(s), value);
   }
-  Nvml& nvml_;
+
+  const Nvml& nvml_;
+
+  const Mapping& mapping_;
+
   nvmlDevice_t device_;
-  const char* bus_;
-  std::uint64_t bus_observation_time_ns_;
-  static constexpr std::size_t kCacheSize = kMetricCacheSize;
-  std::array<bool, kCacheSize> done_{};
-  std::array<MetricResult, kCacheSize> results_{};
 };
+
 }  // namespace
 
-QueryStatus QueryNvidia(const Device& device, const MetricRequest* requests,
-                        std::size_t count, MetricResult* results) {
-  bool known = false;
-  for (std::size_t i = 0; i < count; ++i)
-    known |= results[i].status == MetricStatus::kQueryFailed;
-  if (!known) return QueryStatus::kSuccess;
-  auto& nvml = Library();
+void QueryNvidia(const QueryContext& query) {
+  const auto count = query.count;
+  auto* results = query.results;
+  static const Nvml nvml;
   if (nvml.ready != MetricStatus::kSuccess) {
-    for (std::size_t i = 0; i < count; ++i)
-      if (results[i].status == MetricStatus::kQueryFailed) {
-        results[i].status = nvml.ready;
-        results[i].backend_error = nvml.init_error;
-      }
-    return QueryStatus::kSuccess;
+    FailBatch(results, count, nvml.ready, nvml.init_error);
+    return;
   }
-  auto mapping = Map(nvml, device.index());
-  if (mapping.status != MetricStatus::kSuccess) {
-    for (std::size_t i = 0; i < count; ++i)
-      if (results[i].status == MetricStatus::kQueryFailed) {
-        results[i].status = mapping.status;
-        results[i].backend_error = mapping.error;
-      }
-    return QueryStatus::kSuccess;
+  Mapping mapping;
+  const auto outcome = Map(nvml, query.device.index(), mapping);
+  if (outcome.status != MetricStatus::kSuccess) {
+    FailBatch(results, count, outcome.status, outcome.error);
+    return;
   }
-  Batch batch(nvml, mapping);
-  for (std::size_t i = 0; i < count; ++i)
-    if (results[i].status == MetricStatus::kQueryFailed)
-      results[i] = batch.Get(requests[i].id);
-  return QueryStatus::kSuccess;
+  NvidiaBatch(nvml, mapping).Read(count, results);
 }
+
 }  // namespace infini::rt::telemetry::detail

@@ -46,8 +46,6 @@ option(INFINI_RT_BUILD_TESTING "Build InfiniRT tests" OFF)
 option(INFINI_RT_BUILD_PERFORMANCE_TESTING "Build InfiniRT performance tests" OFF)
 option(INFINI_RT_BUILD_DOCS "Build InfiniRT documentation" OFF)
 option(INFINI_RT_ENABLE_NVML "Build NVIDIA telemetry when NVML headers are available" ON)
-option(INFINI_RT_IXML_ASSUME_WHOLE "Assume IXML devices are whole physical devices" ON)
-option(INFINI_RT_ASCEND_ASSUME_WHOLE "Assume Ascend devices are whole physical devices" ON)
 option(INFINI_RT_ASCEND_HBM_BW "Enable Ascend HBM bandwidth utilization" ON)
 option(INFINI_RT_BUILD_TELEMETRY_EXAMPLE "Build the telemetry query example" OFF)
 
@@ -162,23 +160,17 @@ if(WITH_NVIDIA)
     find_package(CUDAToolkit REQUIRED)
 endif()
 
-# Iluvatar: CUDA-compatible device using the CoreX clang++ toolchain.
+# Iluvatar: CUDA-compatible device, uses `clang++` with `-x ivcore` (not `nvcc`).
 if(WITH_ILUVATAR)
     add_compile_definitions(WITH_ILUVATAR=1)
     set(ILUVATAR_ARCH "ivcore20" CACHE STRING "Iluvatar GPU architecture")
-    find_program(CLANGXX NAMES clang++ HINTS /usr/local/corex/bin)
+    find_program(CLANGXX NAMES clang++)
     if(CLANGXX)
         set(CMAKE_CUDA_COMPILER "${CLANGXX}" CACHE STRING "Iluvatar CUDA compiler (clang++)")
     else()
         set(CMAKE_CUDA_COMPILER "clang++" CACHE STRING "Iluvatar CUDA compiler (clang++)")
     endif()
-    # -x ivcore is a source-language selector, not a linker flag. Global CUDA
-    # flags also reach CMake's compiler checks and link steps, where it would
-    # cause object files to be parsed as source. This project has no CUDA
-    # source files requiring that selector.
-    set(CMAKE_CUDA_FLAGS "-std=c++17 --cuda-gpu-arch=${ILUVATAR_ARCH} -fPIC -Wno-error=unused-variable -Wno-error=unused-private-field -Wno-unused-variable" CACHE STRING "Iluvatar CUDA flags")
-    # The CoreX architecture is already selected in CMAKE_CUDA_FLAGS.
-    set(CMAKE_CUDA_ARCHITECTURES OFF CACHE STRING "Iluvatar CUDA architectures (selected through CUDA flags)")
+    set(CMAKE_CUDA_FLAGS "-x ivcore -std=c++17 --cuda-gpu-arch=${ILUVATAR_ARCH} -fPIC -Wno-error=unused-variable -Wno-error=unused-private-field -Wno-unused-variable" CACHE STRING "Iluvatar CUDA flags")
     set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF CACHE BOOL "Disable RDC for Iluvatar")
     message(STATUS "Iluvatar: CUDA compiler ${CMAKE_CUDA_COMPILER}, arch ${ILUVATAR_ARCH}")
     enable_language(CUDA)

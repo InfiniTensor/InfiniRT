@@ -1,60 +1,77 @@
-#include "capabilities.h"
-#include "common.h"
-#include "pcie_capacity.h"
-#include "telemetry_backend.h"
+#include "vendor.h"
+
 // clang-format off
 #include <cnrt.h>
 #include <cndev.h>
 // clang-format on
-#include <array>
+
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
 
 namespace infini::rt::telemetry::detail {
+
 namespace {
+
 MetricStatus Status(cndevRet_t rc) {
   if (rc == CNDEV_SUCCESS) return MetricStatus::kSuccess;
   if (rc == CNDEV_ERROR_NOT_SUPPORTED) return MetricStatus::kNotSupported;
   if (rc == CNDEV_ERROR_NO_PERMISSION) return MetricStatus::kPermissionDenied;
   return MetricStatus::kQueryFailed;
 }
+
 struct Cndev {
   void* so{};
+
   MetricStatus status{MetricStatus::kLibraryUnavailable};
+
   int error{};
+
   std::mutex mutex;
+
   decltype(&cndevGetDeviceHandleByPciBusId) handle{};
+
   decltype(&cndevGetPCIeInfoV2) pci{};
+
   decltype(&cndevGetUUID) uuid{};
+
 #ifdef INFINI_RT_CNDEV_HAS_MIM
   decltype(&cndevGetMimMode) mim{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_SMLU
   decltype(&cndevGetSMLUMode) smlu{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_NAME
   decltype(&cndevGetCardNameStringByDevId) name{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_MEMORY
   decltype(&cndevGetMemoryUsageV2) memory{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_UTIL
   decltype(&cndevGetDeviceUtilizationInfo) util{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_POWER
   decltype(&cndevGetDevicePowerInfo) power{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_TEMP
   decltype(&cndevGetTemperatureInfo) temp{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_CLOCK
   decltype(&cndevGetFrequencyInfo) clock{};
 #endif
+
 #ifdef INFINI_RT_CNDEV_HAS_LINK
   decltype(&cndevGetCurrentPCIInfo) link{};
 #endif
+
   Cndev() {
     so = dlopen("libcndev.so", RTLD_NOW | RTLD_LOCAL);
     if (!so) return;
@@ -97,10 +114,12 @@ struct Cndev {
     status = Status(rc);
   }
 };
+
 Cndev& Library() {
   static Cndev* lib = new Cndev;
   return *lib;
 }
+
 bool ParseBus(const char* text, unsigned* domain, unsigned* bus, unsigned* dev,
               unsigned* function) {
   char extra;
@@ -108,6 +127,7 @@ bool ParseBus(const char* text, unsigned* domain, unsigned* bus, unsigned* dev,
                      &extra) == 4 &&
          *domain <= 0xffff && *bus <= 255 && *dev <= 31 && *function <= 7;
 }
+
 // CNRT's 16 bytes and CNDev's 36-character UUID must identify the same device.
 bool SameUuid(const char* text, const char* bytes) {
   if (std::strncmp(text, "MLU-", 4) == 0) text += 4;
@@ -139,31 +159,20 @@ bool SameUuid(const char* text, const char* bytes) {
   }
   return nonzero;
 }
+
 }  // namespace
 
-QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
-                           std::size_t count, MetricResult* results) {
-  bool wanted = false;
-  for (std::size_t i = 0; i < count; ++i)
-    wanted |= VendorCandidate(Device::Type::kCambricon, requests[i].id);
-  if (!wanted) return QueryStatus::kSuccess;
-  unsigned runtime_count = 0;
-  if (cnrtGetDeviceCount(&runtime_count) != cnrtSuccess)
-    return QueryStatus::kError;
-  if (static_cast<unsigned>(device.index()) >= runtime_count)
-    return QueryStatus::kInvalidDevice;
+void QueryCambricon(const QueryContext& query) {
+  const auto& device = query.device;
+  const auto runtime_count = static_cast<unsigned>(query.device_count);
   auto& lib = Library();
   std::lock_guard<std::mutex> lock(lib.mutex);
   auto fail = [&](MetricStatus status, int error) {
-    for (std::size_t i = 0; i < count; ++i)
-      if (VendorCandidate(Device::Type::kCambricon, requests[i].id)) {
-        results[i].status = status;
-        results[i].backend_error = error;
-      }
+    FailBatch(query.results, query.count, status, error);
   };
   if (lib.status != MetricStatus::kSuccess) {
     fail(lib.status, lib.error);
-    return QueryStatus::kSuccess;
+    return;
   }
   char bus[32]{};
   unsigned d, b, dev, f;
@@ -172,7 +181,7 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
       !ParseBus(bus, &d, &b, &dev, &f) ||
       cnrtGetDeviceProperties(&prop, device.index()) != cnrtSuccess) {
     fail(MetricStatus::kDeviceUnmappable, 0);
-    return QueryStatus::kSuccess;
+    return;
   }
   for (unsigned i = 0; i < runtime_count; ++i)
     if (i != static_cast<unsigned>(device.index())) {
@@ -183,7 +192,7 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
           !ParseBus(peer, &pd, &pb, &pv, &pf) ||
           (pd == d && pb == b && pv == dev && pf == f)) {
         fail(MetricStatus::kDeviceUnmappable, 0);
-        return QueryStatus::kSuccess;
+        return;
       }
     }
   cndevDevice_t handle{};
@@ -198,18 +207,21 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
       !std::memchr(uuid.uuid, 0, sizeof(uuid.uuid)) ||
       !SameUuid(reinterpret_cast<const char*>(uuid.uuid), prop.uuid.uuid)) {
     fail(MetricStatus::kDeviceUnmappable, static_cast<int>(rc));
-    return QueryStatus::kSuccess;
+    return;
   }
+  bool mim_checked = false;
+  bool smlu_checked = false;
 #ifdef INFINI_RT_CNDEV_HAS_MIM
   if (lib.mim) {
     cndevMimMode_t mode{};
     mode.version = CNDEV_VERSION_1;
     rc = lib.mim(&mode, handle);
+    mim_checked = rc == CNDEV_SUCCESS;
     if ((rc == CNDEV_SUCCESS && mode.mimMode != CNDEV_FEATURE_DISABLED) ||
         (rc != CNDEV_SUCCESS && rc != CNDEV_ERROR_NOT_SUPPORTED)) {
       fail(rc == CNDEV_SUCCESS ? MetricStatus::kDeviceUnmappable : Status(rc),
            static_cast<int>(rc));
-      return QueryStatus::kSuccess;
+      return;
     }
   }
 #endif
@@ -218,16 +230,20 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
     cndevSMLUMode_t mode{};
     mode.version = CNDEV_VERSION_1;
     rc = lib.smlu(&mode, handle);
+    smlu_checked = rc == CNDEV_SUCCESS;
     if ((rc == CNDEV_SUCCESS && mode.smluMode != CNDEV_FEATURE_DISABLED) ||
         (rc != CNDEV_SUCCESS && rc != CNDEV_ERROR_NOT_SUPPORTED)) {
       fail(rc == CNDEV_SUCCESS ? MetricStatus::kDeviceUnmappable : Status(rc),
            static_cast<int>(rc));
-      return QueryStatus::kSuccess;
+      return;
     }
   }
 #endif
-  std::array<MetricResult, kMetricCacheSize> cache{};
-  std::array<bool, kMetricCacheSize> done{};
+  if ((!mim_checked || !smlu_checked) &&
+      !query.options.whole_device_confirmed) {
+    fail(MetricStatus::kDeviceUnmappable, 0);
+    return;
+  }
 #ifdef INFINI_RT_CNDEV_HAS_MEMORY
   bool mem_done = false;
   cndevMemoryInfoV2_t mem{};
@@ -247,19 +263,7 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
   cndevRet_t link_rc = CNDEV_ERROR_NOT_SUPPORTED;
   std::uint64_t link_time = 0;
 #endif
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto id = requests[i].id;
-    if (!VendorCandidate(Device::Type::kCambricon, id)) continue;
-    const auto n = static_cast<std::size_t>(id);
-    if (n >= cache.size()) continue;
-    auto& out = cache[n];
-    if (done[n]) {
-      results[i] = out;
-      continue;
-    }
-    done[n] = true;
-    out.id = id;
-    out.status = MetricStatus::kNotSupported;
+  ReadBatch(query, [&](MetricId id, MetricResult& out) {
     auto set = [&](cndevRet_t value, std::uint64_t time) {
       out.status = Status(value);
       out.backend_error = static_cast<int>(value);
@@ -287,8 +291,7 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
     }
 #endif
 #ifdef INFINI_RT_CNDEV_HAS_MEMORY
-    else if (id == MetricId::kMemoryTotal || id == MetricId::kMemoryFree ||
-             id == MetricId::kMemoryUsedRatio) {
+    else if (id == MetricId::kMemoryTotal || id == MetricId::kMemoryFree) {
       if (!mem_done) {
         mem_done = true;
         if (lib.memory) {
@@ -304,11 +307,7 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
             static_cast<std::uint64_t>(mem.physicalMemoryTotal) >
                 std::numeric_limits<std::uint64_t>::max() / unit)
           out.status = MetricStatus::kQueryFailed;
-        else if (id == MetricId::kMemoryUsedRatio) {
-          out.type = ValueType::kDouble;
-          out.double_value = static_cast<double>(mem.physicalMemoryUsed) /
-                             mem.physicalMemoryTotal;
-        } else {
+        else {
           out.type = ValueType::kUint64;
           out.uint64_value =
               static_cast<std::uint64_t>(id == MetricId::kMemoryTotal
@@ -392,8 +391,7 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
 #endif
 #ifdef INFINI_RT_CNDEV_HAS_LINK
     else if (id == MetricId::kPcieLinkGeneration ||
-             id == MetricId::kPcieLinkWidth ||
-             id == MetricId::kPcieLinkPayloadCapacity) {
+             id == MetricId::kPcieLinkWidth) {
       if (!link_done) {
         link_done = true;
         if (lib.link) {
@@ -403,22 +401,19 @@ QueryStatus QueryCambricon(const Device& device, const MetricRequest* requests,
       }
       set(link_rc, link_time);
       if (link_rc == CNDEV_SUCCESS) {
-        std::uint64_t capacity = 0;
         if (link.currentSpeed <= 0 || link.currentWidth <= 0 ||
-            !PcieCapacity(link.currentSpeed, link.currentWidth, &capacity))
+            link.currentWidth > 32)
           out.status = MetricStatus::kNotSupported;
         else {
           out.type = ValueType::kUint64;
-          out.uint64_value =
-              id == MetricId::kPcieLinkGeneration ? link.currentSpeed
-              : id == MetricId::kPcieLinkWidth    ? link.currentWidth
-                                                  : capacity;
+          out.uint64_value = id == MetricId::kPcieLinkGeneration
+                                 ? link.currentSpeed
+                                 : link.currentWidth;
         }
       }
     }
 #endif
-    results[i] = out;
-  }
-  return QueryStatus::kSuccess;
+  });
 }
+
 }  // namespace infini::rt::telemetry::detail
