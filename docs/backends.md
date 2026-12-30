@@ -58,3 +58,9 @@ unsupported.
 Backend public wrappers may include vendor headers. For example, an NVIDIA
 build may require CUDA headers to be available when compiling a downstream
 consumer that includes `<infini/rt.h>`.
+
+## Hardware telemetry
+
+The [hardware telemetry API](api/telemetry.md) supports NVIDIA, Cambricon,
+Ascend, MetaX, Moore Threads, Iluvatar and Hygon on Linux. See the API
+reference for per-platform metrics, optional SDKs and whole-device checks.

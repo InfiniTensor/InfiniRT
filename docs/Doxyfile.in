@@ -78,6 +78,7 @@ INPUT                  = README.md \
                          docs \
                          docs/api \
                          include/infini/rt.h \
+                         include/infini/rt/telemetry.h \
                          generated/include/infini/rt/generated.h \
                          src/data_type.h \
                          src/device.h \

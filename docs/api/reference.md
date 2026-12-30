@@ -59,8 +59,9 @@ this repository.
 
 ## Reference Scope
 
-The Doxygen configuration is intentionally scoped to the public entry header,
-core public headers, and generated dispatching runtime declarations.
+The Doxygen configuration is intentionally scoped to the public entry headers,
+including telemetry, core public headers, and generated dispatching runtime
+declarations.
 
 The following are not intended as the primary user documentation surface:
 

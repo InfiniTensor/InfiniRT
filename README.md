@@ -12,6 +12,8 @@ The recommended public entry is:
 ```
 
 Full user documentation is available in [docs/README.md](docs/README.md).
+The independent [hardware telemetry API](docs/api/telemetry.md) is included via
+`<infini/rt/telemetry.h>` and uses the same library target.
 
 ## Build and Install
 

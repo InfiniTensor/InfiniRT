@@ -187,6 +187,8 @@ if(WITH_ASCEND)
         "${ASCEND_HOME}/lib64/libascendcl.so;${ASCEND_HAL_LIB};${CMAKE_DL_LIBS}")
 endif()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/telemetry/CMakeLists.txt)
+
 target_include_directories(infinirt
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>

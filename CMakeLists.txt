@@ -45,6 +45,9 @@ option(AUTO_DETECT_DEVICES "Automatically detect available devices" OFF)
 option(INFINI_RT_BUILD_TESTING "Build InfiniRT tests" OFF)
 option(INFINI_RT_BUILD_PERFORMANCE_TESTING "Build InfiniRT performance tests" OFF)
 option(INFINI_RT_BUILD_DOCS "Build InfiniRT documentation" OFF)
+option(INFINI_RT_ENABLE_NVML "Build NVIDIA telemetry when NVML headers are available" ON)
+option(INFINI_RT_ASCEND_HBM_BW "Enable Ascend HBM bandwidth utilization" ON)
+option(INFINI_RT_BUILD_TELEMETRY_EXAMPLE "Build the telemetry query example" OFF)
 
 if(AUTO_DETECT_DEVICES)
     message(STATUS "Auto-detecting available devices...")
@@ -446,6 +449,11 @@ if(NOT INFINI_RT_PUBLIC_HEADER_RESULT EQUAL 0)
 endif()
 
 add_subdirectory(src)
+
+if(INFINI_RT_BUILD_TELEMETRY_EXAMPLE)
+    add_executable(infinirt_telemetry_example examples/telemetry/main.cc)
+    target_link_libraries(infinirt_telemetry_example PRIVATE infinirt)
+endif()
 
 set(INFINI_RT_PACKAGE_NEEDS_CUDATOOLKIT OFF)
 if(WITH_NVIDIA OR WITH_ILUVATAR OR WITH_HYGON OR WITH_THEAD)
