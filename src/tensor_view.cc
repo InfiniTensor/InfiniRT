@@ -1,6 +1,5 @@
 #include "tensor_view.h"
 
-#include <algorithm>
 #include <cassert>
 
 #include "dispatcher.h"
@@ -85,10 +84,10 @@ bool TensorView::HasBroadcastDim() const {
   const ShapeView shape_view = shape();
   const StridesView strides_view = strides();
 
-  return std::any_of(shape_view.begin(), shape_view.end(),
-                     [&, i = 0](const auto&) mutable {
-                       return shape_view[i] != 1 && strides_view[i++] == 0;
-                     });
+  for (Size axis = 0; axis < shape_view.size(); ++axis) {
+    if (shape_view[axis] != 1 && strides_view[axis] == 0) return true;
+  }
+  return false;
 }
 
 bool TensorView::IsContiguous() const {

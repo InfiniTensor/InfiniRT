@@ -349,6 +349,15 @@ void TestTensorViewOperations(infini::rt::test::TestContext* context) {
   context->Expect(!strided.IsContiguous(),
                   "`TensorView` with row padding should not be contiguous.");
 
+  const TensorView expanded{
+      data.data(), {2, 1, 3}, DataType::kFloat32, cpu, {1, 0, 0}};
+  const TensorView singleton{
+      data.data(), {2, 1, 3}, DataType::kFloat32, cpu, {3, 0, 1}};
+  context->Expect(expanded.HasBroadcastDim(),
+                  "A singleton must not hide a later broadcast dimension.");
+  context->Expect(!singleton.HasBroadcastDim(),
+                  "A zero stride on a singleton alone is not a broadcast.");
+
   const auto first_shape_view = tensor.shape();
   const auto second_shape_view = tensor.shape();
   const auto first_strides_view = tensor.strides();
