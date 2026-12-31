@@ -160,7 +160,11 @@ void split_boundary() {
     auto warm = pool.allocate_shared(10 * unit, nullptr);
     warm.reset();
     auto next = pool.allocate_shared(12 * unit, nullptr);
-    check(sdk.last == 12 * unit, "growth crossed split boundary");
+    check(sdk.last == root - unit, "growth did not stop below split boundary");
+    const auto attempts = sdk.attempts;
+    auto tail = pool.allocate_shared(3 * unit, nullptr);
+    check(tail.get() == next.get() + 12 * unit && sdk.attempts == attempts,
+          "aligned growth tail was not reused");
   }
   {
     sdk.limit = root;

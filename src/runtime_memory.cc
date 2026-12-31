@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -16,6 +17,17 @@
 #include "reclamation.h"
 
 namespace infini::rt::detail {
+std::size_t ConfiguredBytes(const char* name) {
+  const auto* value = std::getenv(name);
+  if (!value) return 0;
+  const auto* end = value + std::char_traits<char>::length(value);
+  std::size_t bytes = 0;
+  const auto parsed = std::from_chars(value, end, bytes);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || !bytes)
+    throw std::invalid_argument(std::string("invalid ") + name);
+  return bytes;
+}
+
 namespace {
 struct MemoryConfiguration {
   MemoryPoolOptions options;
@@ -36,13 +48,8 @@ const MemoryConfiguration& configuration() {
       else if (name != "arena")
         throw std::invalid_argument("invalid INFINIRT_MEMORY_POLICY");
     }
-    if (auto* value = std::getenv("INFINIRT_ARENA_BYTES");
-        value && o.policy == MemoryPoolPolicy::Arena) {
-      auto* end = value + std::char_traits<char>::length(value);
-      auto parsed = std::from_chars(value, end, o.capacity_bytes);
-      if (parsed.ec != std::errc{} || parsed.ptr != end || !o.capacity_bytes)
-        throw std::invalid_argument("invalid INFINIRT_ARENA_BYTES");
-    }
+    if (o.policy == MemoryPoolPolicy::Arena)
+      o.capacity_bytes = ConfiguredBytes("INFINIRT_ARENA_BYTES");
     return result;
   }();
   return config;
