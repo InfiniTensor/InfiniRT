@@ -155,6 +155,11 @@ struct BFloat16 {
     std::uint32_t bits32;
     std::memcpy(&bits32, &val, sizeof(bits32));
 
+    // Keep the sign and high payload bits, and force a quiet NaN.
+    if ((bits32 & 0x7fffffffu) > 0x7f800000u) {
+      return {static_cast<std::uint16_t>((bits32 >> 16) | 0x0040u)};
+    }
+
     const std::uint32_t rounding_bias = 0x00007FFF + ((bits32 >> 16) & 1);
     std::uint16_t bf16_bits =
         static_cast<std::uint16_t>((bits32 + rounding_bias) >> 16);

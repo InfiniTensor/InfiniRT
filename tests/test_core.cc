@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <type_traits>
@@ -194,6 +195,23 @@ void TestDataType(infini::rt::test::TestContext* context) {
                        "complex128", "complex128 should have a stable name.");
   context->ExpectEqual(infini::rt::kStringToDataType.at("complex128"),
                        DataType::kComplex128, "complex128 should parse.");
+}
+
+void TestBFloat16Conversion(infini::rt::test::TestContext* context) {
+  const auto convert = [](std::uint32_t bits) {
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return infini::rt::BFloat16::FromFloat(value).bits;
+  };
+
+  context->ExpectEqual(convert(0x7f800001u), std::uint16_t{0x7fc0},
+                       "A low NaN payload must not round to infinity.");
+  context->ExpectEqual(convert(0xffffffffu), std::uint16_t{0xffff},
+                       "A negative NaN must not wrap to zero.");
+  context->ExpectEqual(convert(0x7f800000u), std::uint16_t{0x7f80},
+                       "Positive infinity should remain infinite.");
+  context->ExpectEqual(convert(0x3f808000u), std::uint16_t{0x3f80},
+                       "Finite ties should still round to even.");
 }
 
 void TestTensorViewRanks(infini::rt::test::TestContext* context) {
@@ -443,6 +461,7 @@ int main() {
 
   TestDevice(&context);
   TestDataType(&context);
+  TestBFloat16Conversion(&context);
   TestTensorViewRanks(&context);
   TestTensorLikeValueAccessors(&context);
   TestTensorViewOperations(&context);
