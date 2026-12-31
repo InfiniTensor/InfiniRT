@@ -20,9 +20,13 @@ translates the user device ID to a logical ID before querying the driver
 HAL. Visibility remapping stays with the driver. The host inventory includes
 hidden devices of the same PCI vendor and class in PCI address order.
 Partitioning uses one hardware thread per physical core and balances slots
-by NUMA capacity, favoring local cores where possible. Separate jobs need
-the same host inventory and distinct devices for disjoint placement.
+by NUMA capacity. Capacity ties favor nodes with unmet local device
+demand. Separate jobs need the same host inventory and distinct devices
+for disjoint placement.
 
+- Before narrowing the mask, the runtime requires an exact match with
+  the CPU IDs in `/sys/devices/system/cpu/online`. If the list is missing
+  or malformed, the calling thread keeps its original mask.
 - A restricted CPU mask, missing PCI information, insufficient cores,
   unsupported systems and failed affinity calls leave placement to the
   scheduler. Placement never changes the device operation's return status.
@@ -211,7 +215,9 @@ recovery.
 2. Assign disjoint groups of cores to all accelerator slots on the host.
    The default `auto` policy distributes slots by available physical core
    count, honors PCI locality up to each node's capacity, then places the
-   remaining slots on nodes with free capacity.
+   remaining slots on nodes with free capacity. When capacities tie,
+   nodes with unmet local demand take precedence. For Ascend the launcher
+   partitions in physical PCI order and maps the result back to logical IDs.
 3. Look up the slot for `LOCAL_RANK` in the ordered visibility list. If each
    worker sees only its own device, use that device. Apply the CPU mask,
    verify it and execute the worker with `exec`.

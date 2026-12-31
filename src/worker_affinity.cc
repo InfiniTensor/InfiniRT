@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,11 +90,41 @@ int Node(const std::string& path) {
   return node;
 }
 
-Cores PhysicalCores(const std::vector<int>& cpus) {
+// libc may report only the CPUs already allowed for this thread. Compare
+// CPU identities with the kernel's online list before narrowing any mask.
+bool Unrestricted(const cpu_set_t& mask, const std::string& root) {
+  std::ifstream input(root + "/online");
+  std::string line;
+  if (!std::getline(input, line) || line.empty() || input.peek() != EOF)
+    return false;
+  cpu_set_t online{};
+  const char* cursor = line.data();
+  const auto* end = cursor + line.size();
+  auto read = [&](unsigned& cpu) {
+    const auto result = std::from_chars(cursor, end, cpu);
+    cursor = result.ptr;
+    return result.ec == std::errc{} && cpu < CPU_SETSIZE;
+  };
+  for (;;) {
+    unsigned first, last;
+    if (!read(first)) return false;
+    last = first;
+    if (cursor != end && *cursor == '-') {
+      ++cursor;
+      if (!read(last) || last < first) return false;
+    }
+    for (auto i = first; i <= last; ++i) CPU_SET(i, &online);
+    if (cursor == end) return CPU_EQUAL(&mask, &online);
+    if (*cursor++ != ',') return false;
+  }
+}
+
+Cores PhysicalCores(const std::vector<int>& cpus,
+                    const std::string& root = "/sys/devices/system/cpu") {
   Cores cores;
   std::set<std::string> seen;
   for (int cpu : cpus) {
-    const auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+    const auto path = root + "/cpu" + std::to_string(cpu);
     std::string siblings;
     if (!(std::ifstream(path + "/topology/thread_siblings_list") >> siblings))
       return {};
@@ -109,13 +140,18 @@ Cores PhysicalCores(const std::vector<int>& cpus) {
 std::vector<cpu_set_t> Partition(const Cores& cores,
                                  const std::vector<int>& nodes) {
   if (cores.empty()) return {};
-  std::map<int, std::size_t> remaining;
+  std::map<int, std::size_t> remaining, demand;
+  for (int node : nodes) ++demand[node];
   std::map<int, std::vector<std::size_t>> groups;
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     int best = cores.begin()->first;
     for (const auto& [node, cpus] : cores) {
-      if (cpus.size() * (remaining[best] + 1) >
-          cores.at(best).size() * (remaining[node] + 1))
+      // Break capacity ties in favor of an unserved local device.
+      const auto score = cpus.size() * (remaining[best] + 1);
+      const auto current = cores.at(best).size() * (remaining[node] + 1);
+      if (score > current ||
+          (score == current && demand[node] > remaining[node] &&
+           demand[best] <= remaining[best]))
         best = node;
     }
     if (++remaining[best] > cores.at(best).size()) return {};
@@ -157,7 +193,8 @@ bool Matches(int tid, const cpu_set_t& mask) noexcept {
 // Resolve the selected PCI function through the SDK, then include hidden
 // peers in the same PCI vendor/class so separate jobs agree on slot numbers.
 bool Plan(int device, detail::PciBusQuery query, const std::string& inventory,
-          const cpu_set_t& original, cpu_set_t& target) {
+          const std::string& cpu_root, const cpu_set_t& original,
+          cpu_set_t& target) {
   char id[32]{};
   if (!query(device, id, sizeof(id))) return false;
   unsigned domain, bus, dev, fn;
@@ -193,7 +230,7 @@ bool Plan(int device, detail::PciBusQuery query, const std::string& inventory,
   for (const auto& slot : devices) slots.push_back(slot.second);
   for (int i = 0; i < CPU_SETSIZE; ++i)
     if (CPU_ISSET(i, &original)) cpus.push_back(i);
-  const auto masks = Partition(PhysicalCores(cpus), slots);
+  const auto masks = Partition(PhysicalCores(cpus, cpu_root), slots);
   if (masks.empty()) return false;
   target = masks[std::distance(devices.begin(), current)];
   return true;
@@ -206,7 +243,8 @@ struct Placement {
   cpu_set_t original{};
   cpu_set_t target{};
 
-  void Select(int index, detail::PciBusQuery query, const char* inventory) {
+  void Select(int index, detail::PciBusQuery query, const char* inventory,
+              const char* cpu_root) {
     if (device != kNew) {
       // A thread serving multiple devices should not bounce between nodes.
       device = kInherit;
@@ -216,10 +254,9 @@ struct Placement {
     device = kInherit;
     const char* policy = std::getenv("INFINIRT_CPU_AFFINITY");
     if (policy && std::strcmp(policy, "auto") != 0) return;
-    const auto online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online <= 0 || sched_getaffinity(0, sizeof(original), &original) ||
-        CPU_COUNT(&original) < online ||
-        !Plan(index, query, inventory, original, target) ||
+    if (sched_getaffinity(0, sizeof(original), &original) ||
+        !Unrestricted(original, cpu_root) ||
+        !Plan(index, query, inventory, cpu_root, original, target) ||
         !Matches(0, original) || sched_setaffinity(0, sizeof(target), &target))
       return;
     if (Matches(0, target)) {
@@ -233,13 +270,14 @@ struct Placement {
 }  // namespace
 
 void detail::OnDeviceSelected(int device, PciBusQuery query,
-                              const char* inventory) noexcept {
+                              const char* inventory,
+                              const char* cpu_root) noexcept {
   static thread_local Placement placement;
   if (placement.device == device || placement.device == Placement::kInherit)
     return;
   const int saved = errno;
   try {
-    placement.Select(device, query, inventory);
+    placement.Select(device, query, inventory, cpu_root);
   } catch (...) {
     // Placement is optional even when topology discovery runs out of memory.
   }

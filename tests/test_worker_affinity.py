@@ -29,6 +29,7 @@ class TopologyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             write(root / "node/node0/cpulist", "0-1,4-5\n")
+            write(root / "node/node1/cpulist", "\n")
             write(root / "node/node3/cpulist", "2-3,6-7")
             for cpu in range(8):
                 write(
@@ -38,6 +39,13 @@ class TopologyTest(unittest.TestCase):
             self.assertEqual(
                 bind.host_cores({1, 2, 4, 5, 6}, root), {0: [1, 4], 3: [2]}
             )
+
+    def test_empty_sibling_list_is_not_an_empty_numa_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root / "cpu/cpu0/topology/thread_siblings_list", "\n")
+            with self.assertRaises(ValueError):
+                bind.host_cores({0}, root)
 
     def test_pci_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,6 +81,23 @@ class TopologyTest(unittest.TestCase):
         dcmi.dcmi_get_device_pcie_info.side_effect = pcie
         pci = {"0000:08:00.0": 2, "0000:09:00.0": 1}
         self.assertEqual(list(bind.ascend_order(pci).values()), [1, 2])
+        logical = bind.ascend_order(dict.fromkeys(pci, 0))
+        args = SimpleNamespace(
+            device_count=None, devices=None, dry_run=True, policy="auto"
+        )
+        with (
+            mock.patch.object(bind, "accelerators", return_value=logical),
+            mock.patch.object(
+                os, "sched_getaffinity", create=True, return_value=set(range(8))
+            ),
+            mock.patch.object(bind, "host_cores", return_value={0: list(range(8))}),
+        ):
+            result = bind.plan_worker(args, {"ASCEND_RT_VISIBLE_DEVICES": "0,1"})
+            self.assertEqual(
+                [w["cpus"] for w in result["workers"]], [[4, 5, 6, 7], [0, 1, 2, 3]]
+            )
+            args.devices = "0000:08:00.0"
+            self.assertEqual(bind.plan_worker(args, {})["cpus"], [0, 1, 2, 3])
         pci["0001:09:00.0"] = 0
         with self.assertRaises(ValueError):
             bind.ascend_order(pci)
@@ -97,6 +122,15 @@ class TopologyTest(unittest.TestCase):
 
 
 class PlacementTest(unittest.TestCase):
+    def test_local_demand_breaks_capacity_ties(self):
+        cores = {0: list(range(4)), 1: list(range(4, 8))}
+        self.assertEqual(bind.partition(cores, [1], "auto")[0], cores[1])
+        self.assertEqual(bind.partition(cores, [1], "balanced")[0], cores[0])
+        self.assertEqual(
+            bind.partition(cores, [1, 0, 1], "auto"),
+            {0: [4, 5], 1: [0, 1, 2, 3], 2: [6, 7]},
+        )
+
     def test_locality_and_capacity(self):
         cores = {0: [1, 3], 2: [4, 6, 8, 10, 12, 14]}
         auto = bind.partition(cores, [0, 0, 2, -1], "auto")
@@ -207,6 +241,12 @@ class PrebindTest(unittest.TestCase):
         )
         start(mock.patch.object(bind, "accelerators", side_effect=AssertionError))
         start(mock.patch.object(bind, "visible_devices", side_effect=AssertionError))
+
+    def test_prebind_tie_uses_local_cores_by_default(self):
+        write(self.root / "node/node1/cpulist", "\n")
+        result = bind.prebind_worker([3], [0], dry_run=True)
+        self.assertEqual(result["cpus"], [2, 3])
+        self.set_mask.assert_not_called()
 
     def test_verified_rank_order_and_subsets(self):
         for group in ([1, 0], [1], [0, 1]):
