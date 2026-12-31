@@ -2,6 +2,7 @@
 #include INFINI_RT_TEST_RUNTIME_HEADER
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -426,6 +427,23 @@ void TestStreamWaitEvent(infini::rt::test::TestContext* context) {
   DestroyStream(context, stream);
 }
 
+template <typename DeviceRuntime>
+void TestCpuEventPrecision(infini::rt::test::TestContext* context) {
+  if constexpr (INFINI_RT_TEST_DEVICE_TYPE == infini::rt::Device::Type::kCpu) {
+    using Event = typename DeviceRuntime::CpuEvent;
+    Event start{};
+    Event end = start + std::chrono::duration_cast<typename Event::duration>(
+                            std::chrono::nanoseconds{500});
+    if (end == start) return;
+
+    float ms = 0.0f;
+    ExpectSuccess(context, DeviceRuntime::EventElapsedTime(&ms, &start, &end),
+                  "CPU timing should accept a sub-microsecond interval.");
+    context->Expect(ms > 0.0f && ms < 0.001f,
+                    "CPU timing should preserve fractions of a microsecond.");
+  }
+}
+
 void TestEventElapsedTime(infini::rt::test::TestContext* context) {
   typename Runtime::Event start{};
   typename Runtime::Event end{};
@@ -496,6 +514,7 @@ int main() {
   TestEventStatus<Runtime>(&context);
   TestStreamWaitEvent(&context);
   TestEventElapsedTime(&context);
+  TestCpuEventPrecision<Runtime>(&context);
 
   return context.ExitCode();
 }

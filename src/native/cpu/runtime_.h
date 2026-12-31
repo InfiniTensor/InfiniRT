@@ -210,9 +210,9 @@ struct Runtime<Device::Type::kCpu> : RuntimeBase<Runtime<Device::Type::kCpu>> {
 
     const auto* start_time = static_cast<const CpuEvent*>(start);
     const auto* end_time = static_cast<const CpuEvent*>(end);
-    const auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-        *end_time - *start_time);
-    *ms = static_cast<float>(duration.count()) / 1000.0f;
+    const std::chrono::duration<float, std::milli> elapsed =
+        *end_time - *start_time;
+    *ms = elapsed.count();
 
     return kSuccess;
   }
