@@ -41,7 +41,7 @@ struct ReusableMemoryPool::State {
     void* base = nullptr;
     std::size_t cursor = 0;
   };
-  // Slabs are used only for small Ascend size classes. A block owns a
+  // Slabs are opt-in for small Ascend and Iluvatar size classes. A block owns a
   // slice until trim, even when the graph reuses its logical address.
   std::weak_ptr<Slab> current_slab_;
   bool use_slabs_ = false;
@@ -75,8 +75,11 @@ struct ReusableMemoryPool::State {
   std::mutex mutex_;
 
   explicit State(Device device) : device_(device) {
-    if (device_.type() == Device::Type::kAscend) {
-      const char* option = std::getenv("INFINIRT_ASCEND_POOL_SLABS");
+    if (device_.type() == Device::Type::kAscend ||
+        device_.type() == Device::Type::kIluvatar) {
+      const char* option = std::getenv(device_.type() == Device::Type::kAscend
+                                          ? "INFINIRT_ASCEND_POOL_SLABS"
+                                          : "INFINIRT_ILUVATAR_POOL_SLABS");
       use_slabs_ = option && std::string_view(option) == "1";
     }
     size_classes_ = {

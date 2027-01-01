@@ -11,14 +11,19 @@
 
 namespace {
 using namespace infini::rt;
+#ifdef TEST_ILUVATAR_SLABS
+constexpr auto kSlabDevice = Device::Type::kIluvatar;
+#else
+constexpr auto kSlabDevice = Device::Type::kAscend;
+#endif
 void Check(runtime::Error status) {
   if (status != runtime::kSuccess)
-    throw std::runtime_error("Ascend memory operation failed");
+    throw std::runtime_error("Device memory operation failed");
 }
 
 void TestSlabs(test::TestContext& context) {
-  DeviceGuard guard(Device::Type::kAscend, 0, true);
-  ReusableMemoryPool pool(Device{Device::Type::kAscend, 0});
+  DeviceGuard guard(kSlabDevice, 0, true);
+  ReusableMemoryPool pool(Device{kSlabDevice, 0});
   constexpr std::size_t size = 1u << 20;
   std::vector<std::byte*> blocks;
   // Allocate across slabs, then keep some addresses pinned while trimming
@@ -33,7 +38,7 @@ void TestSlabs(test::TestContext& context) {
   Check(runtime::StreamSynchronize(pool.stream()));
   context.Expect(reinterpret_cast<uintptr_t>(blocks[1]) ==
                      reinterpret_cast<uintptr_t>(blocks[0]) + size + 512,
-                 "First two blocks should share an Ascend slab.");
+                 "First two blocks should share a slab.");
   pool.begin_pin_mode();
   for (size_t i = 0; i < blocks.size(); i += 2)
     context.Expect(pool.retain_for_capture(blocks[i]),
@@ -68,10 +73,10 @@ void TestSlabs(test::TestContext& context) {
 int main() {
   test::TestContext context;
   int count = 0;
-  if (runtime::GetDeviceCount(Device::Type::kAscend, &count) !=
+  if (runtime::GetDeviceCount(kSlabDevice, &count) !=
           runtime::kSuccess ||
       count == 0) {
-    std::cout << "Skipping pool test without an Ascend device.\n";
+    std::cout << "Skipping pool test without a matching device.\n";
     return 0;
   }
   try {

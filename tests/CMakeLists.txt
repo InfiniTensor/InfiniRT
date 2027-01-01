@@ -78,6 +78,10 @@ if(WITH_NVIDIA)
 endif()
 
 if(WITH_ILUVATAR)
+    add_infini_rt_test(test_iluvatar_pool_slabs test_ascend_pool_slabs.cc)
+    target_compile_definitions(test_iluvatar_pool_slabs PRIVATE TEST_ILUVATAR_SLABS)
+    set_tests_properties(test_iluvatar_pool_slabs PROPERTIES
+                         ENVIRONMENT "INFINIRT_ILUVATAR_POOL_SLABS=1")
     set(INFINI_RT_TEST_HAS_RUNTIME_BACKEND ON)
     add_infini_rt_backend_runtime_test(
         ILUVATAR infini::rt::Device::Type::kIluvatar
